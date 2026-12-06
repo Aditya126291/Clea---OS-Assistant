@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Clea Browser Bridge</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      }
+      body {
+        margin: 0;
+        padding: 14px;
+        width: 310px;
+        background: #111318;
+        color: #e9ecf1;
+        font-size: 13px;
+      }
+      .header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 12px;
+      }
+      .title {
+        font-weight: 600;
+        font-size: 14px;
+      }
+      .pill {
+        padding: 3px 9px;
+        border-radius: 999px;
+        font-size: 11px;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        background: #272c38;
+        color: #9ba5b7;
+      }
+      .pill.connected {
+        background: #143625;
+        color: #4ade80;
+      }
+      .pill.connecting {
+        background: #3b2f13;
+        color: #facc15;
+      }
+      .pill.disconnected,
+      .pill.unconfigured {
+        background: #3a1a1f;
+        color: #f87171;
+      }
+      .field {
+        margin-bottom: 10px;
+      }
+      label {
+        display: block;
+        margin-bottom: 4px;
+        color: #a6b0c3;
+        font-size: 12px;
+      }
+      input {
+        width: 100%;
+        box-sizing: border-box;
+        padding: 7px 9px;
+        border-radius: 6px;
+        border: 1px solid #2d3444;
+        background: #191d26;
+        color: #e9ecf1;
+        font-size: 12px;
+      }
+      input:focus {
+        outline: none;
+        border-color: #60a5fa;
+      }
+      .token-row {
+        display: flex;
+        gap: 6px;
+      }
+      .token-row input {
+        flex: 1;
+      }
+      .actions {
+        display: flex;
+        gap: 8px;
+        margin-top: 12px;
+      }
+      button {
+        padding: 7px 10px;
+        border-radius: 6px;
+        border: 1px solid #2d3444;
+        background: #1f2533;
+        color: #e9ecf1;
+        font-size: 12px;
+        font-weight: 500;
+        cursor: pointer;
+      }
+      button.primary {
+        flex: 1;
+        background: #2563eb;
+        border-color: #2563eb;
+        color: #ffffff;
+      }
+      button:hover {
+        filter: brightness(1.08);
+      }
+      .status-line {
+        margin-top: 10px;
+        font-size: 11px;
+        color: #9ba5b7;
+        word-break: break-word;
+      }
+      .status-line.error {
+        color: #fca5a5;
+      }
+      .hint {
+        margin-top: 10px;
+        padding-top: 8px;
+        border-top: 1px solid #222836;
+        font-size: 11px;
+        color: #8b95a7;
+        line-height: 1.4;
+      }
+      code {
+        font-family: Consolas, "Courier New", monospace;
+        font-size: 10.5px;
+        color: #cbd5e1;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="header">
+      <div class="title">Clea Browser Bridge</div>
+      <span id="status-pill" class="pill disconnected">Disconnected</span>
+    </div>
+
+    <div class="field">
+      <label for="port-input">Localhost Bridge Port</label>
+      <input id="port-input" type="number" min="1" max="65535" value="8766" />
+    </div>
+
+    <div class="field">
+      <label for="token-input">Bridge Auth Token</label>
+      <div class="token-row">
+        <input id="token-input" type="password" autocomplete="off" placeholder="Paste token from extension_bridge.token" />
+        <button id="toggle-token-btn" type="button">Show</button>
+      </div>
+    </div>
+
+    <div class="actions">
+      <button id="save-btn" class="primary" type="button">Save &amp; Connect</button>
+      <button id="reconnect-btn" type="button">Reconnect</button>
+    </div>
+
+    <div id="status-detail" class="status-line">Checking connection…</div>
+
+    <div class="hint">
+      Token path: <code>%LOCALAPPDATA%\clea\extension_bridge.token</code><br />
+      Localhost only (<code>127.0.0.1</code>). Zero remote-debugging banners.
+    </div>
+
+    <script src="popup.js"></script>
+  </body>
+</html>
