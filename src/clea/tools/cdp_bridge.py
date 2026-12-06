@@ -39,6 +39,15 @@ from typing import Any
 import websockets
 from websockets.asyncio.client import connect as ws_connect
 
+from clea.tools.extension_bridge import (
+    ExtensionBridge,
+    ExtensionCommandError,
+    ExtensionRestrictedPageError,
+    ExtensionTabInfo,
+    ExtensionUnavailableError,
+    get_default_extension_bridge,
+)
+
 logger = logging.getLogger(__name__)
 
 CDP_REMOTE_DEBUGGING_HINT = "Enable remote debugging at chrome://inspect/#remote-debugging"
@@ -265,6 +274,9 @@ def _cdp_unavailable_payload(error: str | None = None) -> dict[str, Any]:
     return payload
 
 
+_TWO_PART_PUBLIC_SUFFIX_SLDS = frozenset({"co", "com", "org", "net", "gov", "edu", "ac"})
+
+
 def _normalize_host(raw: str | None) -> str:
     """Extract normalized lowercase host without common subdomains (www/m/open/web/app)."""
     if not raw or not isinstance(raw, str):
@@ -272,7 +284,7 @@ def _normalize_host(raw: str | None) -> str:
     s = raw.strip().lower()
     if not s:
         return ""
-    if "://" in s or "/" in s or "." in s:
+    if "://" in s or "/" in s or "." in s or ":" in s:
         candidate = s if "://" in s else f"https://{s}"
         with contextlib.suppress(Exception):
             parsed = urllib.parse.urlsplit(candidate)
@@ -280,10 +292,70 @@ def _normalize_host(raw: str | None) -> str:
             if host:
                 for prefix in _STRIPPED_HOST_SUBDOMAINS:
                     if host.startswith(prefix) and len(host) > len(prefix):
-                        host = host[len(prefix) :]
+                        remainder = host[len(prefix) :]
+                        rem_parts = [p for p in remainder.split(".") if p]
+                        is_two_part_psl = (
+                            len(rem_parts) == 2 and rem_parts[0] in _TWO_PART_PUBLIC_SUFFIX_SLDS
+                        )
+                        if len(rem_parts) >= 2 and not is_two_part_psl:
+                            host = remainder
                         break
                 return host
     return s
+
+
+def _is_domain_or_url_hint(raw: str | None, normalized_host: str) -> bool:
+    if not raw or not isinstance(raw, str):
+        return False
+    s = raw.strip().lower()
+    if not s:
+        return False
+    if "://" in s or "/" in s or ":" in s:
+        return True
+    if normalized_host == "localhost":
+        return True
+    return "." in normalized_host
+
+
+def _schemes_compatible(url_a: str | None, url_b: str | None) -> bool:
+    sa = urllib.parse.urlsplit(url_a).scheme.lower() if url_a and "://" in url_a else ""
+    sb = urllib.parse.urlsplit(url_b).scheme.lower() if url_b and "://" in url_b else ""
+    if not sa or not sb or sa == sb:
+        return True
+    return sa in {"http", "https"} and sb in {"http", "https"}
+
+
+def _extract_explicit_port(raw: str | None) -> str | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    if "://" in s:
+        with contextlib.suppress(Exception):
+            parsed = urllib.parse.urlsplit(s)
+            scheme = parsed.scheme.lower()
+            port = parsed.port
+            if port is None:
+                return ""
+            if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+                return ""
+            return str(port)
+        return None
+    host_port = re.split(r"[/?#]", s, maxsplit=1)[0]
+    m = re.search(r":(\d+)$", host_port)
+    if m:
+        port_str = m.group(1)
+        return "" if port_str in {"80", "443"} else port_str
+    return None
+
+
+def _ports_compatible(url_a: str | None, url_b: str | None) -> bool:
+    pa = _extract_explicit_port(url_a)
+    pb = _extract_explicit_port(url_b)
+    if pa is None or pb is None:
+        return True
+    return pa == pb
 
 
 def _extract_origin(url: str | None) -> str:
@@ -291,8 +363,20 @@ def _extract_origin(url: str | None) -> str:
         return ""
     with contextlib.suppress(Exception):
         parsed = urllib.parse.urlsplit(url)
-        if parsed.scheme and parsed.netloc:
-            return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+        scheme = parsed.scheme.lower()
+        hostname = (parsed.hostname or "").lower()
+        if scheme and hostname:
+            host_fmt = f"[{hostname}]" if ":" in hostname else hostname
+            port = parsed.port
+            if (
+                port is None
+                or (scheme == "http" and port == 80)
+                or (scheme == "https" and port == 443)
+            ):
+                return f"{scheme}://{host_fmt}"
+            return f"{scheme}://{host_fmt}:{port}"
+        if scheme and parsed.netloc:
+            return f"{scheme}://{parsed.netloc.lower()}"
     return ""
 
 
@@ -666,6 +750,7 @@ class CDPBridge:
         env: Mapping[str, str] | None = None,
         ws_connector: Callable[..., Awaitable[Any]] | None = None,
         http_json_fetcher: Callable[[str, float], dict[str, Any] | None] | None = None,
+        extension_bridge: ExtensionBridge | None = None,
     ) -> None:
         self._explicit_ws_url = ws_url
         self._devtools_port_path = Path(devtools_port_path) if devtools_port_path else None
@@ -678,12 +763,16 @@ class CDPBridge:
         self._env = env
         self._ws_connector = ws_connector
         self._http_json_fetcher = http_json_fetcher
+        self._extension_bridge = extension_bridge
+        self._last_transport: str | None = None
 
         self._cache_lock = threading.RLock()
         self._refs_by_target: dict[str, dict[str, CachedCDPRef]] = {}
         self._latest_refs: dict[str, CachedCDPRef] = {}
         self._last_target_id: str | None = None
         self._last_ws_url: str | None = None
+        self._last_snapshot_transport: str | None = None
+        self._last_cdp_snapshot_monotonic: float = 0.0
 
         # Persistent browser-level WebSocket pool (lazily opened & reused per loop/browser)
         self._state_lock = threading.RLock()
@@ -695,9 +784,120 @@ class CDPBridge:
         self._bg_loop: asyncio.AbstractEventLoop | None = None
         self._bg_thread: threading.Thread | None = None
 
+    def _resolve_extension_bridge(
+        self,
+        *,
+        preferred_browser: str | None = None,
+    ) -> ExtensionBridge | None:
+        ext = (
+            self._extension_bridge
+            if self._extension_bridge is not None
+            else get_default_extension_bridge()
+        )
+        if ext is None or not ext.is_connected:
+            return None
+        req_key = _normalize_browser_key(preferred_browser)
+        ext_key = _normalize_browser_key(ext.browser_name)
+        if req_key is not None and ext_key is not None and req_key != ext_key:
+            return None
+        return ext
+
+    @staticmethod
+    def _tab_to_target(tab: ExtensionTabInfo) -> CDPTargetInfo:
+        return CDPTargetInfo(
+            target_id=tab.target_id,
+            url=tab.url,
+            title=tab.title,
+            is_pwa=tab.is_pwa,
+            window_id=tab.window_id,
+            window_state=tab.window_state,
+            has_focus=tab.focused,
+            visibility_state="visible" if tab.active else "hidden",
+        )
+
+    def _adapt_extension_result(self, res: dict[str, Any]) -> dict[str, Any]:
+        out = dict(res)
+        out["cdp_available"] = True
+        out["transport"] = "mv3_extension"
+        if "source" in out:
+            out["source"] = "cdp"
+        if isinstance(out.get("elements"), list):
+            compact_elements: list[dict[str, Any]] = []
+            for el in out["elements"]:
+                if not isinstance(el, Mapping):
+                    continue
+                item: dict[str, Any] = {
+                    "ref": str(el.get("ref") or ""),
+                    "role": str(el.get("role") or ""),
+                    "name": str(el.get("name") or ""),
+                    "enabled": bool(el.get("enabled", not el.get("disabled", False))),
+                    "focused": bool(el.get("focused", False)),
+                }
+                if el.get("value") is not None:
+                    item["value"] = str(el["value"])
+                rect = el.get("rect")
+                if isinstance(rect, Mapping):
+                    with contextlib.suppress(TypeError, ValueError):
+                        rx = float(rect.get("x", 0))
+                        ry = float(rect.get("y", 0))
+                        rw = float(rect.get("width", 0))
+                        rh = float(rect.get("height", 0))
+                        item["x"] = int(round(rx + rw / 2.0))
+                        item["y"] = int(round(ry + rh / 2.0))
+                compact_elements.append(item)
+            out["elements"] = compact_elements
+        self._last_transport = "mv3_extension"
+        return out
+
+    @staticmethod
+    def _is_non_extension_target_id(target_id: str | None) -> bool:
+        """Return True when target_id is explicitly provided and not a numeric MV3 tab ID."""
+        if target_id is None:
+            return False
+        s = str(target_id).strip()
+        return bool(s) and not s.isdigit()
+
+    def _tag_cdp_result(self, res: dict[str, Any]) -> dict[str, Any]:
+        out = dict(res)
+        out.setdefault("transport", "cdp")
+        self._last_transport = "cdp"
+        return out
+
+    def _cdp_unavailable_tagged(self, message: str) -> dict[str, Any]:
+        return self._tag_cdp_result(_cdp_unavailable_payload(message))
+
+    def _restricted_fallback_payload(
+        self,
+        restricted_res: dict[str, Any],
+        *,
+        include_source: bool = False,
+    ) -> dict[str, Any]:
+        self._last_transport = "mv3_extension"
+        out: dict[str, Any] = {
+            **restricted_res,
+            "cdp_available": False,
+            "transport": "mv3_extension",
+            "hint": CDP_REMOTE_DEBUGGING_HINT,
+        }
+        if include_source:
+            out["source"] = "cdp"
+        return out
+
+    @property
+    def extension_connected(self) -> bool:
+        """Return True when a zero-banner MV3 browser extension is connected."""
+        return self._resolve_extension_bridge() is not None
+
+    @property
+    def last_transport(self) -> str | None:
+        """Return the transport used by the most recent browser call ('mv3_extension' or 'cdp')."""
+        return self._last_transport
+
     @property
     def is_connected(self) -> bool:
-        """Return True if any persistent browser WebSocket connection is currently open."""
+        """Return True if an MV3 extension or any persistent browser CDP WS is currently open."""
+        if self._resolve_extension_bridge() is not None:
+            return True
         with self._state_lock:
             return any(entry.conn.is_open for entry in self._pool.values())
 
@@ -1494,27 +1694,44 @@ class CDPBridge:
         # Prioritize hint-matching targets first, then single-tab windows (potential PWAs),
         # then remaining multi-tab targets when bounding eval probes on large sessions.
         hint_clean = _strip_browser_title_suffix((title_hint or "").strip().lower())
+        url_clean = (url_hint or "").strip().lower()
+        url_trimmed = url_clean.rstrip("/")
         url_host = _normalize_host(url_hint) if url_hint else ""
         hint_idxs: list[int] = []
-        if hint_clean or url_host:
+        if hint_clean or url_host or url_clean:
             for i, item in enumerate(page_items):
                 item_title = _strip_browser_title_suffix(str(item.get("title") or "").lower())
-                item_host = _normalize_host(str(item.get("url") or ""))
+                item_url_raw = str(item.get("url") or "")
+                item_url_clean = item_url_raw.strip().lower()
+                item_host = _normalize_host(item_url_raw)
                 title_hit = bool(
                     hint_clean
                     and item_title
                     and (hint_clean in item_title or item_title in hint_clean)
                 )
+                exact_url_hit = bool(
+                    url_clean
+                    and item_url_clean
+                    and (
+                        item_url_clean == url_clean
+                        or (url_trimmed and item_url_clean.rstrip("/") == url_trimmed)
+                    )
+                )
                 host_hit = bool(
                     url_host
                     and item_host
+                    and _schemes_compatible(url_hint, item_url_raw)
+                    and _ports_compatible(url_hint, item_url_raw)
                     and (
                         item_host == url_host
-                        or item_host.endswith(f".{url_host}")
-                        or url_host.endswith(f".{item_host}")
+                        or (
+                            "." in url_host
+                            and "." in item_host
+                            and item_host.endswith(f".{url_host}")
+                        )
                     )
                 )
-                if title_hit or host_hit:
+                if title_hit or exact_url_hit or host_hit:
                     hint_idxs.append(i)
 
         probe_indices: set[int] = set()
@@ -1550,14 +1767,181 @@ class CDPBridge:
         *,
         preferred_browser: str | None = None,
     ) -> list[CDPTargetInfo]:
-        """Connect (or reuse persistent WS), list, and classify all open Chromium page targets."""
+        """List and classify all open Chromium tabs/PWAs (preferring connected MV3 extension)."""
+        ext = self._resolve_extension_bridge(preferred_browser=preferred_browser)
+        if ext is not None:
+            try:
+                tabs = await ext.list_tabs()
+                self._last_transport = "mv3_extension"
+                return [self._tab_to_target(t) for t in tabs]
+            except (
+                ExtensionUnavailableError,
+                ExtensionRestrictedPageError,
+                ExtensionCommandError,
+                TimeoutError,
+            ) as exc:
+                logger.debug("Extension list_tabs failed (%s); falling back to CDP.", exc)
 
         async def _op(
             conn: _CDPConnection, _mark_mutated: Callable[[], None]
         ) -> list[CDPTargetInfo]:
             return await self._list_targets_on_conn(conn)
 
-        return await self._call_with_conn(_op, preferred_browser=preferred_browser)
+        targets = await self._call_with_conn(_op, preferred_browser=preferred_browser)
+        self._last_transport = "cdp"
+        return targets
+
+    async def list_tabs(
+        self,
+        *,
+        preferred_browser: str | None = None,
+    ) -> dict[str, Any]:
+        """Return structured open tabs & PWA app windows (MV3 extension first, CDP fallback)."""
+        ext_err: Exception | None = None
+        ext = self._resolve_extension_bridge(preferred_browser=preferred_browser)
+        if ext is not None:
+            try:
+                tabs = await ext.list_tabs()
+                self._last_transport = "mv3_extension"
+                return {
+                    "ok": True,
+                    "cdp_available": True,
+                    "transport": "mv3_extension",
+                    "count": len(tabs),
+                    "tabs": [t.to_dict() for t in tabs],
+                }
+            except (ExtensionUnavailableError, ExtensionRestrictedPageError) as exc:
+                logger.debug("Extension list_tabs unavailable (%s); falling back to CDP.", exc)
+            except (TimeoutError, ExtensionCommandError) as exc:
+                ext_err = exc
+                logger.debug("Extension list_tabs error (%s); attempting CDP fallback.", exc)
+
+        async def _op(
+            conn: _CDPConnection, _mark_mutated: Callable[[], None]
+        ) -> list[CDPTargetInfo]:
+            return await self._list_targets_on_conn(conn)
+
+        try:
+            targets = await self._call_with_conn(_op, preferred_browser=preferred_browser)
+        except CDPUnavailableError as exc:
+            if ext_err is not None:
+                self._last_transport = "mv3_extension"
+                return {
+                    "ok": False,
+                    "cdp_available": False,
+                    "transport": "mv3_extension",
+                    "status": "timeout" if isinstance(ext_err, TimeoutError) else "extension_error",
+                    "count": 0,
+                    "tabs": [],
+                    "error": str(ext_err),
+                }
+            return self._cdp_unavailable_tagged(str(exc))
+        except (
+            CDPCommandError,
+            TimeoutError,
+            OSError,
+            websockets.WebSocketException,
+            EOFError,
+        ) as exc:
+            return self._tag_cdp_result(
+                {
+                    "ok": False,
+                    "cdp_available": True,
+                    "status": "cdp_error",
+                    "count": 0,
+                    "tabs": [],
+                    "error": str(exc),
+                }
+            )
+
+        return self._tag_cdp_result(
+            {
+                "ok": True,
+                "cdp_available": True,
+                "count": len(targets),
+                "tabs": [
+                    {
+                        "id": t.target_id,
+                        "target_id": t.target_id,
+                        "window_id": t.window_id,
+                        "window_type": "app" if t.is_pwa else "normal",
+                        "window_state": t.window_state,
+                        "title": t.title,
+                        "url": t.url,
+                        "active": t.visibility_state == "visible",
+                        "focused": t.has_focus,
+                        "audible": False,
+                        "is_pwa": t.is_pwa,
+                    }
+                    for t in targets
+                ],
+            }
+        )
+
+    async def open_or_focus_url(
+        self,
+        url: str,
+        *,
+        prefer_pwa: bool = False,
+        reuse_existing: bool = True,
+        create_if_missing: bool = True,
+        focus_window: bool = True,
+        settle_timeout_s: float = DEFAULT_NAV_SETTLE_TIMEOUT_S,
+        preferred_browser: str | None = None,
+    ) -> dict[str, Any]:
+        """Open or reuse an HTTP(S) tab/PWA via MV3 extension first, falling back to CDP."""
+        if not isinstance(url, str) or not url.strip().lower().startswith(("http://", "https://")):
+            raise ValueError(
+                f"open_or_focus_url only supports http:// and https:// URLs, got {url!r}."
+            )
+        clean_url = url.strip()
+        restricted_res: dict[str, Any] | None = None
+        ext = self._resolve_extension_bridge(preferred_browser=preferred_browser)
+        if ext is not None:
+            try:
+                ext_res = await ext.open_or_focus_url(
+                    clean_url,
+                    prefer_pwa=prefer_pwa,
+                    reuse_existing=reuse_existing,
+                    create_if_missing=create_if_missing,
+                    focus_window=focus_window,
+                    settle_timeout_s=settle_timeout_s,
+                )
+                if ext_res.get("status") == "restricted_page":
+                    restricted_res = ext_res
+                    logger.debug(
+                        "Extension open_or_focus_url returned restricted_page; falling back to CDP."
+                    )
+                else:
+                    return self._adapt_extension_result(ext_res)
+            except (ExtensionUnavailableError, ExtensionRestrictedPageError) as exc:
+                logger.debug(
+                    "Extension open_or_focus_url unavailable (%s); falling back to CDP.", exc
+                )
+            except (TimeoutError, ExtensionCommandError) as exc:
+                self._last_transport = "mv3_extension"
+                return {
+                    "ok": False,
+                    "cdp_available": True,
+                    "transport": "mv3_extension",
+                    "status": "timeout" if isinstance(exc, TimeoutError) else "extension_error",
+                    "url": clean_url,
+                    "error": str(exc),
+                    "verification_scope": "browser_dom",
+                    "goal_verified": False,
+                }
+
+        cdp_res = await self.cdp_navigate(
+            clean_url,
+            prefer_pwa=prefer_pwa,
+            create_if_missing=create_if_missing,
+            settle_timeout_s=settle_timeout_s,
+            preferred_browser=preferred_browser,
+            _skip_extension=True,
+        )
+        if cdp_res.get("cdp_available") is False and restricted_res is not None:
+            return self._restricted_fallback_payload(restricted_res)
+        return cdp_res
 
     def _select_target_from_list(
         self,
@@ -1566,6 +1950,7 @@ class CDPBridge:
         *,
         prefer_pwa: bool | None = False,
         title_hint: str | None = None,
+        require_match: bool = False,
     ) -> CDPTargetInfo | None:
         """Select the best matching target strictly respecting PWA vs. regular-tab boundaries."""
         if not targets:
@@ -1581,31 +1966,52 @@ class CDPBridge:
         if not pool:
             return None
 
+        target_url_clean = (origin_or_host or "").strip().lower()
+        target_url_trimmed = target_url_clean.rstrip("/")
         target_origin = _extract_origin(origin_or_host)
         target_host = _normalize_host(origin_or_host)
-        target_brand = _host_brand_token(target_host) if target_host else ""
+        allow_brand_fallback = bool(target_host) and not _is_domain_or_url_hint(
+            origin_or_host, target_host
+        )
+        target_brand = _host_brand_token(target_host) if allow_brand_fallback else ""
         hint_raw_low = " ".join((title_hint or "").strip().lower().split())
         hint_clean = _strip_browser_title_suffix(hint_raw_low)
 
         def _score(t: CDPTargetInfo) -> tuple[int, int, int, int, int]:
+            t_url_clean = (t.url or "").strip().lower()
+            t_url_trimmed = t_url_clean.rstrip("/")
             t_origin = _extract_origin(t.url)
             t_host = _normalize_host(t.url)
-            t_brand = _host_brand_token(t_host) if t_host else ""
+            t_brand = _host_brand_token(t_host) if (allow_brand_fallback and t_host) else ""
             t_title_low = " ".join((t.title or "").strip().lower().split())
             t_title_clean = _strip_browser_title_suffix(t_title_low)
 
             match_rank = 0
-            if target_origin and t_origin and t_origin == target_origin:
+            if (
+                ("://" in target_url_clean or target_url_clean.startswith("about:"))
+                and t_url_clean
+                and (
+                    t_url_clean == target_url_clean
+                    or (target_url_trimmed and t_url_trimmed == target_url_trimmed)
+                )
+            ):
+                match_rank = 6
+            elif target_origin and t_origin and t_origin == target_origin:
                 match_rank = 5
-            elif target_host and t_host and (
-                t_host == target_host
-                or t_host.endswith(f".{target_host}")
-                or target_host.endswith(f".{t_host}")
+            elif (
+                target_host
+                and t_host
+                and _schemes_compatible(origin_or_host, t.url)
+                and _ports_compatible(origin_or_host, t.url)
+                and (
+                    t_host == target_host
+                    or ("." in target_host and "." in t_host and t_host.endswith(f".{target_host}"))
+                )
             ):
                 match_rank = 4
-            elif target_brand and t_brand and target_brand == t_brand:
+            elif allow_brand_fallback and target_brand and t_brand and target_brand == t_brand:
                 match_rank = 3
-            elif target_brand and target_brand in t_title_low:
+            elif allow_brand_fallback and target_brand and target_brand in t_title_low:
                 match_rank = 2
 
             title_rank = 0
@@ -1629,8 +2035,8 @@ class CDPBridge:
         scored = sorted(pool, key=_score, reverse=True)
         best = scored[0]
 
-        if prefer_pwa is True and (origin_or_host or title_hint):
-            # Strict origin/host/title match required for PWAs so we never hijack an unrelated PWA
+        if (prefer_pwa is True or require_match) and (origin_or_host or title_hint):
+            # Strict origin/host/title match required so we never hijack an unrelated tab/PWA
             best_score = _score(best)
             if best_score[0] == 0 and best_score[1] == 0:
                 return None
@@ -1692,7 +2098,11 @@ class CDPBridge:
                 else:
                     cur_parts = urllib.parse.urlsplit(cur_url)
                     exp_parts = urllib.parse.urlsplit(expected_url)
-                    same_host = _normalize_host(cur_url) == _normalize_host(expected_url)
+                    same_host = (
+                        _normalize_host(cur_url) == _normalize_host(expected_url)
+                        and _schemes_compatible(cur_url, expected_url)
+                        and _ports_compatible(cur_url, expected_url)
+                    )
                     same_path = cur_parts.path.rstrip("/") == exp_parts.path.rstrip("/")
                     same_query = (not exp_parts.query) or (cur_parts.query == exp_parts.query)
                     url_settled = same_host and same_path and same_query
@@ -1733,8 +2143,43 @@ class CDPBridge:
         create_if_missing: bool = True,
         settle_timeout_s: float = DEFAULT_NAV_SETTLE_TIMEOUT_S,
         preferred_browser: str | None = None,
+        _skip_extension: bool = False,
     ) -> dict[str, Any]:
-        """Navigate a matched PWA or regular Chrome tab via CDP ``Page.navigate``."""
+        """Navigate a matched PWA or regular Chrome tab (MV3 extension first, CDP fallback)."""
+        restricted_res: dict[str, Any] | None = None
+        if not _skip_extension:
+            ext = self._resolve_extension_bridge(preferred_browser=preferred_browser)
+            if ext is not None:
+                try:
+                    ext_res = await ext.navigate(
+                        url,
+                        prefer_pwa=prefer_pwa,
+                        create_if_missing=create_if_missing,
+                        settle_timeout_s=settle_timeout_s,
+                        activate=True,
+                    )
+                    if ext_res.get("status") == "restricted_page":
+                        restricted_res = ext_res
+                        logger.debug(
+                            "Extension navigate returned restricted_page; falling back to CDP."
+                        )
+                    else:
+                        return self._adapt_extension_result(ext_res)
+                except (ExtensionUnavailableError, ExtensionRestrictedPageError) as exc:
+                    logger.debug("Extension navigate unavailable (%s); falling back to CDP.", exc)
+                except (TimeoutError, ExtensionCommandError) as exc:
+                    self._last_transport = "mv3_extension"
+                    return {
+                        "ok": False,
+                        "cdp_available": True,
+                        "transport": "mv3_extension",
+                        "status": "timeout" if isinstance(exc, TimeoutError) else "extension_error",
+                        "url": url,
+                        "requested_url": url,
+                        "error": str(exc),
+                        "verification_scope": "browser_dom",
+                        "goal_verified": False,
+                    }
 
         async def _op(
             conn: _CDPConnection, mark_mutated: Callable[[], None]
@@ -1841,9 +2286,13 @@ class CDPBridge:
                 await self._detach_quiet(conn, session_id)
 
         try:
-            return await self._call_with_conn(_op, preferred_browser=preferred_browser)
+            return self._tag_cdp_result(
+                await self._call_with_conn(_op, preferred_browser=preferred_browser)
+            )
         except CDPUnavailableError as exc:
-            return _cdp_unavailable_payload(str(exc))
+            if restricted_res is not None:
+                return self._restricted_fallback_payload(restricted_res)
+            return self._cdp_unavailable_tagged(str(exc))
         except (
             CDPCommandError,
             TimeoutError,
@@ -1851,13 +2300,15 @@ class CDPBridge:
             websockets.WebSocketException,
             EOFError,
         ) as exc:
-            return {
-                "ok": False,
-                "cdp_available": True,
-                "status": "cdp_error",
-                "url": url,
-                "error": str(exc),
-            }
+            return self._tag_cdp_result(
+                {
+                    "ok": False,
+                    "cdp_available": True,
+                    "status": "cdp_error",
+                    "url": url,
+                    "error": str(exc),
+                }
+            )
 
     async def cdp_get_active_page_state(
         self,
@@ -1868,6 +2319,28 @@ class CDPBridge:
         preferred_browser: str | None = None,
     ) -> dict[str, Any]:
         """Return lightweight ``{url, title, target_id, is_pwa}`` for the active browser page."""
+        ext = (
+            None
+            if self._is_non_extension_target_id(target_id)
+            else self._resolve_extension_bridge(preferred_browser=preferred_browser)
+        )
+        if ext is not None:
+            try:
+                ext_res = await ext.get_active_page_state(
+                    target_id=target_id,
+                    prefer_pwa=prefer_pwa,
+                    title_hint=title_hint,
+                )
+                return self._adapt_extension_result(ext_res)
+            except (
+                ExtensionUnavailableError,
+                ExtensionRestrictedPageError,
+                ExtensionCommandError,
+                TimeoutError,
+            ) as exc:
+                logger.debug(
+                    "Extension get_active_page_state failed (%s); falling back to CDP.", exc
+                )
 
         async def _op(
             conn: _CDPConnection, _mark_mutated: Callable[[], None]
@@ -1906,7 +2379,9 @@ class CDPBridge:
             }
 
         try:
-            return await self._call_with_conn(_op, preferred_browser=preferred_browser)
+            return self._tag_cdp_result(
+                await self._call_with_conn(_op, preferred_browser=preferred_browser)
+            )
         except (
             CDPUnavailableError,
             CDPCommandError,
@@ -1915,7 +2390,7 @@ class CDPBridge:
             websockets.WebSocketException,
             EOFError,
         ) as exc:
-            return _cdp_unavailable_payload(str(exc))
+            return self._cdp_unavailable_tagged(str(exc))
 
     async def cdp_snapshot(
         self,
@@ -1928,9 +2403,71 @@ class CDPBridge:
         interactive_only: bool = False,
         preferred_browser: str | None = None,
     ) -> dict[str, Any]:
-        """Capture a compact, token-budgeted AXTree snapshot with deterministic refs ``b1..bN``."""
+        """Capture a token-budgeted ``b1..bN`` snapshot (MV3 extension first, CDP fallback)."""
         clamped_max = max(1, min(150, int(max_elements)))
         char_budget = max(500, int(max_chars))
+
+        restricted_res: dict[str, Any] | None = None
+        ext_err: Exception | None = None
+        ext = (
+            None
+            if self._is_non_extension_target_id(target_id)
+            else self._resolve_extension_bridge(preferred_browser=preferred_browser)
+        )
+        if ext is not None:
+            try:
+                ext_res = await ext.snapshot(
+                    target_id=target_id,
+                    max_elements=clamped_max,
+                    max_chars=char_budget,
+                    prefer_pwa=prefer_pwa,
+                    title_hint=title_hint,
+                    interactive_only=interactive_only,
+                )
+                if ext_res.get("status") == "restricted_page":
+                    restricted_res = ext_res
+                    logger.debug(
+                        "Extension snapshot returned restricted_page; falling back to CDP."
+                    )
+                else:
+                    if ext_res.get("ok"):
+                        with self._cache_lock:
+                            self._last_snapshot_transport = "mv3_extension"
+                    return self._adapt_extension_result(ext_res)
+            except (ExtensionUnavailableError, ExtensionRestrictedPageError) as exc:
+                if isinstance(exc, ExtensionRestrictedPageError):
+                    restricted_res = {
+                        "ok": False,
+                        "transport": "mv3_extension",
+                        "source": "mv3_extension",
+                        "status": "restricted_page",
+                        "url": exc.url,
+                        "window_title": "",
+                        "count": 0,
+                        "element_count": 0,
+                        "elements": [],
+                        "error": str(exc),
+                    }
+                logger.debug("Extension snapshot unavailable (%s); falling back to CDP.", exc)
+            except (TimeoutError, ExtensionCommandError) as exc:
+                ext_err = exc
+                logger.debug("Extension snapshot error (%s); attempting CDP fallback.", exc)
+
+        eff_url_hint = (
+            str(restricted_res.get("url") or "").strip() or None
+            if restricted_res is not None
+            else None
+        )
+        restricted_title = (
+            str(restricted_res.get("window_title") or restricted_res.get("title") or "").strip()
+            or None
+            if restricted_res is not None
+            else None
+        )
+        eff_title_hint = restricted_title or title_hint
+        skip_numeric_only_lookup = bool(
+            restricted_res is not None and target_id and str(target_id).strip().isdigit()
+        )
 
         async def _op(
             conn: _CDPConnection, _mark_mutated: Callable[[], None]
@@ -1938,19 +2475,37 @@ class CDPBridge:
             session_id = ""
             try:
                 chosen: CDPTargetInfo | None = None
-                if target_id:
+                if target_id and not skip_numeric_only_lookup:
                     matched_only = await self._list_targets_on_conn(conn, only_target_id=target_id)
                     if matched_only:
                         chosen = matched_only[0]
                 if chosen is None:
-                    targets = await self._list_targets_on_conn(conn, title_hint=title_hint)
+                    targets = await self._list_targets_on_conn(
+                        conn,
+                        title_hint=eff_title_hint,
+                        url_hint=eff_url_hint,
+                    )
+                    require_restricted_match = bool(
+                        restricted_res is not None
+                        and (eff_url_hint or eff_title_hint)
+                        and len(targets) > 1
+                    )
                     chosen = self._select_target_from_list(
                         targets,
-                        None,
+                        eff_url_hint,
                         prefer_pwa=prefer_pwa,
-                        title_hint=title_hint,
+                        title_hint=eff_title_hint,
+                        require_match=require_restricted_match,
                     )
                 if chosen is None:
+                    if restricted_res is not None:
+                        return {
+                            **restricted_res,
+                            "ok": False,
+                            "cdp_available": True,
+                            "source": "cdp",
+                            "status": "restricted_page",
+                        }
                     return {
                         "ok": False,
                         "cdp_available": True,
@@ -2057,6 +2612,8 @@ class CDPBridge:
                     self._refs_by_target[chosen.target_id] = dict(cached_map)
                     self._latest_refs = dict(cached_map)
                     self._last_target_id = chosen.target_id
+                    self._last_snapshot_transport = "cdp"
+                    self._last_cdp_snapshot_monotonic = time.perf_counter()
 
                 return {
                     "ok": True,
@@ -2078,9 +2635,27 @@ class CDPBridge:
                 await self._detach_quiet(conn, session_id)
 
         try:
-            return await self._call_with_conn(_op, preferred_browser=preferred_browser)
+            return self._tag_cdp_result(
+                await self._call_with_conn(_op, preferred_browser=preferred_browser)
+            )
         except CDPUnavailableError as exc:
-            return _cdp_unavailable_payload(str(exc))
+            if restricted_res is not None:
+                return self._restricted_fallback_payload(restricted_res, include_source=True)
+            if ext_err is not None:
+                self._last_transport = "mv3_extension"
+                return {
+                    "ok": False,
+                    "cdp_available": False,
+                    "source": "cdp",
+                    "transport": "mv3_extension",
+                    "status": "timeout" if isinstance(ext_err, TimeoutError) else "extension_error",
+                    "window_title": "",
+                    "count": 0,
+                    "element_count": 0,
+                    "elements": [],
+                    "error": str(ext_err),
+                }
+            return self._cdp_unavailable_tagged(str(exc))
         except (
             CDPCommandError,
             TimeoutError,
@@ -2088,17 +2663,19 @@ class CDPBridge:
             websockets.WebSocketException,
             EOFError,
         ) as exc:
-            return {
-                "ok": False,
-                "cdp_available": True,
-                "source": "cdp",
-                "status": "cdp_error",
-                "window_title": "",
-                "count": 0,
-                "element_count": 0,
-                "elements": [],
-                "error": str(exc),
-            }
+            return self._tag_cdp_result(
+                {
+                    "ok": False,
+                    "cdp_available": True,
+                    "source": "cdp",
+                    "status": "cdp_error",
+                    "window_title": "",
+                    "count": 0,
+                    "element_count": 0,
+                    "elements": [],
+                    "error": str(exc),
+                }
+            )
 
     def _lookup_cached_ref(
         self,
@@ -2106,17 +2683,9 @@ class CDPBridge:
         target_id: str | None = None,
     ) -> CachedCDPRef | None:
         with self._cache_lock:
-            if target_id and target_id in self._refs_by_target:
-                entry = self._refs_by_target[target_id].get(norm_ref)
-                if entry is not None:
-                    return entry
-            entry = self._latest_refs.get(norm_ref)
-            if entry is not None:
-                return entry
-            for target_refs in self._refs_by_target.values():
-                if norm_ref in target_refs:
-                    return target_refs[norm_ref]
-        return None
+            if target_id is not None:
+                return self._refs_by_target.get(target_id, {}).get(norm_ref)
+            return self._latest_refs.get(norm_ref)
 
     async def cdp_act(
         self,
@@ -2124,15 +2693,19 @@ class CDPBridge:
         action: str = "click",
         *,
         text: str | None = None,
+        value: str | None = None,
         key: str | None = None,
         target_id: str | None = None,
+        delta_x: int = 0,
+        delta_y: int = 0,
+        direction: str | None = None,
         settle_timeout_s: float = DEFAULT_ACT_SETTLE_TIMEOUT_S,
         preferred_browser: str | None = None,
     ) -> dict[str, Any]:
-        """Execute a CDP action (click/double_click/right_click/type/set_value/clear/press)."""
+        """Execute a browser DOM action (MV3 extension first, CDP fallback)."""
         norm_ref = normalize_cdp_ref(ref)
         act_norm = (action or "").strip().lower()
-        valid_actions = {
+        cdp_valid_actions = {
             "click",
             "double_click",
             "right_click",
@@ -2141,39 +2714,141 @@ class CDPBridge:
             "clear",
             "press",
         }
-        if act_norm not in valid_actions:
+        ext_extra_actions = {"select", "scroll", "focus"}
+        all_valid_actions = cdp_valid_actions | ext_extra_actions
+
+        eff_text = text if text is not None else value
+        if act_norm not in all_valid_actions:
             raise ValueError(
-                f"Unsupported CDP action {action!r}. Must be one of {sorted(valid_actions)}."
+                f"Unsupported CDP action {action!r}. Must be one of {sorted(cdp_valid_actions)}."
             )
-        if act_norm in {"type", "set_value"} and (text is None or not isinstance(text, str)):
+        if act_norm in {"type", "set_value"} and (
+            eff_text is None or not isinstance(eff_text, str)
+        ):
             raise ValueError(f"text must be provided as a string for CDP action {act_norm!r}.")
         if act_norm == "press" and (not isinstance(key, str) or not key.strip()):
             raise ValueError("key must be a non-empty string for CDP action 'press'.")
+        if act_norm == "select" and (eff_text is None or not isinstance(eff_text, str)):
+            raise ValueError("value/text must be provided as a string for action 'select'.")
 
+        target_id = (str(target_id).strip() or None) if target_id is not None else None
         cached = self._lookup_cached_ref(norm_ref, target_id=target_id)
-        if cached is None:
-            return {
-                "ok": False,
-                "cdp_available": True,
-                "source": "cdp",
-                "status": "stale_ref",
-                "ref": norm_ref,
-                "action": act_norm,
-                "error": (
-                    f"Unknown or stale browser ref {ref!r}. Call ui_snapshot() to refresh refs."
-                ),
-            }
-        if cached.backend_dom_node_id is None:
-            return {
-                "ok": False,
-                "cdp_available": True,
-                "source": "cdp",
-                "status": "non_interactive_ref",
-                "ref": norm_ref,
-                "action": act_norm,
-                "error": f"Element {norm_ref!r} has no backendDOMNodeId and cannot be acted on.",
-            }
+        restricted_res: dict[str, Any] | None = None
+        non_ext_target = self._is_non_extension_target_id(target_id)
+        ext = (
+            None
+            if non_ext_target
+            else self._resolve_extension_bridge(preferred_browser=preferred_browser)
+        )
+        ext_has_ref = ext is not None and (
+            ext.has_cached_ref(norm_ref, target_id=target_id)
+            or (target_id is not None and str(target_id).strip().isdigit())
+        )
+        ext_snap_mono = ext.last_snapshot_monotonic if ext is not None else 0.0
+        with self._cache_lock:
+            cdp_snap_mono = self._last_cdp_snapshot_monotonic
+            last_snap_transport = self._last_snapshot_transport
 
+        cdp_owns_latest = (
+            target_id is None
+            and last_snap_transport == "cdp"
+            and cdp_snap_mono > 0.0
+            and cdp_snap_mono >= ext_snap_mono
+        )
+        ext_owns_latest = (
+            target_id is None
+            and not cdp_owns_latest
+            and (
+                last_snap_transport == "mv3_extension"
+                or (ext is not None and ext_snap_mono > cdp_snap_mono)
+            )
+        )
+        should_use_extension = (
+            ext is not None
+            and not cdp_owns_latest
+            and (
+                ext_owns_latest
+                or act_norm in ext_extra_actions
+                or ext_has_ref
+                or cached is None
+            )
+        )
+        if should_use_extension and ext is not None:
+            try:
+                ext_res = await ext.act(
+                    norm_ref,
+                    act_norm,
+                    text=eff_text,
+                    key=key,
+                    target_id=target_id,
+                    delta_x=delta_x,
+                    delta_y=delta_y,
+                    direction=direction,
+                    settle_timeout_s=settle_timeout_s,
+                )
+                if ext_res.get("status") == "restricted_page":
+                    restricted_res = ext_res
+                    logger.debug("Extension act returned restricted_page; falling back to CDP.")
+                else:
+                    return self._adapt_extension_result(ext_res)
+            except (ExtensionUnavailableError, ExtensionRestrictedPageError) as exc:
+                logger.debug("Extension act unavailable (%s); falling back to CDP.", exc)
+            except (TimeoutError, ExtensionCommandError) as exc:
+                self._last_transport = "mv3_extension"
+                return {
+                    "ok": False,
+                    "cdp_available": True,
+                    "source": "cdp",
+                    "transport": "mv3_extension",
+                    "status": "timeout" if isinstance(exc, TimeoutError) else "extension_error",
+                    "ref": norm_ref,
+                    "action": act_norm,
+                    "target_id": target_id,
+                    "error": str(exc),
+                    "verification_scope": "browser_dom",
+                    "goal_verified": False,
+                }
+
+        if act_norm not in cdp_valid_actions:
+            if restricted_res is not None:
+                return self._restricted_fallback_payload(restricted_res, include_source=True)
+            raise ValueError(
+                f"Unsupported CDP action {action!r}. Must be one of {sorted(cdp_valid_actions)}."
+            )
+
+        if cached is None or ext_owns_latest:
+            if restricted_res is not None:
+                return self._restricted_fallback_payload(restricted_res, include_source=True)
+            return self._tag_cdp_result(
+                {
+                    "ok": False,
+                    "cdp_available": True,
+                    "source": "cdp",
+                    "status": "stale_ref",
+                    "stale_ref": True,
+                    "ref": norm_ref,
+                    "action": act_norm,
+                    "error": (
+                        f"Unknown or stale browser ref {ref!r}. Call ui_snapshot() to refresh refs."
+                    ),
+                }
+            )
+        if cached.backend_dom_node_id is None:
+            return self._tag_cdp_result(
+                {
+                    "ok": False,
+                    "cdp_available": True,
+                    "source": "cdp",
+                    "status": "non_interactive_ref",
+                    "ref": norm_ref,
+                    "action": act_norm,
+                    "error": (
+                        f"Element {norm_ref!r} has no backendDOMNodeId and cannot be acted on."
+                    ),
+                }
+            )
+
+        text = eff_text
         resolved_target_id = target_id or cached.target_id
 
         async def _op(
@@ -2392,9 +3067,13 @@ class CDPBridge:
 
         eff_browser = preferred_browser or cached.browser_key
         try:
-            return await self._call_with_conn(_op, preferred_browser=eff_browser)
+            return self._tag_cdp_result(
+                await self._call_with_conn(_op, preferred_browser=eff_browser)
+            )
         except CDPUnavailableError as exc:
-            return _cdp_unavailable_payload(str(exc))
+            if restricted_res is not None:
+                return self._restricted_fallback_payload(restricted_res, include_source=True)
+            return self._cdp_unavailable_tagged(str(exc))
         except (
             CDPCommandError,
             TimeoutError,
@@ -2402,16 +3081,18 @@ class CDPBridge:
             websockets.WebSocketException,
             EOFError,
         ) as exc:
-            return {
-                "ok": False,
-                "cdp_available": True,
-                "source": "cdp",
-                "status": "cdp_error",
-                "ref": norm_ref,
-                "action": act_norm,
-                "target_id": resolved_target_id,
-                "error": str(exc),
-            }
+            return self._tag_cdp_result(
+                {
+                    "ok": False,
+                    "cdp_available": True,
+                    "source": "cdp",
+                    "status": "cdp_error",
+                    "ref": norm_ref,
+                    "action": act_norm,
+                    "target_id": resolved_target_id,
+                    "error": str(exc),
+                }
+            )
 
     async def cdp_navigate_history(
         self,
@@ -2423,10 +3104,73 @@ class CDPBridge:
         settle_timeout_s: float = DEFAULT_ACT_SETTLE_TIMEOUT_S,
         preferred_browser: str | None = None,
     ) -> dict[str, Any]:
-        """Navigate back/forward via ``Page.getNavigationHistory`` + ``navigateToHistoryEntry``."""
+        """Navigate back/forward (MV3 extension first, CDP history fallback)."""
         dir_norm = (direction or "").strip().lower()
         if dir_norm not in {"back", "forward"}:
             raise ValueError(f"direction must be 'back' or 'forward', got {direction!r}.")
+
+        restricted_res: dict[str, Any] | None = None
+        ext = (
+            None
+            if self._is_non_extension_target_id(target_id)
+            else self._resolve_extension_bridge(preferred_browser=preferred_browser)
+        )
+        if ext is not None:
+            try:
+                ext_res = await ext.navigate_history(
+                    dir_norm,
+                    target_id=target_id,
+                    prefer_pwa=prefer_pwa,
+                    title_hint=title_hint,
+                    settle_timeout_s=settle_timeout_s,
+                )
+                if ext_res.get("status") == "restricted_page":
+                    restricted_res = ext_res
+                else:
+                    return self._adapt_extension_result(ext_res)
+            except (ExtensionUnavailableError, ExtensionRestrictedPageError) as exc:
+                if isinstance(exc, ExtensionRestrictedPageError):
+                    restricted_res = {
+                        "ok": False,
+                        "transport": "mv3_extension",
+                        "status": "restricted_page",
+                        "direction": dir_norm,
+                        "url": exc.url,
+                        "error": str(exc),
+                        "verification_scope": "browser_dom",
+                        "goal_verified": False,
+                    }
+                logger.debug(
+                    "Extension navigate_history unavailable (%s); falling back to CDP.", exc
+                )
+            except (TimeoutError, ExtensionCommandError) as exc:
+                self._last_transport = "mv3_extension"
+                return {
+                    "ok": False,
+                    "cdp_available": True,
+                    "transport": "mv3_extension",
+                    "status": "timeout" if isinstance(exc, TimeoutError) else "extension_error",
+                    "direction": dir_norm,
+                    "error": str(exc),
+                    "verification_scope": "browser_dom",
+                    "goal_verified": False,
+                }
+
+        eff_url_hint = (
+            str(restricted_res.get("url") or "").strip() or None
+            if restricted_res is not None
+            else None
+        )
+        restricted_title = (
+            str(restricted_res.get("window_title") or restricted_res.get("title") or "").strip()
+            or None
+            if restricted_res is not None
+            else None
+        )
+        eff_title_hint = restricted_title or title_hint
+        skip_numeric_only_lookup = bool(
+            restricted_res is not None and target_id and str(target_id).strip().isdigit()
+        )
 
         async def _op(
             conn: _CDPConnection, mark_mutated: Callable[[], None]
@@ -2434,14 +3178,18 @@ class CDPBridge:
             session_id = ""
             try:
                 chosen: CDPTargetInfo | None = None
-                if target_id:
+                if target_id and not skip_numeric_only_lookup:
                     matched_only = await self._list_targets_on_conn(
                         conn, only_target_id=target_id
                     )
                     if matched_only:
                         chosen = matched_only[0]
                 if chosen is None:
-                    targets = await self._list_targets_on_conn(conn, title_hint=title_hint)
+                    targets = await self._list_targets_on_conn(
+                        conn,
+                        title_hint=eff_title_hint,
+                        url_hint=eff_url_hint,
+                    )
                     if prefer_pwa is True:
                         pool = [t for t in targets if t.is_pwa]
                     elif prefer_pwa is False:
@@ -2449,12 +3197,16 @@ class CDPBridge:
                     else:
                         pool = list(targets)
 
-                    if title_hint:
+                    if eff_url_hint or eff_title_hint:
+                        require_restricted_match = bool(
+                            restricted_res is not None and len(pool) > 1
+                        )
                         chosen = self._select_target_from_list(
                             pool,
-                            None,
+                            eff_url_hint,
                             prefer_pwa=prefer_pwa,
-                            title_hint=title_hint,
+                            title_hint=eff_title_hint,
+                            require_match=require_restricted_match,
                         )
                     else:
                         focused = [t for t in pool if t.has_focus]
@@ -2478,6 +3230,14 @@ class CDPBridge:
                                     pool, None, prefer_pwa=prefer_pwa
                                 )
                 if chosen is None:
+                    if restricted_res is not None:
+                        return {
+                            **restricted_res,
+                            "ok": False,
+                            "cdp_available": True,
+                            "status": "restricted_page",
+                            "direction": dir_norm,
+                        }
                     return {
                         "ok": False,
                         "cdp_available": True,
@@ -2556,9 +3316,13 @@ class CDPBridge:
                 await self._detach_quiet(conn, session_id)
 
         try:
-            return await self._call_with_conn(_op, preferred_browser=preferred_browser)
+            return self._tag_cdp_result(
+                await self._call_with_conn(_op, preferred_browser=preferred_browser)
+            )
         except CDPUnavailableError as exc:
-            return _cdp_unavailable_payload(str(exc))
+            if restricted_res is not None:
+                return self._restricted_fallback_payload(restricted_res)
+            return self._cdp_unavailable_tagged(str(exc))
         except (
             CDPCommandError,
             TimeoutError,
@@ -2566,15 +3330,250 @@ class CDPBridge:
             websockets.WebSocketException,
             EOFError,
         ) as exc:
-            return {
-                "ok": False,
-                "cdp_available": True,
-                "status": "cdp_error",
-                "direction": dir_norm,
-                "error": str(exc),
-            }
+            return self._tag_cdp_result(
+                {
+                    "ok": False,
+                    "cdp_available": True,
+                    "status": "cdp_error",
+                    "direction": dir_norm,
+                    "error": str(exc),
+                }
+            )
+
+    async def read_page_text(
+        self,
+        target_id: str | None = None,
+        *,
+        max_chars: int = 8000,
+        prefer_pwa: bool | None = None,
+        title_hint: str | None = None,
+        preferred_browser: str | None = None,
+    ) -> dict[str, Any]:
+        """Read clean visible page text (MV3 extension first, CDP fallback)."""
+        restricted_res: dict[str, Any] | None = None
+        ext_err: Exception | None = None
+        ext = (
+            None
+            if self._is_non_extension_target_id(target_id)
+            else self._resolve_extension_bridge(preferred_browser=preferred_browser)
+        )
+        if ext is not None:
+            try:
+                ext_res = await ext.read_text(
+                    target_id=target_id,
+                    max_chars=max_chars,
+                    prefer_pwa=prefer_pwa,
+                    title_hint=title_hint,
+                )
+                if ext_res.get("status") == "restricted_page":
+                    restricted_res = ext_res
+                else:
+                    return self._adapt_extension_result(ext_res)
+            except (ExtensionUnavailableError, ExtensionRestrictedPageError) as exc:
+                if isinstance(exc, ExtensionRestrictedPageError):
+                    restricted_res = {
+                        "ok": False,
+                        "transport": "mv3_extension",
+                        "status": "restricted_page",
+                        "url": exc.url,
+                        "title": "",
+                        "window_title": "",
+                        "error": str(exc),
+                        "text": "",
+                        "char_count": 0,
+                        "truncated": False,
+                    }
+                logger.debug("Extension read_text unavailable (%s); falling back to CDP.", exc)
+            except (TimeoutError, ExtensionCommandError) as exc:
+                ext_err = exc
+                logger.debug("Extension read_text error (%s); attempting CDP fallback.", exc)
+
+        eff_url_hint = (
+            str(restricted_res.get("url") or "").strip() or None
+            if restricted_res is not None
+            else None
+        )
+        restricted_title = (
+            str(restricted_res.get("window_title") or restricted_res.get("title") or "").strip()
+            or None
+            if restricted_res is not None
+            else None
+        )
+        eff_title_hint = restricted_title or title_hint
+        skip_numeric_only_lookup = bool(
+            restricted_res is not None and target_id and str(target_id).strip().isdigit()
+        )
+
+        limit = max(200, min(50000, int(max_chars)))
+
+        async def _op(
+            conn: _CDPConnection, _mark_mutated: Callable[[], None]
+        ) -> dict[str, Any]:
+            session_id = ""
+            try:
+                chosen: CDPTargetInfo | None = None
+                if target_id and not skip_numeric_only_lookup:
+                    matched_only = await self._list_targets_on_conn(conn, only_target_id=target_id)
+                    if matched_only:
+                        chosen = matched_only[0]
+                if chosen is None:
+                    targets = await self._list_targets_on_conn(
+                        conn,
+                        title_hint=eff_title_hint,
+                        url_hint=eff_url_hint,
+                    )
+                    require_restricted_match = bool(
+                        restricted_res is not None
+                        and (eff_url_hint or eff_title_hint)
+                        and len(targets) > 1
+                    )
+                    chosen = self._select_target_from_list(
+                        targets,
+                        eff_url_hint,
+                        prefer_pwa=prefer_pwa,
+                        title_hint=eff_title_hint,
+                        require_match=require_restricted_match,
+                    )
+                if chosen is None:
+                    if restricted_res is not None:
+                        return {
+                            **restricted_res,
+                            "ok": False,
+                            "cdp_available": True,
+                            "status": "restricted_page",
+                            "text": "",
+                            "char_count": 0,
+                            "truncated": False,
+                        }
+                    return {
+                        "ok": False,
+                        "cdp_available": True,
+                        "status": "no_active_target",
+                        "text": "",
+                        "char_count": 0,
+                        "truncated": False,
+                    }
+                session_id = await self._attach_flat(conn, chosen.target_id)
+                expr = (
+                    "(() => {"
+                    "  const el = document.querySelector('main')"
+                    "    || document.querySelector('article')"
+                    "    || document.querySelector('[role=\"main\"]') || document.body;"
+                    "  return el ? String(el.innerText || '') : '';"
+                    "})()"
+                )
+                res = await conn.send(
+                    "Runtime.evaluate",
+                    {"expression": expr, "returnByValue": True},
+                    session_id=session_id,
+                )
+                raw_text = str((res.get("result") or {}).get("value") or "").strip()
+                truncated = len(raw_text) > limit
+                text = raw_text[: max(1, limit - 1)].rstrip() + "…" if truncated else raw_text
+                return {
+                    "ok": True,
+                    "cdp_available": True,
+                    "status": "ok",
+                    "target_id": chosen.target_id,
+                    "is_pwa": chosen.is_pwa,
+                    "url": chosen.url,
+                    "title": chosen.title,
+                    "text": text,
+                    "char_count": len(text),
+                    "truncated": truncated,
+                }
+            finally:
+                await self._detach_quiet(conn, session_id)
+
+        try:
+            return self._tag_cdp_result(
+                await self._call_with_conn(_op, preferred_browser=preferred_browser)
+            )
+        except CDPUnavailableError as exc:
+            if restricted_res is not None:
+                return self._restricted_fallback_payload(restricted_res)
+            if ext_err is not None:
+                self._last_transport = "mv3_extension"
+                return {
+                    "ok": False,
+                    "cdp_available": False,
+                    "transport": "mv3_extension",
+                    "status": "timeout" if isinstance(ext_err, TimeoutError) else "extension_error",
+                    "text": "",
+                    "char_count": 0,
+                    "truncated": False,
+                    "error": str(ext_err),
+                }
+            return self._cdp_unavailable_tagged(str(exc))
+        except (
+            CDPCommandError,
+            TimeoutError,
+            OSError,
+            websockets.WebSocketException,
+            EOFError,
+        ) as exc:
+            return self._tag_cdp_result(
+                {
+                    "ok": False,
+                    "cdp_available": True,
+                    "status": "cdp_error",
+                    "text": "",
+                    "char_count": 0,
+                    "truncated": False,
+                    "error": str(exc),
+                }
+            )
 
     # ------------------------------------------------------------------ Sync wrappers
+
+    def list_tabs_sync(
+        self,
+        *,
+        preferred_browser: str | None = None,
+    ) -> dict[str, Any]:
+        return self._run_sync(self.list_tabs(preferred_browser=preferred_browser))
+
+    def open_or_focus_url_sync(
+        self,
+        url: str,
+        *,
+        prefer_pwa: bool = False,
+        reuse_existing: bool = True,
+        create_if_missing: bool = True,
+        focus_window: bool = True,
+        settle_timeout_s: float = DEFAULT_NAV_SETTLE_TIMEOUT_S,
+        preferred_browser: str | None = None,
+    ) -> dict[str, Any]:
+        return self._run_sync(
+            self.open_or_focus_url(
+                url,
+                prefer_pwa=prefer_pwa,
+                reuse_existing=reuse_existing,
+                create_if_missing=create_if_missing,
+                focus_window=focus_window,
+                settle_timeout_s=settle_timeout_s,
+                preferred_browser=preferred_browser,
+            )
+        )
+
+    def read_page_text_sync(
+        self,
+        target_id: str | None = None,
+        *,
+        max_chars: int = 8000,
+        prefer_pwa: bool | None = None,
+        title_hint: str | None = None,
+        preferred_browser: str | None = None,
+    ) -> dict[str, Any]:
+        return self._run_sync(
+            self.read_page_text(
+                target_id=target_id,
+                max_chars=max_chars,
+                prefer_pwa=prefer_pwa,
+                title_hint=title_hint,
+                preferred_browser=preferred_browser,
+            )
+        )
 
     def navigate_sync(
         self,
@@ -2624,8 +3623,12 @@ class CDPBridge:
         action: str = "click",
         *,
         text: str | None = None,
+        value: str | None = None,
         key: str | None = None,
         target_id: str | None = None,
+        delta_x: int = 0,
+        delta_y: int = 0,
+        direction: str | None = None,
         settle_timeout_s: float = DEFAULT_ACT_SETTLE_TIMEOUT_S,
         preferred_browser: str | None = None,
     ) -> dict[str, Any]:
@@ -2634,8 +3637,12 @@ class CDPBridge:
                 ref,
                 action,
                 text=text,
+                value=value,
                 key=key,
                 target_id=target_id,
+                delta_x=delta_x,
+                delta_y=delta_y,
+                direction=direction,
                 settle_timeout_s=settle_timeout_s,
                 preferred_browser=preferred_browser,
             )

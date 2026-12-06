@@ -130,7 +130,20 @@ from clea.tools.action_harness import (
     compute_state_diff,
     merge_tool_state_diff,
 )
-from clea.tools.cdp_bridge import close_default_cdp_bridge
+from clea.tools.cdp_bridge import (
+    close_default_cdp_bridge,
+    get_default_cdp_bridge,
+    has_explicit_default_cdp_bridge,
+)
+from clea.tools.extension_bridge import (
+    DEFAULT_EXT_BRIDGE_PORT,
+    EXT_BRIDGE_PORT_ENV,
+    EXT_BRIDGE_TOKEN_FILENAME,
+    ExtensionBridge,
+    extension_bridge_port_from_env,
+    get_default_extension_bridge,
+    set_default_extension_bridge,
+)
 from clea.tools.git_workspace import inspect_git_workspace
 from clea.tools.guards import (
     Win32FocusPreconditionBackend,
@@ -295,6 +308,9 @@ class CleaDaemon:
         view_fingerprint_fn: Callable[..., WindowViewFingerprint | None] | None = None,
         view_settle_seconds: float = 0.2,
         view_settle_fn: Callable[..., bool] | None = None,
+        extension_bridge: ExtensionBridge | None = None,
+        extension_bridge_port: int | None = None,
+        extension_bridge_token_file: Path | None = None,
     ) -> None:
         self.host = _validate_localhost(host)
         self.port = port
@@ -411,6 +427,35 @@ class CleaDaemon:
             self.agent.registry.get("inspect_screen")
         except KeyError:
             register_vision_tools(self.agent.registry, self.screen_vision_service)
+        self.extension_bridge: ExtensionBridge | None
+        if extension_bridge is not None:
+            self.extension_bridge = extension_bridge
+        else:
+            if extension_bridge_port is not None:
+                resolved_ext_port: int | None = extension_bridge_port
+            elif os.environ.get(EXT_BRIDGE_PORT_ENV) is not None:
+                resolved_ext_port = extension_bridge_port_from_env(
+                    default=0 if self.port == 0 else DEFAULT_EXT_BRIDGE_PORT
+                )
+            elif self.port == 0:
+                resolved_ext_port = 0
+            else:
+                resolved_ext_port = DEFAULT_EXT_BRIDGE_PORT
+            if resolved_ext_port is None:
+                self.extension_bridge = None
+            else:
+                ext_host = "::1" if self.host == "::1" else "127.0.0.1"
+                ext_token_path = (
+                    extension_bridge_token_file
+                    if extension_bridge_token_file is not None
+                    else (data_base_dir / EXT_BRIDGE_TOKEN_FILENAME)
+                )
+                self.extension_bridge = ExtensionBridge(
+                    host=ext_host,
+                    port=resolved_ext_port,
+                    token_file=ext_token_path,
+                    on_audit=lambda act, det: self._audit_log(act, **det),
+                )
 
     def _on_housekeeping_tick(self) -> None:
         """Periodic housekeeping tick called by background monitor loop."""
@@ -529,6 +574,18 @@ class CleaDaemon:
                     name="installed-apps-warmup",
                 )
             await self.timer_manager.start()
+            if self.extension_bridge is not None:
+                try:
+                    await self.extension_bridge.start()
+                    set_default_extension_bridge(self.extension_bridge)
+                except OSError as exc:
+                    logger.warning(
+                        "MV3 extension bridge failed to bind ws://%s:%d (%s); "
+                        "continuing with CDP fallback.",
+                        self.extension_bridge.host,
+                        self.extension_bridge.port,
+                        exc,
+                    )
         except Exception:
             if self._server is not None:
                 self._server.close()
@@ -573,6 +630,11 @@ class CleaDaemon:
             set_default_screen_vision_service(None)
         with contextlib.suppress(Exception):
             close_default_cdp_bridge()
+        if self.extension_bridge is not None:
+            if get_default_extension_bridge() is self.extension_bridge:
+                set_default_extension_bridge(None)
+            with contextlib.suppress(Exception):
+                await self.extension_bridge.stop()
         with contextlib.suppress(Exception):
             close_default_uia_com_engine()
         for t in list(self._idle_tasks.values()):
@@ -1292,6 +1354,25 @@ class CleaDaemon:
             self.agent.registry._audit.record_event(action=action, details=details)
         except Exception as exc:
             logger.warning("Failed to record audit event %s: %s", action, exc)
+
+    def _resolve_browser_transport(self, res: Any) -> str | None:
+        """Return 'mv3_extension' or 'cdp' when a browser bridge executed the operation."""
+        if not isinstance(res, dict):
+            return None
+        explicit = res.get("transport")
+        if explicit in {"mv3_extension", "cdp"}:
+            return str(explicit)
+        if res.get("cdp_used") or res.get("source") == "cdp":
+            if has_explicit_default_cdp_bridge():
+                last_t = get_default_cdp_bridge().last_transport
+                if last_t in {"mv3_extension", "cdp"}:
+                    return last_t
+            if res.get("status") == "cdp_unavailable" and res.get("cdp_available") is False:
+                return "cdp"
+            if self.extension_bridge is not None and self.extension_bridge.is_connected:
+                return "mv3_extension"
+            return "cdp"
+        return None
 
     def _resume_session_from_transcript(self, session_id: str) -> Session:
         self.agent.memory.validate_session_id(session_id)
@@ -3697,15 +3778,18 @@ class CleaDaemon:
                 res["protocol_scheme"] = res_scheme
         res = apply_verification_metadata("open_url", res)
         _, view_changed, _ = self._state_diff_telemetry(res)
-        self._audit_log(
-            "os_open_url",
-            url=req.params.url,
-            scheme=res_scheme or self._extract_url_scheme(res.get("url")),
-            browser=req.params.browser,
-            status=res.get("status"),
-            view_changed=view_changed,
-            goal_verified=res.get("goal_verified"),
-        )
+        browser_transport = self._resolve_browser_transport(res)
+        audit_open_url: dict[str, Any] = {
+            "url": req.params.url,
+            "scheme": res_scheme or self._extract_url_scheme(res.get("url")),
+            "browser": req.params.browser,
+            "status": res.get("status"),
+            "view_changed": view_changed,
+            "goal_verified": res.get("goal_verified"),
+        }
+        if browser_transport:
+            audit_open_url["transport"] = browser_transport
+        self._audit_log("os_open_url", **audit_open_url)
         model_cls = METHOD_RESULTS["os.open_url"]
         valid_fields = set(model_cls.model_fields.keys())
         filtered = {k: v for k, v in res.items() if k in valid_fields}
@@ -4322,37 +4406,40 @@ class CleaDaemon:
         )
         res = apply_verification_metadata("gui_action", res, action=p.action)
         sd_changed, view_changed, after_hwnd = self._state_diff_telemetry(res)
-        self._audit_log(
-            "os_gui_action",
-            gui_action=p.action,
-            status=res.get("status"),
-            coord_space=res.get("coord_space") or p.coord_space,
-            x=p.x if p.x is not None else res.get("x"),
-            y=p.y if p.y is not None else res.get("y"),
-            physical_x=(
+        gui_transport = self._resolve_browser_transport(res)
+        audit_gui: dict[str, Any] = {
+            "gui_action": p.action,
+            "status": res.get("status"),
+            "coord_space": res.get("coord_space") or p.coord_space,
+            "x": p.x if p.x is not None else res.get("x"),
+            "y": p.y if p.y is not None else res.get("y"),
+            "physical_x": (
                 res.get("physical_x")
                 if res.get("physical_x") is not None
                 else res.get("x")
             ),
-            physical_y=(
+            "physical_y": (
                 res.get("physical_y")
                 if res.get("physical_y") is not None
                 else res.get("y")
             ),
-            expected_hwnd=(
+            "expected_hwnd": (
                 res.get("expected_hwnd")
                 if res.get("expected_hwnd") is not None
                 else p.expected_hwnd
             ),
-            actual_hwnd=(
+            "actual_hwnd": (
                 res.get("actual_hwnd")
                 if res.get("actual_hwnd") is not None
                 else after_hwnd
             ),
-            state_diff_changed=sd_changed,
-            view_changed=view_changed,
-            goal_verified=res.get("goal_verified"),
-        )
+            "state_diff_changed": sd_changed,
+            "view_changed": view_changed,
+            "goal_verified": res.get("goal_verified"),
+        }
+        if gui_transport:
+            audit_gui["transport"] = gui_transport
+        self._audit_log("os_gui_action", **audit_gui)
         model_cls = METHOD_RESULTS["os.gui_action"]
         valid_fields = set(model_cls.model_fields.keys())
         filtered = {k: v for k, v in res.items() if k in valid_fields}
@@ -4395,12 +4482,15 @@ class CleaDaemon:
             )
             await self._respond(ws, req, error=err_msg)
             return
-        self._audit_log(
-            "os_ui_snapshot",
-            app_name=req.params.app_name,
-            count=res.get("count"),
-            ocr_element_count=res.get("ocr_element_count"),
-        )
+        snap_transport = self._resolve_browser_transport(res)
+        audit_snap: dict[str, Any] = {
+            "app_name": req.params.app_name,
+            "count": res.get("count"),
+            "ocr_element_count": res.get("ocr_element_count"),
+        }
+        if snap_transport:
+            audit_snap["transport"] = snap_transport
+        self._audit_log("os_ui_snapshot", **audit_snap)
         model_cls = METHOD_RESULTS["os.ui_snapshot"]
         valid_fields = set(model_cls.model_fields.keys())
         filtered = {k: v for k, v in res.items() if k in valid_fields}
@@ -4537,18 +4627,21 @@ class CleaDaemon:
                 res = self._sync_precomputed_view_into_state_diff(res)
         res = apply_verification_metadata("ui_act", res, action=p.action)
         _, view_changed, _ = self._state_diff_telemetry(res)
-        self._audit_log(
-            "os_ui_act",
-            ref=p.ref,
-            ui_action=p.action,
-            status=res.get("status"),
-            reason=res.get("reason"),
-            role=res.get("role"),
-            name=res.get("name"),
-            method=res.get("method"),
-            view_changed=view_changed if view_changed is not None else res.get("view_changed"),
-            goal_verified=res.get("goal_verified"),
-        )
+        act_transport = self._resolve_browser_transport(res)
+        audit_act: dict[str, Any] = {
+            "ref": p.ref,
+            "ui_action": p.action,
+            "status": res.get("status"),
+            "reason": res.get("reason"),
+            "role": res.get("role"),
+            "name": res.get("name"),
+            "method": res.get("method"),
+            "view_changed": view_changed if view_changed is not None else res.get("view_changed"),
+            "goal_verified": res.get("goal_verified"),
+        }
+        if act_transport:
+            audit_act["transport"] = act_transport
+        self._audit_log("os_ui_act", **audit_act)
         model_cls = METHOD_RESULTS["os.ui_act"]
         valid_fields = set(model_cls.model_fields.keys())
         filtered = {k: v for k, v in res.items() if k in valid_fields}
