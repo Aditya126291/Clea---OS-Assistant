@@ -22,6 +22,7 @@ import math
 import queue
 import sys
 import threading
+import time
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -226,9 +227,102 @@ AccessibilityCoverage = Literal["chrome_only", "sparse", "rich"]
 
 CHROME_ONLY_GUIDANCE: str = (
     "Window exposes only standard frame chrome via UI Automation (<=2 content controls); "
-    "use inspect_screen/look_at_screen with gui_action coordinates or keyboard shortcuts "
-    "instead of UIA."
+    "use WinRT OCR clickable text refs (o#) from ui_snapshot, locate_visual_target (v#) "
+    "for icons/canvases, or inspect_screen with gui_action/keyboard shortcuts instead of UIA."
 )
+
+WM_GETOBJECT: int = 0x003D
+OBJID_CLIENT: int = -4  # 0xFFFFFFFC as signed 32-bit LONG
+SMTO_ABORTIFHUNG: int = 0x0002
+
+_WOKEN_HWNDS_LOCK = threading.Lock()
+_WOKEN_HWNDS: collections.OrderedDict[int, float] = collections.OrderedDict()
+_WOKEN_HWNDS_MAX_SIZE: int = 256
+_WOKEN_HWNDS_TTL_S: float = 300.0
+
+
+def clear_woken_hwnd_cache() -> None:
+    """Clear the per-HWND WM_GETOBJECT wake-up cache."""
+    with _WOKEN_HWNDS_LOCK:
+        _WOKEN_HWNDS.clear()
+
+
+def wake_lazy_accessibility_tree(
+    hwnd: int,
+    *,
+    user32: Any = None,
+    timeout_ms: int = 120,
+    force: bool = False,
+) -> bool:
+    """Send a bounded non-blocking WM_GETOBJECT(OBJID_CLIENT) wake-up probe once per HWND.
+
+    Returns True when a fresh probe was sent and acknowledged within ``timeout_ms``,
+    False if skipped (invalid HWND, already cached, non-Windows without ``user32``)
+    or on timeout/failure. Never raises.
+    """
+    try:
+        hwnd_int = int(hwnd)
+    except (TypeError, ValueError):
+        return False
+    if hwnd_int <= 0:
+        return False
+
+    now = time.monotonic()
+    with _WOKEN_HWNDS_LOCK:
+        if not force and hwnd_int in _WOKEN_HWNDS:
+            if (now - _WOKEN_HWNDS[hwnd_int]) < _WOKEN_HWNDS_TTL_S:
+                _WOKEN_HWNDS.move_to_end(hwnd_int)
+                return False
+            _WOKEN_HWNDS.pop(hwnd_int, None)
+
+    try:
+        u32 = user32
+        if u32 is None:
+            if sys.platform != "win32":
+                return False
+            u32 = ctypes.WinDLL("user32", use_last_error=True)
+
+        send_msg_timeout = getattr(u32, "SendMessageTimeoutW", None)
+        if send_msg_timeout is None:
+            return False
+
+        if isinstance(u32, ctypes.CDLL):
+            send_msg_timeout.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint,
+                ctypes.c_size_t,
+                ctypes.c_void_p,
+                ctypes.c_uint,
+                ctypes.c_uint,
+                ctypes.POINTER(ctypes.c_size_t),
+            ]
+            send_msg_timeout.restype = ctypes.c_size_t
+
+        bounded_timeout = max(1, int(timeout_ms))
+        result_ptr = ctypes.c_size_t(0)
+        hwnd_arg: Any = ctypes.c_void_p(hwnd_int) if isinstance(u32, ctypes.CDLL) else hwnd_int
+        lparam_arg: Any = (
+            ctypes.c_void_p(OBJID_CLIENT) if isinstance(u32, ctypes.CDLL) else OBJID_CLIENT
+        )
+        ret = send_msg_timeout(
+            hwnd_arg,
+            WM_GETOBJECT,
+            0,
+            lparam_arg,
+            SMTO_ABORTIFHUNG,
+            bounded_timeout,
+            ctypes.byref(result_ptr),
+        )
+        with _WOKEN_HWNDS_LOCK:
+            _WOKEN_HWNDS[hwnd_int] = time.monotonic()
+            _WOKEN_HWNDS.move_to_end(hwnd_int)
+            while len(_WOKEN_HWNDS) > _WOKEN_HWNDS_MAX_SIZE:
+                _WOKEN_HWNDS.popitem(last=False)
+        return bool(ret)
+    except Exception as exc:
+        logger.debug("wake_lazy_accessibility_tree failed for hwnd=%s: %s", hwnd_int, exc)
+        return False
+
 
 _WINDOW_CHROME_NAMES: frozenset[str] = frozenset(
     {

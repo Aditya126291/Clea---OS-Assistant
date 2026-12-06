@@ -417,6 +417,7 @@ class OsGuiActionParams(_Model):
 UiActAction = Literal[
     "click", "set_value", "type", "clear", "double_click", "right_click", "press"
 ]
+VisualGroundAction = Literal["locate", "click", "double_click", "right_click"]
 UiBatchOp = Literal["act", "press_keys", "scroll", "wait", "click_at"]
 AccessibilityCoverage = Literal["chrome_only", "sparse", "rich"]
 
@@ -425,6 +426,14 @@ class OsUiSnapshotParams(_Model):
     app_name: str | None = None
     max_elements: int = 60
     interactive_only: bool = False
+    include_ocr: bool = False
+
+
+class OsLocateVisualTargetParams(_Model):
+    target_description: str = Field(min_length=1, max_length=500)
+    app_name: str | None = None
+    action: VisualGroundAction = "locate"
+    include_som_overlay: bool = True
 
 
 class OsUiActParams(_Model):
@@ -850,6 +859,11 @@ class OsUiBatchRequest(_Request):
     params: OsUiBatchParams
 
 
+class OsLocateVisualTargetRequest(_Request):
+    method: Literal["os.locate_visual_target"] = "os.locate_visual_target"
+    params: OsLocateVisualTargetParams
+
+
 class OsCancelInflightRequest(_Request):
     method: Literal["os.cancel_inflight"] = "os.cancel_inflight"
     params: OsCancelInflightParams = Field(default_factory=OsCancelInflightParams)
@@ -928,6 +942,7 @@ RequestFrame = Annotated[
     | OsUiSnapshotRequest
     | OsUiActRequest
     | OsUiBatchRequest
+    | OsLocateVisualTargetRequest
     | OsCancelInflightRequest
     | WorkspaceGitInspectRequest,
     Field(discriminator="method"),
@@ -1750,7 +1765,11 @@ class UiSnapshotElement(_Model):
     ref: str
     role: str = ""
     name: str = ""
+    text: str | None = None
     value: str | None = None
+    bbox: list[int] | None = None
+    cx: int | None = None
+    cy: int | None = None
     x: int = 0
     y: int = 0
     automation_id: str = ""
@@ -1764,6 +1783,7 @@ class OsUiSnapshotResult(_Model):
     status: str | None = None
     source: str | None = None
     snapshot_id: str = ""
+    hwnd: int | None = None
     window_title: str = ""
     process_name: str | None = None
     url: str | None = None
@@ -1773,6 +1793,8 @@ class OsUiSnapshotResult(_Model):
     cdp_available: bool | None = None
     accessibility_coverage: AccessibilityCoverage | None = None
     content_element_count: int | None = None
+    ocr_element_count: int | None = None
+    ocr_available: bool | None = None
     hint: str | None = None
     message: str | None = None
     error: str | None = None
@@ -1833,6 +1855,13 @@ class OsUiActResult(_Model):
     target_state: dict[str, Any] | None = None
     snapshot_refreshed: bool | None = None
     stale_ref: bool | None = None
+    refs_stale: bool | None = None
+    view_changed: bool | None = None
+    visual_delta: float | None = None
+    heading_before: str | None = None
+    heading_after: str | None = None
+    expected_bounds: list[int] | None = None
+    actual_bounds: list[int] | None = None
     reason: str | None = None
     error: str | None = None
     aborted_precondition: PreconditionAbortInfo | None = None
@@ -1857,6 +1886,56 @@ class OsUiBatchResult(_Model):
     cancelled: bool | None = None
     reason: str | None = None
     error: str | None = None
+    aborted_precondition: PreconditionAbortInfo | None = None
+
+
+class OsLocateVisualTargetResult(_Model):
+    ok: bool = True
+    status: str = "located"
+    found: bool = False
+    ref: str | None = None
+    action: str = "locate"
+    matched_label: str = ""
+    target_description: str | None = None
+    box_2d: list[int] | None = None
+    bbox: list[int] | None = None
+    x: int | None = None
+    y: int | None = None
+    cx: int | None = None
+    cy: int | None = None
+    physical_x: int | None = None
+    physical_y: int | None = None
+    confidence: float | None = None
+    min_confidence: float | None = None
+    reason: str | None = None
+    model: str | None = None
+    window_title: str | None = None
+    hwnd: int | None = None
+    active_hwnd: int | None = None
+    active_window_title: str | None = None
+    capture_bounds: list[int] | None = None
+    expected_bounds: list[int] | None = None
+    actual_bounds: list[int] | None = None
+    som_used: bool | None = None
+    som_legend: str | None = None
+    method: str | None = None
+    snapshot_id: str | None = None
+    role: str | None = None
+    name: str | None = None
+    latency_ms: float | None = None
+    view_changed: bool | None = None
+    visual_delta: float | None = None
+    heading_before: str | None = None
+    heading_after: str | None = None
+    diff: UiDiff | None = None
+    state_diff: dict[str, Any] | None = None
+    verification_scope: VerificationScope | None = None
+    goal_verified: bool | None = None
+    stale_ref: bool | None = None
+    refs_stale: bool | None = None
+    error: str | None = None
+    message: str | None = None
+    cancelled: bool | None = None
     aborted_precondition: PreconditionAbortInfo | None = None
 
 
@@ -1961,6 +2040,7 @@ METHOD_RESULTS: dict[str, type[_Model]] = {
     "os.ui_snapshot": OsUiSnapshotResult,
     "os.ui_act": OsUiActResult,
     "os.ui_batch": OsUiBatchResult,
+    "os.locate_visual_target": OsLocateVisualTargetResult,
     "os.cancel_inflight": OsCancelInflightResult,
     "workspace.git_inspect": WorkspaceGitInspectResult,
 }

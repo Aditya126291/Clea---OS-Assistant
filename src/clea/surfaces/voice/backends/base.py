@@ -1162,8 +1162,9 @@ def default_voice_tools() -> list[VoiceToolDeclaration]:
             description=(
                 "Capture visible UI elements and accessibility tree for the active window or "
                 "specified application with stable element reference IDs: CDP refs ('b1', 'b2', "
-                "...) for Chrome/Edge/Brave browsers and Chromium PWAs, or UIA refs ('e1', 'e2', "
-                "...) for native Windows apps."
+                "...) for Chrome/Edge/Brave browsers and Chromium PWAs, UIA refs ('e1', 'e2', "
+                "...) for native Windows apps, and WinRT OCR text refs ('o1', 'o2', ...) when "
+                "accessibility coverage is 'chrome_only' or when include_ocr is true."
             ),
             parameters_schema={
                 "type": "object",
@@ -1181,6 +1182,14 @@ def default_voice_tools() -> list[VoiceToolDeclaration]:
                             "Maximum number of UI elements to capture (default 60, max 200)."
                         ),
                     },
+                    "include_ocr": {
+                        "type": "boolean",
+                        "description": (
+                            "When true, run local WinRT OCR on the window to include clickable "
+                            "text refs ('o1', 'o2', ...) alongside UIA elements (auto-enabled "
+                            "when UIA reports 'chrome_only' coverage)."
+                        ),
+                    },
                 },
                 "required": [],
             },
@@ -1189,9 +1198,11 @@ def default_voice_tools() -> list[VoiceToolDeclaration]:
         VoiceToolDeclaration(
             name="ui_act",
             description=(
-                "Perform a semantic action on a UI element identified by its snapshot reference "
-                "ID ('b1'..'bN' for Chromium browser/PWA CDP elements, or 'e1'..'eN' for native "
-                "Windows UIA elements). Returns verified before -> after state diff."
+                "Perform a semantic action on a UI element identified by its snapshot or visual "
+                "grounding reference ID ('b1'..'bN' for Chromium browser/PWA CDP elements, "
+                "'e1'..'eN' for native Windows UIA elements, 'o1'..'oN' for WinRT OCR text "
+                "targets, or 'v1'..'vN' from locate_visual_target). Returns verified before -> "
+                "after state diff."
             ),
             parameters_schema={
                 "type": "object",
@@ -1199,8 +1210,9 @@ def default_voice_tools() -> list[VoiceToolDeclaration]:
                     "ref": {
                         "type": "string",
                         "description": (
-                            "Element reference ID from a preceding ui_snapshot, e.g. 'b1' "
-                            "(browser/PWA CDP) or 'e1' (native UIA)."
+                            "Element reference ID from ui_snapshot or locate_visual_target, "
+                            "e.g. 'b1' (browser/PWA CDP), 'e1' (native UIA), 'o1' (WinRT OCR "
+                            "text), or 'v1' (visual grounding target)."
                         ),
                     },
                     "action": {
@@ -1352,6 +1364,53 @@ def default_voice_tools() -> list[VoiceToolDeclaration]:
                     },
                 },
                 "required": ["steps"],
+            },
+            behavior="non_blocking",
+        ),
+        VoiceToolDeclaration(
+            name="locate_visual_target",
+            description=(
+                "Step 4 visual target grounding fallback for unlabeled icons, thumbnails, or "
+                "canvas controls not covered by Browser DOM ('b#'), COM UIA ('e#'), or WinRT OCR "
+                "text ('o#'). Captures one local window frame internally with Set-of-Mark hints "
+                "and returns compact JSON with a 'v#' ref, physical coordinates, confidence, and "
+                "optional verified click outcome (zero image frames injected into the call)."
+            ),
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "target_description": {
+                        "type": "string",
+                        "description": (
+                            "Concise description of the non-text or icon target to locate "
+                            "(e.g. 'green play button', 'settings gear icon', 'search icon')."
+                        ),
+                    },
+                    "app_name": {
+                        "type": "string",
+                        "description": (
+                            "Optional target application or window title. Defaults to foreground "
+                            "window."
+                        ),
+                    },
+                    "action": {
+                        "type": "string",
+                        "enum": ["locate", "click", "double_click", "right_click"],
+                        "description": (
+                            "Whether to only locate ('locate', returns 'v#' ref and coordinates) "
+                            "or also execute a verified click ('click', 'double_click', "
+                            "'right_click'). Defaults to 'locate'."
+                        ),
+                    },
+                    "include_som_overlay": {
+                        "type": "boolean",
+                        "description": (
+                            "Whether to annotate the ephemeral local capture with 0..1000 ticks "
+                            "and recent e#/o# Set-of-Mark hints (default true)."
+                        ),
+                    },
+                },
+                "required": ["target_description"],
             },
             behavior="non_blocking",
         ),

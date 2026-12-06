@@ -20,6 +20,7 @@ from ctypes import wintypes
 from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 
+import numpy as np
 from PIL import Image, ImageChops, ImageOps
 from pydantic import BaseModel, Field
 
@@ -97,6 +98,17 @@ class WindowCapture(BaseModel):
     window_title: str | None = None
     process_name: str | None = None
     capture_bounds: tuple[int, int, int, int] | None = None
+
+
+class BgraWindowCapture(BaseModel):
+    """Raw top-down premultiplied BGRA pixel bytes and bounds captured from a window."""
+
+    bgra_bytes: bytes
+    width: int
+    height: int
+    capture_bounds: tuple[int, int, int, int]
+    window_title: str | None = None
+    process_name: str | None = None
 
 
 class ScreenInspectionResult(BaseModel):
@@ -452,6 +464,37 @@ def _promote_bgrx_alpha_if_needed(img: Image.Image) -> Image.Image:
     return img
 
 
+def _promote_bgra_alpha_bytes(
+    raw_bytes: bytes,
+    full_w: int,
+    full_h: int,
+    crop_box: tuple[int, int, int, int] | None = None,
+) -> tuple[bytes, int, int]:
+    """Crop top-down 32-bit BGRA bytes and promote GDI-cleared alpha to opaque 255 in-memory."""
+    arr = np.frombuffer(raw_bytes, dtype=np.uint8).reshape((full_h, full_w, 4))
+    cropped = False
+    if crop_box is not None:
+        crop_x, crop_y, crop_x2, crop_y2 = crop_box
+        arr = arr[crop_y:crop_y2, crop_x:crop_x2]
+        cropped = True
+
+    height, width = int(arr.shape[0]), int(arr.shape[1])
+    if height == 0 or width == 0:
+        return b"", width, height
+    alpha = arr[:, :, 3]
+    promote = False
+    if int(alpha.min()) == 0:
+        if int(alpha.max()) == 0 or bool(np.any((alpha == 0) & (arr[:, :, :3].max(axis=2) > 0))):
+            promote = True
+
+    if not cropped and not promote:
+        return raw_bytes, width, height
+    if promote:
+        arr = arr.copy()
+        arr[:, :, 3] = 255
+    return arr.tobytes(), width, height
+
+
 def _extract_dib_bytes(
     gdi32: Any,
     mem_dc: Any,
@@ -693,8 +736,8 @@ class Win32ScreenVisionBackend:
         candidates.sort(key=lambda c: (0 if not c[2] else 1, 0 if c[3] else 1, -c[4]))
         return candidates[0][1]
 
-    def capture_window_png(self, hwnd: int) -> WindowCapture:
-        """Capture window via PrintWindow(PW_RENDERFULLCONTENT), crop DWM borders, downscale."""
+    def _capture_cropped_bgra(self, hwnd: int) -> BgraWindowCapture:
+        """Capture window pixels via PrintWindow/BitBlt, crop DWM borders, and fix BGRX alpha."""
         if not self._user32 or not self._gdi32:
             raise RuntimeError("Win32 user32/gdi32 not available for screen vision.")
 
@@ -834,16 +877,14 @@ class Win32ScreenVisionBackend:
             self._gdi32.DeleteDC(mem_dc)
             self._user32.ReleaseDC(0, hdc_screen)
 
-        # Decode 32-bit top-down BGRA buffer
-        img = Image.frombuffer("RGBA", (full_w, full_h), raw_bytes, "raw", "BGRA", 0, 1).copy()
-
-        # 5. Crop invisible 7-8px drop-shadow margins if DWM bounds are valid sub-rectangle
+        # 4. Crop invisible 7-8px drop-shadow margins if DWM bounds are valid sub-rectangle
         effective_capture_bounds: tuple[int, int, int, int] = (
             int(win_rect.left),
             int(win_rect.top),
             int(win_rect.right),
             int(win_rect.bottom),
         )
+        crop_box: tuple[int, int, int, int] | None = None
         if obtained_dwm:
             crop_w = dwm_rect.right - dwm_rect.left
             crop_h = dwm_rect.bottom - dwm_rect.top
@@ -857,7 +898,7 @@ class Win32ScreenVisionBackend:
                     and crop_y2 > crop_y
                     and (crop_x > 0 or crop_y > 0 or crop_x2 < full_w or crop_y2 < full_h)
                 ):
-                    img = img.crop((crop_x, crop_y, crop_x2, crop_y2))
+                    crop_box = (crop_x, crop_y, crop_x2, crop_y2)
                     effective_capture_bounds = (
                         int(win_rect.left + crop_x),
                         int(win_rect.top + crop_y),
@@ -865,11 +906,40 @@ class Win32ScreenVisionBackend:
                         int(win_rect.top + crop_y2),
                     )
 
-        # Promote all-zero-alpha BGRX frames and mixed DWM+GDI zero-alpha client frames to opaque
-        # RGBA; preserve genuine premultiplied BGRA alpha where A==0 only appears on RGB==(0,0,0).
-        img = _promote_bgrx_alpha_if_needed(img)
+        # 5. Crop and promote GDI-cleared BGRX alpha to opaque 255 in-memory without PNG/PIL
+        bgra_bytes, out_w, out_h = _promote_bgra_alpha_bytes(
+            raw_bytes,
+            full_w,
+            full_h,
+            crop_box=crop_box,
+        )
+        return BgraWindowCapture(
+            bgra_bytes=bgra_bytes,
+            width=out_w,
+            height=out_h,
+            capture_bounds=effective_capture_bounds,
+            window_title=title,
+            process_name=proc_name,
+        )
 
-        # 6. Downscale proportionally only if max(width, height) > 1568
+    def capture_window_bgra(self, hwnd: int) -> BgraWindowCapture:
+        """Capture top-down premultiplied BGRA bytes cropped to DWM bounds without PNG coding."""
+        return self._capture_cropped_bgra(hwnd)
+
+    def capture_window_png(self, hwnd: int) -> WindowCapture:
+        """Capture window via PrintWindow(PW_RENDERFULLCONTENT), crop DWM borders, downscale."""
+        bgra_cap = self._capture_cropped_bgra(hwnd)
+        img = Image.frombuffer(
+            "RGBA",
+            (bgra_cap.width, bgra_cap.height),
+            bgra_cap.bgra_bytes,
+            "raw",
+            "BGRA",
+            0,
+            1,
+        ).copy()
+
+        # Downscale proportionally only if max(width, height) > 1568
         w, h = img.size
         longest = max(w, h)
         if longest > MAX_VISION_DIMENSION:
@@ -879,7 +949,7 @@ class Win32ScreenVisionBackend:
             resample = getattr(Image, "Resampling", Image).LANCZOS
             img = img.resize((new_w, new_h), resample=resample)
 
-        # 7. Encode lossless PNG
+        # Encode lossless PNG
         out_buf = io.BytesIO()
         img.save(out_buf, format="PNG")
         png_bytes = out_buf.getvalue()
@@ -888,9 +958,9 @@ class Win32ScreenVisionBackend:
             png_bytes=png_bytes,
             width=img.width,
             height=img.height,
-            window_title=title,
-            process_name=proc_name,
-            capture_bounds=effective_capture_bounds,
+            window_title=bgra_cap.window_title,
+            process_name=bgra_cap.process_name,
+            capture_bounds=bgra_cap.capture_bounds,
         )
 
     def probe_uia_text(self, hwnd: int, max_chars: int = DEFAULT_PROBE_MAX_CHARS) -> str:

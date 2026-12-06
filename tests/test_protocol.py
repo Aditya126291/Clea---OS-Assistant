@@ -51,6 +51,8 @@ from clea.core.protocol import (
     OsGuiActionRequest,
     OsInspectUiElementsParams,
     OsInspectUiElementsRequest,
+    OsLocateVisualTargetParams,
+    OsLocateVisualTargetRequest,
     OsOpenOrFocusAppParams,
     OsOpenOrFocusAppRequest,
     OsOpenUrlParams,
@@ -278,6 +280,7 @@ def test_every_method_has_a_result_model() -> None:
                 "os.ui_batch",
                 {"steps": [{"op": "act", "ref": "e0", "action": "click"}]},
             ),
+            ("os.locate_visual_target", {"target_description": "Play button"}),
             ("os.cancel_inflight", {}),
             ("workspace.git_inspect", {}),
         ]
@@ -324,6 +327,13 @@ def test_windows_os_and_git_protocol_roundtrip() -> None:
                 ],
                 stop_on_error=True,
                 stop_on_window_change=True,
+            )
+        ),
+        OsLocateVisualTargetRequest(
+            params=OsLocateVisualTargetParams(
+                target_description="Play button",
+                action="locate",
+                include_som_overlay=True,
             )
         ),
         WorkspaceGitInspectRequest(

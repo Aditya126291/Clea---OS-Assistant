@@ -240,7 +240,10 @@ _FAILED_ACTION_STATUSES = frozenset(
         "blocked_by_circuit_breaker",
         "verification_failed",
         "stale_ref",
+        "not_found",
         "target_not_found",
+        "low_confidence",
+        "minimized",
         "non_interactive_desktop",
         "timeout",
     }
@@ -481,8 +484,14 @@ def apply_verification_metadata(
         and existing_scope
         and isinstance(existing_verified, bool)
     ):
+        status_norm = str(out.get("status") or "").strip().lower()
+        is_failed_outcome = (
+            out.get("ok", out.get("success", True)) is False
+            or status_norm in _FAILED_ACTION_STATUSES
+        )
         if (
-            isinstance(effective_diff, dict)
+            not is_failed_outcome
+            and isinstance(effective_diff, dict)
             and effective_diff.get("view_changed")
             and not existing_verified
         ):

@@ -30,6 +30,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from clea.core.circuit_breaker import (
+    HOST_PORT_RE as _HOST_PORT_RE,
+)
+from clea.core.circuit_breaker import (
+    RFC3986_SCHEME_PREFIX_RE as _RFC3986_SCHEME_PREFIX_RE,
+)
+from clea.core.circuit_breaker import (
+    is_custom_protocol_uri as is_custom_protocol_uri,
+)
 from clea.tools.cdp_bridge import (
     CDP_REMOTE_DEBUGGING_HINT,
     CDPBridge,
@@ -197,13 +206,9 @@ _DANGEROUS_SCHEME_PREFIXES: tuple[str, ...] = (
     "edge:",
 )
 
-_RFC3986_SCHEME_PREFIX_RE = re.compile(r"^([a-zA-Z][a-zA-Z0-9+.-]*):")
-_HOST_PORT_RE = re.compile(
-    r"^(?:localhost|[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+):\d+(?:[/?#]|$)",
-    re.IGNORECASE,
-)
 _CUSTOM_URL_FORBIDDEN_CHARS_RE = re.compile(r"[|;`$()<>\"'\\]|&&|\|\|")
 _STALE_GEOMETRY_TOLERANCE_PX: int = 12
+_PIXEL_REF_BOUNDS_TOLERANCE_PX: int = 4
 _SCREEN_GEOMETRY_MAX_AGE_S: float = 120.0
 
 _SITE_SHORTCUTS: dict[str, str] = {
@@ -5411,6 +5416,11 @@ def _query_live_window_bounds(
                 res = backend_obj.get_extended_frame_bounds(hwnd)
                 if isinstance(res, (tuple, list)) and len(res) == 4:
                     return tuple(int(v) for v in res)
+            is_live_win32_backend = isinstance(
+                backend_obj, Win32FocusPreconditionBackend
+            ) and isinstance(getattr(backend_obj, "_user32", None), ctypes.CDLL)
+            if not is_live_win32_backend:
+                return None
     if user32 is not None and not isinstance(user32, ctypes.CDLL):
         if hasattr(user32, "get_extended_frame_bounds"):
             with contextlib.suppress(Exception):
@@ -5662,18 +5672,36 @@ def _normalize_ui_role(raw_control_type: str) -> str:
     return _CONTROL_TYPE_TO_ROLE.get(cleaned, cleaned or "text")
 
 
-def _normalize_ref_id(ref: str) -> str:
-    """Normalize an element reference (case-insensitive, optional leading '@', e<digits>)."""
-    if not isinstance(ref, str):
-        raise ValueError("ref must be a string (e.g. 'e1' or '@e1').")
+def _strip_single_at(ref: str) -> str:
     cleaned = ref.strip()
     if cleaned.startswith("@"):
         cleaned = cleaned[1:].strip()
-    cleaned = cleaned.lower()
-    if not cleaned or not re.fullmatch(r"e\d+", cleaned):
+    return cleaned.lower()
+
+
+def is_ocr_ref(ref: str | None) -> bool:
+    """Return True if *ref* is an OCR text element ref ('o1', '@o2', ...)."""
+    if not isinstance(ref, str):
+        return False
+    return bool(re.fullmatch(r"o\d+", _strip_single_at(ref)))
+
+
+def is_visual_ref(ref: str | None) -> bool:
+    """Return True if *ref* is a visual-grounding target ref ('v1', '@v2', ...)."""
+    if not isinstance(ref, str):
+        return False
+    return bool(re.fullmatch(r"v\d+", _strip_single_at(ref)))
+
+
+def _normalize_ref_id(ref: str) -> str:
+    """Normalize an element reference (case-insensitive, optional leading '@', [eov]<digits>)."""
+    if not isinstance(ref, str):
+        raise ValueError("ref must be a string (e.g. 'e1', 'o1', 'v1', or '@e1').")
+    cleaned = _strip_single_at(ref)
+    if not cleaned or not re.fullmatch(r"[eov]\d+", cleaned):
         raise ValueError(
-            f"ref must be a non-empty element reference matching 'e<digits>' "
-            f"(e.g. 'e1' or '@e1'), got {ref!r}."
+            f"ref must be a non-empty element reference matching '[eov]<digits>' "
+            f"(e.g. 'e1', 'o1', 'v1', or '@e1'), got {ref!r}."
         )
     return cleaned
 
@@ -5810,8 +5838,141 @@ class _UiRefStore:
         with self._lock:
             return self.elements_by_ref.get(norm_ref, default)
 
+    def get_fresh_refs_for_hwnd(self, hwnd: int) -> list[dict[str, Any]]:
+        """Return copies of current non-stale ``e#`` / ``o#`` entries matching *hwnd*."""
+        if not isinstance(hwnd, int) or isinstance(hwnd, bool) or hwnd <= 0:
+            return []
+        target_hwnd = int(hwnd)
+        with self._lock:
+            if self.stale or not self.snapshot_id or self.hwnd != target_hwnd:
+                return []
+            out: list[dict[str, Any]] = []
+            for ref, entry in self.elements_by_ref.items():
+                if not re.fullmatch(r"[eo]\d+", ref):
+                    continue
+                entry_hwnd = entry.get("hwnd")
+                if isinstance(entry_hwnd, int) and entry_hwnd > 0 and entry_hwnd != target_hwnd:
+                    continue
+                copied = dict(entry)
+                copied["bounds"] = dict(entry.get("bounds") or {})
+                copied["center"] = dict(entry.get("center") or {})
+                out.append(copied)
+            return out
+
+    def register_visual_target(
+        self,
+        *,
+        hwnd: int,
+        window_title: str,
+        name: str,
+        bbox: tuple[int, int, int, int],
+        cx: int,
+        cy: int,
+        capture_bounds: tuple[int, int, int, int],
+        confidence: float,
+    ) -> str:
+        """Allocate and store ``v1..vN`` for *hwnd*, preserving fresh same-HWND refs."""
+        target_hwnd = int(hwnd)
+        left, top, right, bottom = (
+            int(bbox[0]),
+            int(bbox[1]),
+            int(bbox[2]),
+            int(bbox[3]),
+        )
+        cap_list = [int(v) for v in capture_bounds]
+        with self._lock:
+            if self.stale or not self.snapshot_id or self.hwnd != target_hwnd:
+                self.snapshot_id = f"snap_{uuid.uuid4().hex[:12]}"
+                self.window_title = str(window_title or "")
+                self.hwnd = target_hwnd
+                self.elements_by_ref = {}
+                self.stale = False
+                self.stale_reason = ""
+            elif not self.window_title and window_title:
+                self.window_title = str(window_title)
+
+            next_idx = 1
+            for existing_ref in self.elements_by_ref:
+                if existing_ref.startswith("v") and existing_ref[1:].isdigit():
+                    next_idx = max(next_idx, int(existing_ref[1:]) + 1)
+            v_ref = f"v{next_idx}"
+
+            entry: dict[str, Any] = {
+                "ref": v_ref,
+                "role": "visual_target",
+                "name": str(name or ""),
+                "text": str(name or ""),
+                "value": None,
+                "enabled": True,
+                "focused": False,
+                "bbox": [left, top, right, bottom],
+                "bounds": {
+                    "x": left,
+                    "y": top,
+                    "width": max(0, right - left),
+                    "height": max(0, bottom - top),
+                },
+                "center": {"cx": int(cx), "cy": int(cy)},
+                "cx": int(cx),
+                "cy": int(cy),
+                "x": int(cx),
+                "y": int(cy),
+                "hwnd": target_hwnd,
+                "capture_bounds": cap_list,
+                "confidence": float(confidence),
+                "automation_id": "",
+                "control_type": "VisualTarget",
+            }
+            self.elements_by_ref[v_ref] = entry
+            return v_ref
+
 
 _UI_REF_STORE = _UiRefStore()
+
+
+def get_fresh_refs_for_hwnd(hwnd: int) -> list[dict[str, Any]]:
+    """Return current non-stale ``e#`` / ``o#`` element entries matching *hwnd*."""
+    return _UI_REF_STORE.get_fresh_refs_for_hwnd(hwnd)
+
+
+def register_visual_target_ref(
+    *,
+    hwnd: int,
+    window_title: str,
+    name: str,
+    bbox: tuple[int, int, int, int],
+    cx: int,
+    cy: int,
+    capture_bounds: tuple[int, int, int, int],
+    confidence: float,
+) -> str:
+    """Register a visually grounded ``v#`` target ref in the shared UI ref store."""
+    global _LAST_UI_SNAPSHOT, _LAST_UI_SNAPSHOT_TIME, _LAST_UI_WINDOW_TITLE
+    v_ref = _UI_REF_STORE.register_visual_target(
+        hwnd=hwnd,
+        window_title=window_title,
+        name=name,
+        bbox=bbox,
+        cx=cx,
+        cy=cy,
+        capture_bounds=capture_bounds,
+        confidence=confidence,
+    )
+    _LAST_UI_SNAPSHOT_TIME = time.time()
+    _LAST_UI_WINDOW_TITLE = str(window_title or _LAST_UI_WINDOW_TITLE or "")
+    if (
+        _LAST_UI_SNAPSHOT is None
+        or _LAST_UI_SNAPSHOT.get("snapshot_id") != _UI_REF_STORE.snapshot_id
+    ):
+        _LAST_UI_SNAPSHOT = {
+            "ok": True,
+            "snapshot_id": _UI_REF_STORE.snapshot_id,
+            "window_title": _UI_REF_STORE.window_title,
+            "count": len(_UI_REF_STORE),
+            "element_count": len(_UI_REF_STORE),
+            "elements": list(_UI_REF_STORE.values()),
+        }
+    return v_ref
 _LAST_UI_SNAPSHOT: dict[str, Any] | None = None
 _LAST_UI_SNAPSHOT_TIME: float = 0.0
 _LAST_UI_WINDOW_TITLE: str = ""
@@ -5839,6 +6000,7 @@ def set_ui_snapshot_state(snapshot: Any) -> None:
     else:
         snap_dict = {}
 
+    snap_hwnd = int(snap_dict.get("hwnd", 0) or 0)
     raw_elements = snap_dict.get("elements") or []
     elements_by_ref: dict[str, dict[str, Any]] = {}
     llm_elements: list[dict[str, Any]] = []
@@ -5850,14 +6012,53 @@ def set_ui_snapshot_state(snapshot: Any) -> None:
         )
         ref = str(el.get("ref") or f"e{idx}")
         role = str(el.get("role") or el.get("control_type") or "").strip().lower()
-        name = str(el.get("name") or "").strip()
+        raw_text = el.get("text")
+        text_str = str(raw_text).strip() if raw_text is not None else None
+        name = str(el.get("name") or text_str or "").strip()
         val = str(el["value"]) if el.get("value") is not None else None
-        bounds = dict(
-            el.get("bounds")
-            or {"x": int(el.get("x", 0)), "y": int(el.get("y", 0)), "width": 0, "height": 0}
-        )
-        center = dict(el.get("center") or {"cx": int(el.get("x", 0)), "cy": int(el.get("y", 0))})
-        entry = {
+
+        raw_bbox = el.get("bbox")
+        bbox_list: list[int] | None = None
+        if isinstance(raw_bbox, (list, tuple)) and len(raw_bbox) == 4:
+            with contextlib.suppress(TypeError, ValueError):
+                bbox_list = [int(raw_bbox[i]) for i in range(4)]
+
+        raw_center = el.get("center") if isinstance(el.get("center"), dict) else {}
+        if raw_center.get("cx") is not None:
+            cx_val = int(raw_center["cx"])
+        elif el.get("cx") is not None:
+            cx_val = int(el["cx"])
+        elif el.get("x") is not None:
+            cx_val = int(el["x"])
+        elif bbox_list is not None:
+            cx_val = (bbox_list[0] + bbox_list[2]) // 2
+        else:
+            cx_val = 0
+
+        if raw_center.get("cy") is not None:
+            cy_val = int(raw_center["cy"])
+        elif el.get("cy") is not None:
+            cy_val = int(el["cy"])
+        elif el.get("y") is not None:
+            cy_val = int(el["y"])
+        elif bbox_list is not None:
+            cy_val = (bbox_list[1] + bbox_list[3]) // 2
+        else:
+            cy_val = 0
+
+        if isinstance(el.get("bounds"), dict) and el["bounds"]:
+            bounds = dict(el["bounds"])
+        elif bbox_list is not None:
+            bounds = {
+                "x": bbox_list[0],
+                "y": bbox_list[1],
+                "width": max(0, bbox_list[2] - bbox_list[0]),
+                "height": max(0, bbox_list[3] - bbox_list[1]),
+            }
+        else:
+            bounds = {"x": cx_val, "y": cy_val, "width": 0, "height": 0}
+        center = {"cx": cx_val, "cy": cy_val}
+        entry: dict[str, Any] = {
             "ref": ref,
             "role": role,
             "name": name,
@@ -5866,33 +6067,59 @@ def set_ui_snapshot_state(snapshot: Any) -> None:
             "focused": bool(el.get("focused", False)),
             "bounds": bounds,
             "center": center,
-            "x": int(el.get("x", center.get("cx", 0))),
-            "y": int(el.get("y", center.get("cy", 0))),
+            "x": cx_val,
+            "y": cy_val,
             "automation_id": str(el.get("automation_id") or ""),
             "control_type": str(el.get("control_type") or el.get("role") or ""),
         }
+        if text_str is not None:
+            entry["text"] = text_str
+        if bbox_list is not None:
+            entry["bbox"] = bbox_list
+        if (
+            el.get("cx") is not None
+            or bbox_list is not None
+            or role in {"ocr_text", "visual_target"}
+        ):
+            entry["cx"] = cx_val
+            entry["cy"] = cy_val
+        raw_el_hwnd = el.get("hwnd")
+        if isinstance(raw_el_hwnd, int) and not isinstance(raw_el_hwnd, bool) and raw_el_hwnd > 0:
+            entry["hwnd"] = raw_el_hwnd
+        elif snap_hwnd > 0 and role in {"ocr_text", "visual_target"}:
+            entry["hwnd"] = snap_hwnd
+        raw_cap_bounds = el.get("capture_bounds")
+        if isinstance(raw_cap_bounds, (list, tuple)) and len(raw_cap_bounds) == 4:
+            with contextlib.suppress(TypeError, ValueError):
+                entry["capture_bounds"] = [int(v) for v in raw_cap_bounds]
         elements_by_ref[ref] = entry
-        llm_elements.append(
-            {
-                "ref": ref,
-                "role": role,
-                "name": name,
-                "value": val,
-                "x": entry["x"],
-                "y": entry["y"],
-                "automation_id": entry["automation_id"],
-                "control_type": entry["control_type"],
-                "enabled": entry["enabled"],
-                "focused": entry["focused"],
-            }
-        )
+        llm_item: dict[str, Any] = {
+            "ref": ref,
+            "role": role,
+            "name": name,
+            "value": val,
+            "x": entry["x"],
+            "y": entry["y"],
+            "automation_id": entry["automation_id"],
+            "control_type": entry["control_type"],
+            "enabled": entry["enabled"],
+            "focused": entry["focused"],
+        }
+        if text_str is not None:
+            llm_item["text"] = text_str
+        if bbox_list is not None:
+            llm_item["bbox"] = bbox_list
+        if "cx" in entry:
+            llm_item["cx"] = entry["cx"]
+            llm_item["cy"] = entry["cy"]
+        llm_elements.append(llm_item)
 
     snapshot_id = str(snap_dict.get("snapshot_id") or f"snap_{uuid.uuid4().hex[:12]}")
     win_title = str(snap_dict.get("window_title") or "")
     _UI_REF_STORE.update(
         snapshot_id=snapshot_id,
         window_title=win_title,
-        hwnd=int(snap_dict.get("hwnd", 0) or 0),
+        hwnd=snap_hwnd,
         elements_by_ref=elements_by_ref,
     )
     _LAST_UI_SNAPSHOT = {
@@ -5903,6 +6130,8 @@ def set_ui_snapshot_state(snapshot: Any) -> None:
         "element_count": len(elements_by_ref),
         "elements": llm_elements,
     }
+    if snap_hwnd > 0:
+        _LAST_UI_SNAPSHOT["hwnd"] = snap_hwnd
     _LAST_UI_SNAPSHOT_TIME = time.time()
     _LAST_UI_WINDOW_TITLE = win_title
 
@@ -5959,6 +6188,10 @@ _KEY_ALIASES: dict[str, str] = {
     "pgdn": "pagedown",
     "page_down": "pagedown",
     "return": "enter",
+    "arrowup": "up",
+    "arrowdown": "down",
+    "arrowleft": "left",
+    "arrowright": "right",
     " ": "space",
 }
 
@@ -7123,10 +7356,152 @@ def _extract_element_geometry(item: dict[str, Any]) -> tuple[dict[str, int], dic
     return {"x": bx, "y": by, "width": bw, "height": bh}, {"cx": cx, "cy": cy}
 
 
+def _augment_snapshot_with_ocr(
+    *,
+    resolved_hwnd: int,
+    coverage: str | None,
+    include_ocr: bool,
+    clamped_max: int,
+    elements_by_ref: dict[str, dict[str, Any]],
+    llm_elements: list[dict[str, Any]],
+    ocr_backend: Any = None,
+) -> tuple[int | None, bool | None]:
+    """Optionally enrich a UIA snapshot with WinRT OCR ``o1..oN`` clickable text refs."""
+    should_run_ocr = (
+        coverage == "chrome_only"
+        or (coverage == "sparse" and include_ocr)
+        or (include_ocr and resolved_hwnd > 0)
+    )
+    if not should_run_ocr:
+        return None, None
+    if resolved_hwnd <= 0 and ocr_backend is None:
+        return None, None
+
+    eff_backend = ocr_backend
+    if eff_backend is None:
+        try:
+            from clea.tools.ocr_winrt import (
+                get_default_ocr_backend,
+                has_explicit_default_ocr_backend,
+            )
+
+            if has_explicit_default_ocr_backend() or sys.platform == "win32":
+                eff_backend = get_default_ocr_backend()
+        except Exception as exc:
+            logger.debug("WinRT OCR backend unavailable: %s", exc)
+            return 0, False
+
+    if eff_backend is None:
+        return 0, False
+
+    try:
+        if hasattr(eff_backend, "is_available") and not eff_backend.is_available():
+            return 0, False
+        ocr_res = eff_backend.recognize_window(resolved_hwnd, max_lines=min(clamped_max, 80))
+    except Exception as exc:
+        logger.debug("WinRT OCR recognition failed for hwnd=%s: %s", resolved_hwnd, exc)
+        return 0, False
+
+    if isinstance(ocr_res, dict):
+        ocr_available = bool(ocr_res.get("ocr_available", False))
+        raw_lines = ocr_res.get("lines") or []
+        raw_cap_bounds = ocr_res.get("capture_bounds")
+    else:
+        ocr_available = bool(getattr(ocr_res, "ocr_available", False))
+        raw_lines = getattr(ocr_res, "lines", None) or []
+        raw_cap_bounds = getattr(ocr_res, "capture_bounds", None)
+
+    cap_bounds_list = (
+        [int(v) for v in raw_cap_bounds]
+        if isinstance(raw_cap_bounds, (tuple, list)) and len(raw_cap_bounds) == 4
+        else None
+    )
+
+    added_count = 0
+    for line in raw_lines:
+        if isinstance(line, dict):
+            text_val = str(line.get("text") or "").strip()
+            raw_bbox = line.get("bbox")
+            cx_val = int(line.get("cx", 0))
+            cy_val = int(line.get("cy", 0))
+        else:
+            text_val = str(getattr(line, "text", "") or "").strip()
+            raw_bbox = getattr(line, "bbox", None)
+            cx_val = int(getattr(line, "cx", 0))
+            cy_val = int(getattr(line, "cy", 0))
+
+        if not text_val or not isinstance(raw_bbox, (tuple, list)) or len(raw_bbox) != 4:
+            continue
+        left, top, right, bottom = (
+            int(raw_bbox[0]),
+            int(raw_bbox[1]),
+            int(raw_bbox[2]),
+            int(raw_bbox[3]),
+        )
+        added_count += 1
+        o_ref = f"o{added_count}"
+        entry: dict[str, Any] = {
+            "ref": o_ref,
+            "role": "ocr_text",
+            "name": text_val,
+            "text": text_val,
+            "value": None,
+            "bbox": [left, top, right, bottom],
+            "bounds": {
+                "x": left,
+                "y": top,
+                "width": max(0, right - left),
+                "height": max(0, bottom - top),
+            },
+            "center": {"cx": cx_val, "cy": cy_val},
+            "cx": cx_val,
+            "cy": cy_val,
+            "x": cx_val,
+            "y": cy_val,
+            "hwnd": resolved_hwnd,
+            "enabled": True,
+            "focused": False,
+            "automation_id": "",
+            "control_type": "OcrText",
+        }
+        if cap_bounds_list is not None:
+            entry["capture_bounds"] = cap_bounds_list
+        elements_by_ref[o_ref] = entry
+        llm_elements.append(
+            {
+                "ref": o_ref,
+                "role": "ocr_text",
+                "name": text_val,
+                "text": text_val,
+                "value": None,
+                "bbox": [left, top, right, bottom],
+                "cx": cx_val,
+                "cy": cy_val,
+                "x": cx_val,
+                "y": cy_val,
+                "control_type": "OcrText",
+                "enabled": True,
+                "focused": False,
+            }
+        )
+
+    return added_count, ocr_available
+
+
+def _format_ocr_augmented_hint(ocr_count: int) -> str:
+    return (
+        f"Recognized {ocr_count} clickable OCR text elements (o1..o{ocr_count}); "
+        "use ui_act(ref='o#', action='click') to click visible text, or "
+        "locate_visual_target() for icons/non-text targets "
+        "(inspect_screen only to read/describe visually)."
+    )
+
+
 def ui_snapshot(
     app_name: str | None = None,
     max_elements: int = 80,
     interactive_only: bool = False,
+    include_ocr: bool = False,
     *,
     powershell_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
     user32: Any = None,
@@ -7134,9 +7509,11 @@ def ui_snapshot(
     window_enumerator: Callable[[], list[EnumeratedWindow]] | None = None,
     cdp_bridge: CDPBridge | None = None,
     uia_backend: NativeUiaComEngine | None = None,
+    ocr_backend: Any = None,
+    wake_accessibility_fn: Callable[[int], bool] | None = None,
     _target_hwnd: int | None = None,
 ) -> dict[str, Any]:
-    """Capture a semantic UI snapshot (CDP 'b1'..'bN' for Chromium, UIA 'e1'..'eN' for native)."""
+    """Capture a semantic UI snapshot (CDP 'b#', UIA 'e#', and WinRT OCR 'o#' refs)."""
     global _LAST_UI_SNAPSHOT, _LAST_UI_SNAPSHOT_TIME, _LAST_UI_WINDOW_TITLE
     if app_name is not None and not isinstance(app_name, str):
         raise ValueError("app_name must be a string when provided.")
@@ -7144,6 +7521,8 @@ def ui_snapshot(
         raise ValueError("max_elements must be an integer.")
     if not isinstance(interactive_only, bool):
         raise ValueError("interactive_only must be a boolean.")
+    if not isinstance(include_ocr, bool):
+        raise ValueError("include_ocr must be a boolean.")
     clamped_max = max(1, min(MAX_UI_INSPECT_ELEMENTS, max_elements))
 
     cleaned_app = app_name.strip() if app_name is not None else None
@@ -7216,16 +7595,61 @@ def ui_snapshot(
                 max_elements=clamped_max,
                 interactive_only=interactive_only,
             )
-            snapshot_id = str(com_snap.get("snapshot_id") or f"snap_{uuid.uuid4().hex[:12]}")
-            window_title = str(com_snap.get("window_title") or target_title or "")
             raw_com_hwnd = com_snap.get("hwnd")
             resolved_hwnd = hwnd or (
                 int(raw_com_hwnd)
-                if isinstance(raw_com_hwnd, int) and not isinstance(raw_com_hwnd, bool)
+                if isinstance(raw_com_hwnd, int)
+                and not isinstance(raw_com_hwnd, bool)
+                and raw_com_hwnd > 0
                 else 0
             )
+            if (
+                com_snap.get("accessibility_coverage") == "chrome_only"
+                and resolved_hwnd > 0
+            ):
+                woke = False
+                if wake_accessibility_fn is not None:
+                    with contextlib.suppress(Exception):
+                        woke = bool(wake_accessibility_fn(resolved_hwnd))
+                elif sys.platform == "win32" and (
+                    user32 is None or hasattr(user32, "SendMessageTimeoutW")
+                ):
+                    with contextlib.suppress(Exception):
+                        from clea.tools.uia_com import wake_lazy_accessibility_tree
+
+                        woke = bool(wake_lazy_accessibility_tree(resolved_hwnd, user32=user32))
+                if woke:
+                    prev_resolved_hwnd = resolved_hwnd
+                    com_snap = com_engine.snapshot(
+                        hwnd=prev_resolved_hwnd,
+                        app_name=cleaned_app,
+                        max_elements=clamped_max,
+                        interactive_only=interactive_only,
+                    )
+                    raw_com_hwnd = com_snap.get("hwnd")
+                    second_hwnd = (
+                        int(raw_com_hwnd)
+                        if isinstance(raw_com_hwnd, int)
+                        and not isinstance(raw_com_hwnd, bool)
+                        and raw_com_hwnd > 0
+                        else 0
+                    )
+                    resolved_hwnd = hwnd or second_hwnd or prev_resolved_hwnd
+
+            snapshot_id = str(com_snap.get("snapshot_id") or f"snap_{uuid.uuid4().hex[:12]}")
+            window_title = str(com_snap.get("window_title") or target_title or "")
             elements_by_ref = dict(com_snap.get("elements_by_ref") or {})
             llm_elements = list(com_snap.get("elements") or [])
+            com_coverage = com_snap.get("accessibility_coverage")
+            ocr_count, ocr_avail = _augment_snapshot_with_ocr(
+                resolved_hwnd=resolved_hwnd,
+                coverage=com_coverage,
+                include_ocr=include_ocr,
+                clamped_max=clamped_max,
+                elements_by_ref=elements_by_ref,
+                llm_elements=llm_elements,
+                ocr_backend=ocr_backend,
+            )
             _UI_REF_STORE.update(
                 snapshot_id=snapshot_id,
                 window_title=window_title,
@@ -7236,14 +7660,20 @@ def ui_snapshot(
                 "ok": True,
                 "source": "uia_com",
                 "snapshot_id": snapshot_id,
+                "hwnd": resolved_hwnd if resolved_hwnd > 0 else None,
                 "window_title": window_title,
                 "count": len(llm_elements),
                 "element_count": len(llm_elements),
                 "elements": llm_elements,
-                "accessibility_coverage": com_snap.get("accessibility_coverage"),
+                "accessibility_coverage": com_coverage,
                 "content_element_count": com_snap.get("content_element_count"),
             }
-            if com_snap.get("hint"):
+            if ocr_count is not None:
+                snap_result["ocr_element_count"] = ocr_count
+                snap_result["ocr_available"] = ocr_avail
+            if ocr_count:
+                snap_result["hint"] = _format_ocr_augmented_hint(ocr_count)
+            elif com_snap.get("hint"):
                 snap_result["hint"] = com_snap["hint"]
             _LAST_UI_SNAPSHOT = snap_result
             _LAST_UI_SNAPSHOT_TIME = time.time()
@@ -7358,6 +7788,18 @@ def ui_snapshot(
         if len(llm_elements) >= clamped_max:
             break
 
+    coverage, content_count, guidance = classify_accessibility_coverage(
+        list(elements_by_ref.values())
+    )
+    ocr_count, ocr_avail = _augment_snapshot_with_ocr(
+        resolved_hwnd=resolved_hwnd,
+        coverage=coverage,
+        include_ocr=include_ocr,
+        clamped_max=clamped_max,
+        elements_by_ref=elements_by_ref,
+        llm_elements=llm_elements,
+        ocr_backend=ocr_backend,
+    )
     snapshot_id = f"snap_{uuid.uuid4().hex[:12]}"
     _UI_REF_STORE.update(
         snapshot_id=snapshot_id,
@@ -7366,12 +7808,10 @@ def ui_snapshot(
         elements_by_ref=elements_by_ref,
     )
 
-    coverage, content_count, guidance = classify_accessibility_coverage(
-        list(elements_by_ref.values())
-    )
     snap_result = {
         "ok": True,
         "snapshot_id": snapshot_id,
+        "hwnd": resolved_hwnd if resolved_hwnd > 0 else None,
         "window_title": window_title,
         "count": len(llm_elements),
         "element_count": len(llm_elements),
@@ -7379,7 +7819,12 @@ def ui_snapshot(
         "accessibility_coverage": coverage,
         "content_element_count": content_count,
     }
-    if guidance:
+    if ocr_count is not None:
+        snap_result["ocr_element_count"] = ocr_count
+        snap_result["ocr_available"] = ocr_avail
+    if ocr_count:
+        snap_result["hint"] = _format_ocr_augmented_hint(ocr_count)
+    elif guidance:
         snap_result["hint"] = guidance
     _LAST_UI_SNAPSHOT = snap_result
     _LAST_UI_SNAPSHOT_TIME = time.time()
@@ -7422,8 +7867,10 @@ def ui_act(
     clipboard_backend: Any | None = None,
     view_fingerprint_fn: Callable[..., Any] | None = None,
     verify_view: bool | None = None,
+    window_bounds_fn: Callable[[int], tuple[int, int, int, int] | None] | None = None,
+    settle_wait_s: float | None = None,
 ) -> dict[str, Any]:
-    """Execute a semantic action on an indexed UI ('e#') or CDP browser ('b#') element."""
+    """Execute a semantic action on an indexed UI ('e#'/'o#'/'v#') or CDP ('b#') element."""
     if not isinstance(ref, str) or not ref.strip():
         raise ValueError("ref must be a non-empty element reference (e.g. 'e1', '@e1', or 'b1').")
 
@@ -7497,10 +7944,22 @@ def ui_act(
         )
 
     snapshot_id, window_title, snapshot_hwnd, entry = _UI_REF_STORE.resolve(norm_ref)
+    is_pixel_ref = (
+        is_ocr_ref(norm_ref)
+        or is_visual_ref(norm_ref)
+        or entry.get("role") in {"ocr_text", "visual_target"}
+    )
+    if is_pixel_ref and norm_action not in {"click", "double_click", "right_click"}:
+        raise ValueError(
+            f"Unsupported action {norm_action!r} for {entry.get('role') or 'pixel'} ref "
+            f"{norm_ref!r}; only 'click', 'double_click', and 'right_click' are allowed."
+        )
     bounds = entry.get("bounds") or {}
     center = entry.get("center") or {}
-    target_cx = int(center.get("cx") or entry.get("x", 0))
-    target_cy = int(center.get("cy") or entry.get("y", 0))
+    raw_cx = center.get("cx") if center.get("cx") is not None else entry.get("cx")
+    raw_cy = center.get("cy") if center.get("cy") is not None else entry.get("cy")
+    target_cx = int(raw_cx if raw_cx is not None else entry.get("x", 0))
+    target_cy = int(raw_cy if raw_cy is not None else entry.get("y", 0))
     before_snap = _LAST_UI_SNAPSHOT or {
         "ok": True,
         "snapshot_id": snapshot_id,
@@ -7530,9 +7989,29 @@ def ui_act(
             and sys.platform == "win32"
         )
     )
+    raw_entry_hwnd_pre = entry.get("hwnd")
+    entry_hwnd_pre = (
+        int(raw_entry_hwnd_pre)
+        if (
+            isinstance(raw_entry_hwnd_pre, int)
+            and not isinstance(raw_entry_hwnd_pre, bool)
+            and raw_entry_hwnd_pre > 0
+        )
+        else 0
+    )
+    if is_pixel_ref:
+        before_view_hwnd: int | None = (
+            entry_hwnd_pre
+            or (expected_hwnd if expected_hwnd and expected_hwnd > 0 else 0)
+            or (snapshot_hwnd if snapshot_hwnd > 0 else 0)
+            or before_fg_hwnd
+            or None
+        )
+    else:
+        before_view_hwnd = before_fg_hwnd or (snapshot_hwnd if snapshot_hwnd > 0 else None)
     before_view_fp = (
         _capture_view_fp_safe(
-            before_fg_hwnd or (snapshot_hwnd if snapshot_hwnd > 0 else None),
+            before_view_hwnd,
             view_fingerprint_fn=view_fingerprint_fn,
         )
         if should_verify_view
@@ -7584,7 +8063,8 @@ def ui_act(
         )
     )
     can_try_uia = (
-        gui_action_fn is None
+        not is_pixel_ref
+        and gui_action_fn is None
         and norm_action in {"click", "set_value"}
         and (com_engine is not None or can_try_ps_uia)
     )
@@ -7771,8 +8251,72 @@ def ui_act(
                 _send_key_chord(u32, ["backspace"])
                 method = "win32_clear"
 
+    def _check_pixel_ref_bounds_stale() -> bool:
+        nonlocal stale_result
+        global _LAST_UI_SNAPSHOT_TIME
+        if not is_pixel_ref:
+            return False
+        raw_cap_bounds = entry.get("capture_bounds")
+        if not isinstance(raw_cap_bounds, (list, tuple)) or len(raw_cap_bounds) != 4:
+            return False
+        cap_bounds = tuple(int(v) for v in raw_cap_bounds)
+        raw_entry_hwnd = entry.get("hwnd")
+        bounds_hwnd = (
+            int(raw_entry_hwnd)
+            if (
+                isinstance(raw_entry_hwnd, int)
+                and not isinstance(raw_entry_hwnd, bool)
+                and raw_entry_hwnd > 0
+            )
+            else (
+                resolved_guard_hwnd
+                if resolved_guard_hwnd is not None and resolved_guard_hwnd > 0
+                else (snapshot_hwnd if snapshot_hwnd > 0 else (expected_hwnd or 0))
+            )
+        )
+        if bounds_hwnd <= 0:
+            return False
+        live_bounds = _query_live_window_bounds(
+            bounds_hwnd,
+            window_bounds_fn=window_bounds_fn,
+            active_guard=active_guard,
+            focus_backend=focus_backend,
+            user32=user32,
+        )
+        if live_bounds is not None and any(
+            abs(int(live_bounds[i]) - cap_bounds[i]) > _PIXEL_REF_BOUNDS_TOLERANCE_PX
+            for i in range(4)
+        ):
+            _UI_REF_STORE.mark_stale("window_bounds_changed")
+            _LAST_UI_SNAPSHOT_TIME = 0.0
+            stale_result = {
+                "ok": False,
+                "status": "stale_ref",
+                "stale_ref": True,
+                "reason": "window_bounds_changed",
+                "snapshot_id": snapshot_id,
+                "ref": norm_ref,
+                "action": norm_action,
+                "role": entry.get("role", ""),
+                "name": entry.get("name", ""),
+                "method": "",
+                "expected_bounds": list(cap_bounds),
+                "actual_bounds": list(live_bounds),
+                "goal_verified": False,
+                "verification_scope": "dispatch_only",
+                "error": (
+                    f"Target window (hwnd={bounds_hwnd}) moved or resized since ref {norm_ref!r} "
+                    f"was captured: captured {cap_bounds}, live {live_bounds}. "
+                    "Refresh ui_snapshot() or locate_visual_target() before clicking."
+                ),
+            }
+            return True
+        return False
+
     def _run_act_steps() -> None:
         nonlocal method, aborted_result
+        if _check_pixel_ref_bounds_stale():
+            return
         runner_guard_kw: dict[str, Any] = (
             {"_guard": active_guard}
             if (active_guard is not None and _action_runner_accepts_guard(action_runner))
@@ -7783,6 +8327,9 @@ def ui_act(
             if (action_runner is gui_action and sleep_fn is not None)
             else {}
         )
+        click_coord_kw: dict[str, Any] = (
+            {"coord_space": "screen"} if action_runner is gui_action else {}
+        )
 
         def _check_abort(res: Any) -> bool:
             nonlocal aborted_result
@@ -7791,9 +8338,17 @@ def ui_act(
                 return True
             return False
 
-        if gui_action_fn is not None:
+        if (
+            gui_action_fn is not None
+            and action_runner is gui_action
+            and (target_cx < 0 or target_cy < 0)
+            and norm_action in {"click", "double_click", "right_click"}
+        ):
+            _run_win32_fallback_steps()
+        elif gui_action_fn is not None:
             if norm_action == "click":
                 _assert_step("click")
+                _assert_point(target_cx, target_cy, "click")
                 if _check_abort(
                     action_runner(
                         action="click_at",
@@ -7802,6 +8357,7 @@ def ui_act(
                         clicks=1,
                         button="left",
                         user32=user32,
+                        **click_coord_kw,
                         **runner_guard_kw,
                     )
                 ):
@@ -7809,6 +8365,7 @@ def ui_act(
                 method = "click_at"
             elif norm_action == "double_click":
                 _assert_step("double_click")
+                _assert_point(target_cx, target_cy, "double_click")
                 if _check_abort(
                     action_runner(
                         action="click_at",
@@ -7817,6 +8374,7 @@ def ui_act(
                         clicks=2,
                         button="double",
                         user32=user32,
+                        **click_coord_kw,
                         **runner_guard_kw,
                     )
                 ):
@@ -7824,6 +8382,7 @@ def ui_act(
                 method = "double_click"
             elif norm_action == "right_click":
                 _assert_step("right_click")
+                _assert_point(target_cx, target_cy, "right_click")
                 if _check_abort(
                     action_runner(
                         action="click_at",
@@ -7832,6 +8391,7 @@ def ui_act(
                         clicks=1,
                         button="right",
                         user32=user32,
+                        **click_coord_kw,
                         **runner_guard_kw,
                     )
                 ):
@@ -7847,6 +8407,7 @@ def ui_act(
                         clicks=1,
                         button="left",
                         user32=user32,
+                        **click_coord_kw,
                         **runner_guard_kw,
                     )
                 ):
@@ -7883,6 +8444,7 @@ def ui_act(
                         clicks=1,
                         button="left",
                         user32=user32,
+                        **click_coord_kw,
                         **runner_guard_kw,
                     )
                 ):
@@ -7918,6 +8480,7 @@ def ui_act(
                         clicks=1,
                         button="left",
                         user32=user32,
+                        **click_coord_kw,
                         **runner_guard_kw,
                     )
                 ):
@@ -7974,6 +8537,7 @@ def ui_act(
                         clicks=1,
                         button="left",
                         user32=user32,
+                        **click_coord_kw,
                         **runner_guard_kw,
                     )
                 ):
@@ -8115,6 +8679,65 @@ def ui_act(
         or window_switched
     )
 
+    def _attach_pixel_or_view_verification(
+        target_res: dict[str, Any],
+        target_diff: dict[str, Any],
+        target_hwnd_val: int,
+        *,
+        snapshot_refreshed: bool = False,
+    ) -> None:
+        global _LAST_UI_SNAPSHOT_TIME
+        if should_verify_view:
+            if is_pixel_ref:
+                eff_settle = (
+                    float(settle_wait_s)
+                    if settle_wait_s is not None
+                    else (0.15 if (view_fingerprint_fn is None and not is_fake_user32) else 0.0)
+                )
+                if eff_settle > 0.0:
+                    _cancellable_settle_wait_safe(
+                        eff_settle,
+                        cancel_event=cancel_event,
+                        sleep_fn=sleep_fn,
+                    )
+            after_view_fp = _capture_view_fp_safe(
+                target_hwnd_val or None,
+                view_fingerprint_fn=view_fingerprint_fn,
+            )
+            view_diff = _compare_view_fps_safe(before_view_fp, after_view_fp)
+            view_changed = bool(view_diff.get("view_changed", False))
+            visual_delta = float(view_diff.get("visual_delta", 0.0))
+            heading_before = str(view_diff.get("heading_before", "") or "")
+            heading_after = str(view_diff.get("heading_after", "") or "")
+            target_diff["view_changed"] = view_changed
+            target_diff["visual_delta"] = visual_delta
+            target_diff["heading_before"] = heading_before
+            target_diff["heading_after"] = heading_after
+            target_res["view_changed"] = view_changed
+            target_res["visual_delta"] = visual_delta
+            target_res["heading_before"] = heading_before
+            target_res["heading_after"] = heading_after
+            if view_changed:
+                if not snapshot_refreshed:
+                    _UI_REF_STORE.mark_stale("view_changed")
+                    _LAST_UI_SNAPSHOT_TIME = 0.0
+                    target_res["refs_stale"] = True
+                else:
+                    target_res["refs_stale"] = False
+                target_res["goal_verified"] = True
+                target_res["verification_scope"] = "in_app_view"
+            elif is_pixel_ref:
+                target_res["goal_verified"] = bool(window_switched)
+                target_res["verification_scope"] = (
+                    "window_focus" if window_switched else "dispatch_only"
+                )
+        elif is_pixel_ref:
+            target_res["view_changed"] = False
+            target_res["goal_verified"] = bool(window_switched)
+            target_res["verification_scope"] = (
+                "window_focus" if window_switched else "dispatch_only"
+            )
+
     if not need_full_refresh:
         active_hwnd = after_fg_hwnd or (
             resolved_guard_hwnd
@@ -8124,27 +8747,39 @@ def ui_act(
         active_title = after_fg_title or window_title
         old_value = entry.get("value")
         target_state: dict[str, Any] = {"available": False, "cached": False}
-        if com_engine is not None:
-            try:
-                target_state = com_engine.read_element_state(snapshot_id, norm_ref)
-            except Exception:
-                target_state = {"available": False, "cached": True}
-        if not target_state.get("cached"):
-            inferred_val = (
-                value
-                if norm_action == "set_value"
-                else ("" if norm_action == "clear" else old_value)
-            )
+        if is_pixel_ref:
             target_state = {
-                "available": True,
+                "available": False,
                 "cached": False,
                 "ref": norm_ref,
                 "role": entry.get("role", ""),
                 "name": entry.get("name", ""),
-                "value": inferred_val,
+                "value": old_value,
                 "enabled": entry.get("enabled", True),
                 "focused": entry.get("focused", False),
             }
+        else:
+            if com_engine is not None:
+                try:
+                    target_state = com_engine.read_element_state(snapshot_id, norm_ref)
+                except Exception:
+                    target_state = {"available": False, "cached": True}
+            if not target_state.get("cached"):
+                inferred_val = (
+                    value
+                    if norm_action == "set_value"
+                    else ("" if norm_action == "clear" else old_value)
+                )
+                target_state = {
+                    "available": True,
+                    "cached": False,
+                    "ref": norm_ref,
+                    "role": entry.get("role", ""),
+                    "name": entry.get("name", ""),
+                    "value": inferred_val,
+                    "enabled": entry.get("enabled", True),
+                    "focused": entry.get("focused", False),
+                }
 
         new_value = (
             target_state.get("value")
@@ -8221,30 +8856,7 @@ def ui_act(
             "diff": light_diff,
             "snapshot": light_snapshot,
         }
-        if should_verify_view:
-            after_view_fp = _capture_view_fp_safe(
-                active_hwnd or None,
-                view_fingerprint_fn=view_fingerprint_fn,
-            )
-            view_diff = _compare_view_fps_safe(before_view_fp, after_view_fp)
-            view_changed = bool(view_diff.get("view_changed", False))
-            visual_delta = float(view_diff.get("visual_delta", 0.0))
-            heading_before = str(view_diff.get("heading_before", "") or "")
-            heading_after = str(view_diff.get("heading_after", "") or "")
-            light_diff["view_changed"] = view_changed
-            light_diff["visual_delta"] = visual_delta
-            light_diff["heading_before"] = heading_before
-            light_diff["heading_after"] = heading_after
-            light_res["view_changed"] = view_changed
-            light_res["visual_delta"] = visual_delta
-            light_res["heading_before"] = heading_before
-            light_res["heading_after"] = heading_after
-            if view_changed:
-                _UI_REF_STORE.mark_stale("view_changed")
-                _LAST_UI_SNAPSHOT_TIME = 0.0
-                light_res["refs_stale"] = True
-                light_res["goal_verified"] = True
-                light_res["verification_scope"] = "in_app_view"
+        _attach_pixel_or_view_verification(light_res, light_diff, active_hwnd)
         if norm_action in {"set_value", "type"} and value is not None:
             light_res["char_count"] = len(value)
             light_res["interval_ms"] = clamped_interval
@@ -8322,6 +8934,12 @@ def ui_act(
         "diff": diff,
         "snapshot": after_snap,
     }
+    _attach_pixel_or_view_verification(
+        res,
+        diff,
+        int(after_fg_hwnd or snapshot_hwnd or 0),
+        snapshot_refreshed=True,
+    )
     if norm_action in {"set_value", "type"} and value is not None:
         res["char_count"] = len(value)
         res["interval_ms"] = clamped_interval
@@ -8862,6 +9480,8 @@ def gui_action(
         return res
 
     # Direct CDP element ref execution (b1..bN) via gui_action
+    if isinstance(ref, str) and not ref.strip():
+        ref = None
     if ref is not None:
         if not is_cdp_ref(ref):
             raise ValueError(
@@ -8888,7 +9508,42 @@ def gui_action(
         res.setdefault("action", normalized_action)
         return res
 
-    if normalized_action in {"click", "type", "press"}:
+    if normalized_action == "press":
+
+        def _split_press_tokens(raw_val: str) -> list[str]:
+            if raw_val == " ":
+                return ["space"]
+            stripped_val = raw_val.strip()
+            if not stripped_val:
+                return []
+            if "+" in stripped_val and stripped_val != "+":
+                if stripped_val.endswith("++"):
+                    head_parts = [p.strip() for p in stripped_val[:-2].split("+") if p.strip()]
+                    return [*head_parts, "+"]
+                return [p.strip() for p in stripped_val.split("+") if p.strip()]
+            return [stripped_val]
+
+        resolved_keys: list[str] = []
+        if isinstance(keys, list):
+            for k in keys:
+                if isinstance(k, str):
+                    resolved_keys.extend(_split_press_tokens(k))
+        if not resolved_keys:
+            for candidate in (key, text):
+                if isinstance(candidate, str):
+                    parts = _split_press_tokens(candidate)
+                    if parts:
+                        resolved_keys = parts
+                        break
+        if not resolved_keys:
+            raise ValueError(
+                "Action 'press' requires a browser CDP ref (e.g. ref='b1') or non-empty "
+                "'key', 'keys', or 'text' (e.g. key='Enter' or key='ctrl+l')."
+            )
+        normalized_action = "press_keys"
+        keys = resolved_keys
+
+    if normalized_action in {"click", "type"}:
         raise ValueError(
             f"Action {normalized_action!r} requires a browser CDP ref (e.g. ref='b1')."
         )
@@ -9697,7 +10352,13 @@ def ui_batch(
     )
     if (not _UI_REF_STORE and not has_fresh_cdp_snap) or _LAST_UI_SNAPSHOT is None or is_stale:
         before_snapshot = _run_snap()
-        if not (
+        already_stored = (
+            snap_runner is ui_snapshot
+            and isinstance(before_snapshot, dict)
+            and bool(before_snapshot.get("snapshot_id"))
+            and _UI_REF_STORE.snapshot_id == before_snapshot.get("snapshot_id")
+        )
+        if not already_stored and not (
             isinstance(before_snapshot, dict)
             and before_snapshot.get("source") in {"cdp", "uia_com"}
         ):
@@ -9970,10 +10631,18 @@ def ui_batch(
         status = "partial_error"
 
     after_snapshot = _run_snap()
+    after_already_stored = (
+        snap_runner is ui_snapshot
+        and isinstance(after_snapshot, dict)
+        and bool(after_snapshot.get("snapshot_id"))
+        and _UI_REF_STORE.snapshot_id == after_snapshot.get("snapshot_id")
+    )
     if isinstance(after_snapshot, dict) and after_snapshot.get("source") == "cdp":
         if after_snapshot.get("ok"):
             _record_cdp_snapshot_state(after_snapshot)
-    elif not (isinstance(after_snapshot, dict) and after_snapshot.get("source") == "uia_com"):
+    elif not after_already_stored and not (
+        isinstance(after_snapshot, dict) and after_snapshot.get("source") == "uia_com"
+    ):
         set_ui_snapshot_state(after_snapshot)
     diff = compute_ui_diff(before_snapshot, after_snapshot)
 
@@ -9998,7 +10667,7 @@ def _record_cdp_snapshot_state(cdp_res: dict[str, Any]) -> None:
 def register_windows_os_tools(
     registry: ToolRegistry,
     *,
-    risk_level: RiskLevel = RiskLevel.READ_ONLY,
+    risk_level: RiskLevel | None = None,
     focus_backend: FocusPreconditionBackend | None = None,
     verifier: ActionVerifier | None = None,
     cdp_bridge: CDPBridge | None = None,
@@ -10006,6 +10675,9 @@ def register_windows_os_tools(
     kernel32: Any = None,
 ) -> None:
     """Register interactive Windows OS desktop control and UI automation tools for Chat."""
+    read_only_risk = risk_level if risk_level is not None else RiskLevel.READ_ONLY
+    mutating_risk = risk_level if risk_level is not None else RiskLevel.REVERSIBLE
+    mutating_auto_approve = risk_level is None
 
     def _open_or_focus_handler(
         app_name: str,
@@ -10024,11 +10696,13 @@ def register_windows_os_tools(
         app_name: str | None = None,
         max_elements: int | None = 60,
         interactive_only: bool | None = False,
+        include_ocr: bool | None = False,
     ) -> dict[str, Any]:
         return ui_snapshot(
             app_name,
             60 if max_elements is None else max_elements,
             interactive_only=False if interactive_only is None else interactive_only,
+            include_ocr=False if include_ocr is None else include_ocr,
             user32=user32,
             kernel32=kernel32,
             cdp_bridge=cdp_bridge,
@@ -10152,6 +10826,23 @@ def register_windows_os_tools(
             kernel32=kernel32,
         )
 
+    def _locate_visual_target_handler(
+        target_description: str,
+        app_name: str | None = None,
+        action: str | None = "locate",
+        include_som_overlay: bool | None = True,
+    ) -> dict[str, Any]:
+        from clea.tools.visual_grounding import locate_visual_target
+
+        return locate_visual_target(
+            target_description,
+            app_name=app_name,
+            action="locate" if action is None else action,  # type: ignore[arg-type]
+            include_som_overlay=True if include_som_overlay is None else include_som_overlay,
+            focus_backend=focus_backend,
+            user32=user32,
+        )
+
     registry.register(
         name="open_or_focus_app",
         description=(
@@ -10182,7 +10873,8 @@ def register_windows_os_tools(
             "required": ["app_name"],
             "additionalProperties": False,
         },
-        risk_level=risk_level,
+        risk_level=mutating_risk,
+        auto_approve=mutating_auto_approve,
         handler=_open_or_focus_handler,
     )
 
@@ -10192,18 +10884,20 @@ def register_windows_os_tools(
         registry.register(
             name="open_url",
             description=(
-                "Navigate directly to an http/https URL. Omit 'browser' to navigate inside an "
-                "installed Chromium PWA (e.g. YouTube Watch Later "
-                "'https://www.youtube.com/playlist?list=WL') via CDP without spawning Chrome; "
-                "pass browser='chrome' (or 'edge'/'brave') when the user explicitly asks for "
-                "the browser."
+                "Navigate directly to an http/https URL or registered OS custom URL protocol "
+                "(e.g. 'spotify:search:...' or 'discord:...'). Omit 'browser' to navigate "
+                "inside an installed Chromium PWA via CDP without spawning Chrome; pass "
+                "browser='chrome' (or 'edge'/'brave') when the user explicitly asks for the "
+                "browser."
             ),
             input_schema={
                 "type": "object",
                 "properties": {
                     "url": {
                         "type": "string",
-                        "description": "Web URL (http:// or https://) or site shorthand.",
+                        "description": (
+                            "Web URL (http:// or https://), custom URI, or site shorthand."
+                        ),
                     },
                     "browser": {
                         "type": "string",
@@ -10216,7 +10910,8 @@ def register_windows_os_tools(
                 "required": ["url"],
                 "additionalProperties": False,
             },
-            risk_level=risk_level,
+            risk_level=mutating_risk,
+            auto_approve=mutating_auto_approve,
             handler=_open_url_handler,
         )
 
@@ -10225,8 +10920,9 @@ def register_windows_os_tools(
         description=(
             "Capture visible UI elements and accessibility tree for the active window or "
             "specified application with stable element reference IDs: CDP refs ('b1', 'b2', ...) "
-            "for Chrome/Edge/Brave browsers and Chromium PWAs, or UIA refs ('e1', 'e2', ...) "
-            "for native Windows apps."
+            "for Chrome/Edge/Brave browsers and Chromium PWAs, UIA refs ('e1', 'e2', ...) for "
+            "native Windows apps, and WinRT OCR clickable text refs ('o1', 'o2', ...) "
+            "automatically on chrome_only windows or when include_ocr=true."
         ),
         input_schema={
             "type": "object",
@@ -10243,10 +10939,17 @@ def register_windows_os_tools(
                     "type": "boolean",
                     "description": "Whether to return only interactive controls.",
                 },
+                "include_ocr": {
+                    "type": "boolean",
+                    "description": (
+                        "When true, also extract WinRT OCR clickable text refs ('o1'..'oN') "
+                        "even on sparse or rich UIA windows."
+                    ),
+                },
             },
             "additionalProperties": False,
         },
-        risk_level=risk_level,
+        risk_level=read_only_risk,
         handler=_ui_snapshot_handler,
     )
 
@@ -10254,8 +10957,9 @@ def register_windows_os_tools(
         name="ui_act",
         description=(
             "Perform a semantic action on a UI element identified by its snapshot reference ID "
-            "('b1'..'bN' for Chromium browsers/PWAs via CDP, or 'e1'..'eN' for native Windows "
-            "apps) and return a verified before -> after state diff."
+            "('b1'..'bN' for Chromium browsers/PWAs via CDP, 'e1'..'eN' for native UIA elements, "
+            "'o1'..'oN' for OCR text elements, or 'v1'..'vN' for visually grounded targets) "
+            "and return a verified before -> after state diff."
         ),
         input_schema={
             "type": "object",
@@ -10263,8 +10967,8 @@ def register_windows_os_tools(
                 "ref": {
                     "type": "string",
                     "description": (
-                        "Element reference ID from ui_snapshot (e.g. 'b1' for browser/PWA "
-                        "CDP elements, or 'e1' for native UIA elements)."
+                        "Element reference ID from ui_snapshot or locate_visual_target "
+                        "(e.g. 'b1', 'e1', 'o1', or 'v1')."
                     ),
                 },
                 "action": {
@@ -10293,7 +10997,8 @@ def register_windows_os_tools(
             "required": ["ref", "action"],
             "additionalProperties": False,
         },
-        risk_level=risk_level,
+        risk_level=mutating_risk,
+        auto_approve=mutating_auto_approve,
         handler=_ui_act_handler,
     )
 
@@ -10354,7 +11059,8 @@ def register_windows_os_tools(
             "required": ["steps"],
             "additionalProperties": False,
         },
-        risk_level=risk_level,
+        risk_level=mutating_risk,
+        auto_approve=mutating_auto_approve,
         handler=_ui_batch_handler,
     )
 
@@ -10383,7 +11089,8 @@ def register_windows_os_tools(
             "required": ["name"],
             "additionalProperties": False,
         },
-        risk_level=risk_level,
+        risk_level=mutating_risk,
+        auto_approve=mutating_auto_approve,
         handler=_click_ui_element_handler,
     )
 
@@ -10428,7 +11135,9 @@ def register_windows_os_tools(
                 },
                 "key": {
                     "type": "string",
-                    "description": "Single key name (e.g. 'Enter') when using action='press'.",
+                    "description": (
+                        "Single key or chord (e.g. 'Enter', 'ctrl+l') for action='press'."
+                    ),
                 },
                 "text": {"type": "string", "description": "Unicode text to type (1..2000 chars)."},
                 "keys": {
@@ -10463,7 +11172,8 @@ def register_windows_os_tools(
             "required": ["action"],
             "additionalProperties": False,
         },
-        risk_level=risk_level,
+        risk_level=mutating_risk,
+        auto_approve=mutating_auto_approve,
         handler=_gui_action_handler,
     )
 
@@ -10487,6 +11197,48 @@ def register_windows_os_tools(
             },
             "additionalProperties": False,
         },
-        risk_level=risk_level,
+        risk_level=read_only_risk,
         handler=_inspect_ui_elements_handler,
+    )
+
+    registry.register(
+        name="locate_visual_target",
+        description=(
+            "Visually ground an icon, symbol, or non-text UI target inside the active or named "
+            "window using a single DWM-cropped screenshot and return its verified ref ('v1'..'vN') "
+            "and coordinates without returning image bytes. Optionally click, double-click, or "
+            "right-click immediately via ui_act."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "target_description": {
+                    "type": "string",
+                    "description": "Concise visual description of the target icon or control.",
+                },
+                "app_name": {
+                    "type": "string",
+                    "description": "Optional target application or window title.",
+                },
+                "action": {
+                    "type": "string",
+                    "enum": ["locate", "click", "double_click", "right_click"],
+                    "description": (
+                        "Whether to only locate ('locate', default) or immediately click."
+                    ),
+                },
+                "include_som_overlay": {
+                    "type": "boolean",
+                    "description": (
+                        "Annotate temporary screenshot with 0..1000 ticks and SoM tags "
+                        "(default true)."
+                    ),
+                },
+            },
+            "required": ["target_description"],
+            "additionalProperties": False,
+        },
+        risk_level=mutating_risk,
+        auto_approve=mutating_auto_approve,
+        handler=_locate_visual_target_handler,
     )

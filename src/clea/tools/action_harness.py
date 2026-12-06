@@ -13,6 +13,7 @@ from clea.core.circuit_breaker import (
     compute_state_diff,
     is_blind_click_action,
     is_blind_gui_action,
+    is_custom_protocol_uri,
     is_deterministic_action,
     is_state_diff_tool,
     merge_tool_state_diff,
@@ -58,8 +59,8 @@ def capture_desktop_state(
                 state["process_name"] = str(ctx.process_name or "")
 
     proc_name = str(state.get("process_name") or "")
-    should_probe_cdp = cdp_bridge is not None or (
-        allow_live_cdp and is_chromium_process(proc_name)
+    should_probe_cdp = allow_live_cdp and (
+        cdp_bridge is not None or is_chromium_process(proc_name)
     )
     if should_probe_cdp and (not proc_name or is_chromium_process(proc_name)):
         bridge = cdp_bridge or get_default_cdp_bridge()
@@ -95,6 +96,7 @@ __all__ = [
     "compute_state_diff",
     "is_blind_click_action",
     "is_blind_gui_action",
+    "is_custom_protocol_uri",
     "is_deterministic_action",
     "is_state_diff_tool",
     "merge_tool_state_diff",

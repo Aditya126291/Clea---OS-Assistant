@@ -101,6 +101,7 @@ def test_default_voice_tools_cover_required_tools() -> None:
         "ui_snapshot",
         "ui_act",
         "ui_batch",
+        "locate_visual_target",
     }
     for tool in tools:
         assert tool.behavior == "non_blocking"
@@ -201,6 +202,7 @@ def test_default_voice_tools_cover_required_tools() -> None:
         "press",
     ]
     assert by_name["ui_snapshot"].parameters_schema.get("required", []) == []
+    assert "include_ocr" in by_name["ui_snapshot"].parameters_schema["properties"]
     assert by_name["ui_act"].parameters_schema["required"] == ["ref", "action"]
     assert by_name["ui_act"].parameters_schema["properties"]["action"]["enum"] == [
         "click",
@@ -212,6 +214,15 @@ def test_default_voice_tools_cover_required_tools() -> None:
         "press",
     ]
     assert by_name["ui_batch"].parameters_schema["required"] == ["steps"]
+    assert by_name["locate_visual_target"].parameters_schema["required"] == [
+        "target_description"
+    ]
+    assert by_name["locate_visual_target"].parameters_schema["properties"]["action"]["enum"] == [
+        "locate",
+        "click",
+        "double_click",
+        "right_click",
+    ]
     assert by_name["inspect_git_workspace"].parameters_schema.get("required", []) == []
 
     assert by_name["select_clipboard_item"].parameters_schema["required"] == ["index"]

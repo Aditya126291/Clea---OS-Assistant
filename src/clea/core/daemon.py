@@ -146,6 +146,7 @@ from clea.tools.view_fingerprint import (
 )
 from clea.tools.vision import MAX_VISION_DIMENSION, _downscale_png
 from clea.tools.windows_os import (
+    ActionCancelledError,
     cancel_inflight_os_actions,
     click_ui_element,
     control_media_volume,
@@ -153,6 +154,7 @@ from clea.tools.windows_os import (
     get_installed_apps,
     gui_action,
     inspect_ui_elements,
+    is_custom_protocol_uri,
     open_or_focus_app,
     open_url,
     read_clipboard,
@@ -171,7 +173,13 @@ DEFAULT_PORT = 8765
 DEFAULT_APPROVAL_TIMEOUT_SECONDS = 120.0
 _LOCALHOST_ONLY = {"127.0.0.1", "localhost", "::1"}
 _ASYNC_SERIALIZED_OS_METHODS = frozenset(
-    {"os.click_ui_element", "os.gui_action", "os.ui_act", "os.ui_batch"}
+    {
+        "os.click_ui_element",
+        "os.gui_action",
+        "os.locate_visual_target",
+        "os.ui_act",
+        "os.ui_batch",
+    }
 )
 
 ServerFrameOut = Any  # any ResponseFrame or event model; all are pydantic models
@@ -1279,7 +1287,7 @@ class CleaDaemon:
             topics=topics,
         )
 
-    def _audit_log(self, action: str, **details: Any) -> None:
+    def _audit_log(self, action: str, /, **details: Any) -> None:
         try:
             self.agent.registry._audit.record_event(action=action, details=details)
         except Exception as exc:
@@ -2423,6 +2431,8 @@ class CleaDaemon:
             await self._handle_os_ui_act(conn, req)
         elif method == "os.ui_batch":
             await self._handle_os_ui_batch(conn, req)
+        elif method == "os.locate_visual_target":
+            await self._handle_os_locate_visual_target(conn, req)
         elif method == "os.cancel_inflight":
             await self._handle_os_cancel_inflight(conn, req)
         elif method == "workspace.git_inspect":
@@ -3282,6 +3292,7 @@ class CleaDaemon:
         include_view_fingerprint: bool = False,
         include_media: bool = True,
         target_hwnd: int | None = None,
+        allow_live_cdp: bool = True,
     ) -> dict[str, Any] | None:
         """Capture lightweight foreground window, CDP page, GSMTC, and optional view state."""
         state: dict[str, Any] | None = None
@@ -3292,6 +3303,7 @@ class CleaDaemon:
                     focus_backend=self._focus_backend,
                     media_backend=self._media_backend if include_media else None,
                     include_media=include_media,
+                    allow_live_cdp=allow_live_cdp,
                 )
         if include_view_fingerprint and (
             self._view_fingerprint_fn is not None or self._is_live_win32_focus_backend()
@@ -3327,6 +3339,7 @@ class CleaDaemon:
         settle: bool = False,
         cancel_event: threading.Event | None = None,
         target_hwnd: int | None = None,
+        allow_live_cdp: bool = True,
     ) -> Any:
         """Capture post-action state and merge before -> after diff into *res*."""
         if not isinstance(res, dict):
@@ -3356,6 +3369,7 @@ class CleaDaemon:
                 include_view_fingerprint=include_view_fingerprint,
                 include_media=include_media,
                 target_hwnd=after_hwnd,
+                allow_live_cdp=allow_live_cdp,
             )
             if before_state is not None
             else None
@@ -3593,8 +3607,13 @@ class CleaDaemon:
 
     async def _handle_os_open_url(self, conn: _Connection, req: Any) -> None:
         ws = conn.ws
-        parsed_scheme = self._extract_url_scheme(req.params.url)
-        before_state = await self._capture_desktop_state(include_view_fingerprint=True)
+        raw_url = str(req.params.url or "").strip()
+        parsed_scheme = self._extract_url_scheme(raw_url)
+        is_custom_input_scheme = is_custom_protocol_uri(raw_url)
+        before_state = await self._capture_desktop_state(
+            include_view_fingerprint=True,
+            allow_live_cdp=not is_custom_input_scheme,
+        )
         try:
             open_kwargs: dict[str, Any] = {}
             accepted_params: set[str] | None = None
@@ -3642,21 +3661,35 @@ class CleaDaemon:
             )
             await self._respond(ws, req, error=err_msg)
             return
-        res_scheme = (
-            str(res.get("protocol_scheme") or parsed_scheme or "").strip().lower()
+        explicit_res_scheme = (
+            str(res.get("protocol_scheme") or "").strip().lower()
             if isinstance(res, dict)
-            else parsed_scheme
+            else ""
         )
-        is_custom_scheme = (bool(res_scheme) and res_scheme not in {"http", "https"}) or (
-            isinstance(res, dict)
-            and str(res.get("resolution_layer") or "").strip().lower()
-            in {"url_protocol", "custom_protocol"}
+        res_scheme = explicit_res_scheme or (
+            parsed_scheme
+            if (is_custom_input_scheme or parsed_scheme in {"http", "https"})
+            else ""
+        )
+        is_custom_scheme = (
+            (bool(explicit_res_scheme) and explicit_res_scheme not in {"http", "https"})
+            or is_custom_input_scheme
+            or (
+                isinstance(res, dict)
+                and str(res.get("resolution_layer") or "").strip().lower()
+                in {"url_protocol", "custom_protocol"}
+            )
+        )
+        has_precomputed_view = isinstance(res, dict) and (
+            "view_changed" in res
+            or (isinstance(res.get("state_diff"), dict) and "view_changed" in res["state_diff"])
         )
         res = await self._attach_state_diff(
             res,
             before_state,
             include_view_fingerprint=True,
-            settle=is_custom_scheme,
+            settle=is_custom_scheme and not has_precomputed_view,
+            allow_live_cdp=not is_custom_scheme,
         )
         if isinstance(res, dict) and res_scheme and not res.get("protocol_scheme"):
             if res_scheme not in {"http", "https"}:
@@ -4327,32 +4360,85 @@ class CleaDaemon:
 
     async def _handle_os_ui_snapshot(self, conn: _Connection, req: Any) -> None:
         ws = conn.ws
+        include_ocr = bool(getattr(req.params, "include_ocr", False))
         try:
+            snap_kwargs: dict[str, Any] = {}
             try:
-                res = await asyncio.to_thread(
-                    ui_snapshot,
-                    req.params.app_name,
-                    req.params.max_elements,
-                    interactive_only=req.params.interactive_only,
+                sig = inspect.signature(ui_snapshot)
+                accepts_var_kw = any(
+                    param.kind == inspect.Parameter.VAR_KEYWORD
+                    for param in sig.parameters.values()
                 )
-            except TypeError:
-                res = await asyncio.to_thread(
-                    ui_snapshot,
-                    req.params.app_name,
-                    req.params.max_elements,
-                )
+                accepted_params = set(sig.parameters.keys())
+            except (TypeError, ValueError):
+                accepts_var_kw = True
+                accepted_params = set()
+            if accepts_var_kw or "interactive_only" in accepted_params:
+                snap_kwargs["interactive_only"] = req.params.interactive_only
+            if accepts_var_kw or "include_ocr" in accepted_params:
+                snap_kwargs["include_ocr"] = include_ocr
+
+            res = await asyncio.to_thread(
+                ui_snapshot,
+                req.params.app_name,
+                req.params.max_elements,
+                **snap_kwargs,
+            )
         except (ValueError, OSError, RuntimeError, TimeoutError, TypeError, OverflowError) as exc:
-            await self._respond(ws, req, error=str(exc).strip() or type(exc).__name__)
+            err_msg = str(exc).strip() or type(exc).__name__
+            self._audit_log(
+                "os_ui_snapshot",
+                app_name=req.params.app_name,
+                status="error",
+                error_type=type(exc).__name__,
+                error=err_msg,
+            )
+            await self._respond(ws, req, error=err_msg)
             return
         self._audit_log(
             "os_ui_snapshot",
             app_name=req.params.app_name,
             count=res.get("count"),
+            ocr_element_count=res.get("ocr_element_count"),
         )
         model_cls = METHOD_RESULTS["os.ui_snapshot"]
         valid_fields = set(model_cls.model_fields.keys())
         filtered = {k: v for k, v in res.items() if k in valid_fields}
         await self._respond(ws, req, model_cls.model_validate(filtered))
+
+    @staticmethod
+    def _strip_view_fingerprint_fields(state: dict[str, Any] | None) -> dict[str, Any] | None:
+        if not isinstance(state, dict):
+            return state
+        return {
+            k: v
+            for k, v in state.items()
+            if k not in {"dhash", "dhash_hex", "heading", "view_fingerprint"}
+        }
+
+    @staticmethod
+    def _sync_precomputed_view_into_state_diff(res: dict[str, Any]) -> dict[str, Any]:
+        if "view_changed" not in res or not isinstance(res.get("state_diff"), dict):
+            return res
+        out = dict(res)
+        sd = dict(out["state_diff"])
+        pre_vc = bool(out.get("view_changed"))
+        sd["view_changed"] = pre_vc
+        if "visual_delta" in out:
+            sd["visual_delta"] = float(out.get("visual_delta") or 0.0)
+        if "heading_before" in out:
+            sd["heading_before"] = str(out.get("heading_before") or "")
+        if "heading_after" in out:
+            sd["heading_after"] = str(out.get("heading_after") or "")
+        sd["changed"] = bool(
+            sd.get("window_changed")
+            or sd.get("url_changed")
+            or sd.get("title_changed")
+            or sd.get("media_changed")
+            or pre_vc
+        )
+        out["state_diff"] = sd
+        return out
 
     async def _handle_os_ui_act(self, conn: _Connection, req: Any) -> None:
         ws = conn.ws
@@ -4361,32 +4447,53 @@ class CleaDaemon:
         if cancel_ev is not None and cancel_ev.is_set():
             await self._respond(ws, req, error="os_action_cancelled")
             return
+        ref_norm = str(p.ref or "").strip().lstrip("@").lower()
+        is_pixel_ref = (
+            len(ref_norm) >= 2 and ref_norm[0] in {"o", "v"} and ref_norm[1:].isdigit()
+        )
+        allow_live_cdp = not is_pixel_ref
         guard_kwargs = self._os_guard_kwargs(ui_act)
         cancel_kwargs = self._cancel_kwarg_for(ui_act, cancel_ev)
+        try:
+            sig = inspect.signature(ui_act)
+            accepts_var_kw = any(
+                param.kind == inspect.Parameter.VAR_KEYWORD
+                for param in sig.parameters.values()
+            )
+            sig_params = set(sig.parameters.keys())
+        except (ValueError, TypeError):
+            accepts_var_kw = False
+            sig_params = set()
+
+        act_kwargs: dict[str, Any] = {}
+        act_kwargs.update(cancel_kwargs)
+        act_kwargs.update(guard_kwargs)
+        if accepts_var_kw or "interval_ms" in sig_params:
+            act_kwargs["interval_ms"] = p.interval_ms
+        if accepts_var_kw or "refresh_snapshot" in sig_params:
+            act_kwargs["refresh_snapshot"] = p.refresh_snapshot
+        if (accepts_var_kw or "view_fingerprint_fn" in sig_params) and (
+            self._view_fingerprint_fn is not None
+        ):
+            act_kwargs["view_fingerprint_fn"] = self._view_fingerprint_fn
+
+        capture_before_view = not (is_pixel_ref and "view_fingerprint_fn" in sig_params)
         async with self._os_input_exec_lock:
             if cancel_ev is not None and cancel_ev.is_set():
                 await self._respond(ws, req, error="os_action_cancelled")
                 return
-            before_state = await self._capture_desktop_state(include_view_fingerprint=True)
+            before_state = await self._capture_desktop_state(
+                include_view_fingerprint=capture_before_view,
+                allow_live_cdp=allow_live_cdp,
+            )
             try:
-                try:
-                    res = await asyncio.to_thread(
-                        ui_act,
-                        p.ref,
-                        p.action,
-                        p.value,
-                        interval_ms=p.interval_ms,
-                        refresh_snapshot=p.refresh_snapshot,
-                        **cancel_kwargs,
-                        **guard_kwargs,
-                    )
-                except TypeError:
-                    res = await asyncio.to_thread(
-                        ui_act,
-                        p.ref,
-                        p.action,
-                        p.value,
-                    )
+                res = await asyncio.to_thread(
+                    ui_act,
+                    p.ref,
+                    p.action,
+                    p.value,
+                    **act_kwargs,
+                )
             except PreconditionFailedError as exc:
                 res = exc.to_abort_payload()
                 res["ref"] = p.ref
@@ -4410,12 +4517,24 @@ class CleaDaemon:
                 )
                 await self._respond(ws, req, error=err_msg)
                 return
-        res = await self._attach_state_diff(
-            res,
-            before_state,
-            include_view_fingerprint=True,
-            cancel_event=cancel_ev,
+        is_failed_act = isinstance(res, dict) and (
+            res.get("ok") is False
+            or str(res.get("status") or "").strip().lower()
+            in {"stale_ref", "aborted_precondition", "cancelled", "error"}
         )
+        if isinstance(res, dict) and not is_failed_act:
+            has_precomputed_view = "view_changed" in res
+            res = await self._attach_state_diff(
+                res,
+                self._strip_view_fingerprint_fields(before_state)
+                if has_precomputed_view
+                else before_state,
+                include_view_fingerprint=not has_precomputed_view,
+                cancel_event=cancel_ev,
+                allow_live_cdp=allow_live_cdp,
+            )
+            if has_precomputed_view and isinstance(res, dict):
+                res = self._sync_precomputed_view_into_state_diff(res)
         res = apply_verification_metadata("ui_act", res, action=p.action)
         _, view_changed, _ = self._state_diff_telemetry(res)
         self._audit_log(
@@ -4427,7 +4546,7 @@ class CleaDaemon:
             role=res.get("role"),
             name=res.get("name"),
             method=res.get("method"),
-            view_changed=view_changed,
+            view_changed=view_changed if view_changed is not None else res.get("view_changed"),
             goal_verified=res.get("goal_verified"),
         )
         model_cls = METHOD_RESULTS["os.ui_act"]
@@ -4502,6 +4621,199 @@ class CleaDaemon:
             goal_verified=res.get("goal_verified"),
         )
         model_cls = METHOD_RESULTS["os.ui_batch"]
+        valid_fields = set(model_cls.model_fields.keys())
+        filtered = {k: v for k, v in res.items() if k in valid_fields}
+        await self._respond(ws, req, model_cls.model_validate(filtered))
+
+    async def _handle_os_locate_visual_target(self, conn: _Connection, req: Any) -> None:
+        from clea.tools.visual_grounding import locate_visual_target
+
+        ws = conn.ws
+        p = req.params
+        action_norm = str(getattr(p, "action", "locate") or "locate").strip().lower()
+        is_mutating = action_norm != "locate"
+        cancel_ev = self._current_task_cancel_event()
+        model_cls = METHOD_RESULTS["os.locate_visual_target"]
+
+        def _cancelled_response() -> Any:
+            return model_cls(
+                ok=False,
+                found=False,
+                status="cancelled",
+                cancelled=True,
+                action=action_norm,  # type: ignore[arg-type]
+                error="os_action_cancelled",
+                verification_scope="dispatch_only",
+                goal_verified=False,
+            )
+
+        if cancel_ev is not None and cancel_ev.is_set():
+            await self._respond(ws, req, _cancelled_response())
+            return
+
+        extra_kwargs: dict[str, Any] = {}
+        extra_kwargs.update(self._os_guard_kwargs(locate_visual_target))
+        extra_kwargs.update(self._cancel_kwarg_for(locate_visual_target, cancel_ev))
+        try:
+            sig = inspect.signature(locate_visual_target)
+            accepts_var_kw = any(
+                param.kind == inspect.Parameter.VAR_KEYWORD
+                for param in sig.parameters.values()
+            )
+            sig_params = set(sig.parameters.keys())
+            has_positional_only = any(
+                param.kind == inspect.Parameter.POSITIONAL_ONLY
+                for param in sig.parameters.values()
+            )
+        except (ValueError, TypeError):
+            accepts_var_kw = False
+            sig_params = set()
+            has_positional_only = False
+        if (
+            (accepts_var_kw or "vision_backend" in sig_params)
+            and getattr(self, "screen_vision_service", None) is not None
+            and getattr(self.screen_vision_service, "backend", None) is not None
+        ):
+            extra_kwargs["vision_backend"] = self.screen_vision_service.backend
+        if (accepts_var_kw or "view_fingerprint_fn" in sig_params) and (
+            self._view_fingerprint_fn is not None
+        ):
+            extra_kwargs["view_fingerprint_fn"] = self._view_fingerprint_fn
+        if (accepts_var_kw or "model" in sig_params) and getattr(p, "model", None):
+            extra_kwargs["model"] = p.model
+        if (accepts_var_kw or "min_confidence" in sig_params) and (
+            getattr(p, "min_confidence", None) is not None
+        ):
+            extra_kwargs["min_confidence"] = p.min_confidence
+
+        include_som = bool(getattr(p, "include_som_overlay", True))
+
+        async def _invoke_locate() -> dict[str, Any]:
+            if has_positional_only:
+                return await asyncio.to_thread(
+                    locate_visual_target,
+                    p.target_description,
+                    p.app_name,
+                    action_norm,
+                    include_som,
+                )
+            call_kwargs: dict[str, Any] = dict(extra_kwargs)
+            if accepts_var_kw or "app_name" in sig_params:
+                call_kwargs["app_name"] = p.app_name
+            if accepts_var_kw or "action" in sig_params:
+                call_kwargs["action"] = action_norm
+            if accepts_var_kw or "include_som_overlay" in sig_params:
+                call_kwargs["include_som_overlay"] = include_som
+            return await asyncio.to_thread(
+                locate_visual_target,
+                p.target_description,
+                **call_kwargs,
+            )
+
+        before_state: dict[str, Any] | None = None
+        capture_before_view = "view_fingerprint_fn" not in sig_params
+        try:
+            if is_mutating:
+                async with self._os_input_exec_lock:
+                    if cancel_ev is not None and cancel_ev.is_set():
+                        await self._respond(ws, req, _cancelled_response())
+                        return
+                    before_state = await self._capture_desktop_state(
+                        include_view_fingerprint=capture_before_view,
+                        allow_live_cdp=False,
+                    )
+                    res = await _invoke_locate()
+            else:
+                res = await _invoke_locate()
+        except ActionCancelledError:
+            self._audit_log(
+                "os_locate_visual_target",
+                action=action_norm,
+                status="cancelled",
+                found=False,
+                goal_verified=False,
+            )
+            await self._respond(ws, req, _cancelled_response())
+            return
+        except PreconditionFailedError as exc:
+            res = exc.to_abort_payload()
+            res["action"] = action_norm
+            res["found"] = False
+        except (
+            ValueError,
+            OSError,
+            RuntimeError,
+            TimeoutError,
+            TypeError,
+            OverflowError,
+        ) as exc:
+            err_msg = str(exc).strip() or type(exc).__name__
+            self._audit_log(
+                "os_locate_visual_target",
+                action=action_norm,
+                status="error",
+                error_type=type(exc).__name__,
+                error=err_msg,
+            )
+            await self._respond(ws, req, error=err_msg)
+            return
+
+        if is_mutating and isinstance(res, dict):
+            dispatched_click = (
+                res.get("ok") is not False
+                and res.get("found") is not False
+                and str(res.get("status") or "").strip().lower()
+                not in {
+                    "not_found",
+                    "low_confidence",
+                    "stale_ref",
+                    "aborted_precondition",
+                    "cancelled",
+                    "minimized",
+                    "non_interactive_desktop",
+                    "error",
+                }
+            )
+            if dispatched_click:
+                has_precomputed_view = "view_changed" in res
+                res = await self._attach_state_diff(
+                    res,
+                    self._strip_view_fingerprint_fields(before_state)
+                    if has_precomputed_view
+                    else before_state,
+                    include_view_fingerprint=not has_precomputed_view,
+                    cancel_event=cancel_ev,
+                    allow_live_cdp=False,
+                )
+                if has_precomputed_view and isinstance(res, dict):
+                    res = self._sync_precomputed_view_into_state_diff(res)
+            res = apply_verification_metadata("locate_visual_target", res, action=action_norm)
+
+        forbidden_binary_keys = {"attachment", "image_base64", "png_bytes", "bgra_bytes"}
+        if isinstance(res, dict):
+            res = {
+                k: v
+                for k, v in res.items()
+                if k not in forbidden_binary_keys
+                and not isinstance(v, (bytes, bytearray, memoryview))
+            }
+        else:
+            res = {"ok": False, "found": False, "status": "error", "error": "Invalid result"}
+
+        _, view_changed, _ = self._state_diff_telemetry(res)
+        self._audit_log(
+            "os_locate_visual_target",
+            model=res.get("model"),
+            found=res.get("found"),
+            confidence=res.get("confidence"),
+            ref=res.get("ref"),
+            action=action_norm,
+            physical_x=res.get("physical_x"),
+            physical_y=res.get("physical_y"),
+            view_changed=view_changed if view_changed is not None else res.get("view_changed"),
+            goal_verified=res.get("goal_verified"),
+            latency_ms=res.get("latency_ms"),
+        )
         valid_fields = set(model_cls.model_fields.keys())
         filtered = {k: v for k, v in res.items() if k in valid_fields}
         await self._respond(ws, req, model_cls.model_validate(filtered))
@@ -4764,7 +5076,12 @@ class CleaDaemon:
                 ),
             )
 
-        def risk_of(name: str) -> str:
+        def risk_of(name: str, arguments: dict[str, Any] | None = None) -> str:
+            norm_name = (name or "").strip().lower()
+            if norm_name in {"locate_visual_target", "os.locate_visual_target"}:
+                action = str((arguments or {}).get("action") or "locate").strip().lower()
+                if action == "locate":
+                    return RiskLevel.READ_ONLY.value
             try:
                 return self.agent.registry.get(name).risk_level.value
             except KeyError:
@@ -4782,7 +5099,7 @@ class CleaDaemon:
                         call_id=call.id,
                         name=call.name,
                         arguments=call.arguments,
-                        risk_level=risk_of(call.name),  # type: ignore[arg-type]
+                        risk_level=risk_of(call.name, call.arguments),  # type: ignore[arg-type]
                     ),
                 ),
             )
@@ -5000,7 +5317,12 @@ class CleaDaemon:
                 )
             )
 
-        def risk_of(name: str) -> str:
+        def risk_of(name: str, arguments: dict[str, Any] | None = None) -> str:
+            norm_name = (name or "").strip().lower()
+            if norm_name in {"locate_visual_target", "os.locate_visual_target"}:
+                action = str((arguments or {}).get("action") or "locate").strip().lower()
+                if action == "locate":
+                    return RiskLevel.READ_ONLY.value
             try:
                 return self.agent.registry.get(name).risk_level.value
             except KeyError:
@@ -5020,7 +5342,7 @@ class CleaDaemon:
                             call_id=call.id,
                             name=call.name,
                             arguments=call.arguments,
-                            risk_level=risk_of(call.name),  # type: ignore[arg-type]
+                            risk_level=risk_of(call.name, call.arguments),  # type: ignore[arg-type]
                         ),
                     ),
                 )

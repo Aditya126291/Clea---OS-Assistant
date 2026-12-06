@@ -39,6 +39,7 @@ class ToolDefinition(BaseModel):
         default_factory=lambda: {"type": "object", "properties": {}, "additionalProperties": False}
     )
     risk_level: RiskLevel = RiskLevel.READ_ONLY
+    auto_approve: bool = False
 
     def to_mcp_tool(self) -> dict[str, Any]:
         """Return an MCP-compatible tool descriptor."""
@@ -136,6 +137,7 @@ class ToolRegistry:
         description: str,
         input_schema: dict[str, Any] | None = None,
         risk_level: RiskLevel = RiskLevel.READ_ONLY,
+        auto_approve: bool = False,
         handler: ToolHandler,
     ) -> ToolDefinition:
         """Register a tool by name with its JSON schema, risk level, and handler."""
@@ -147,6 +149,7 @@ class ToolRegistry:
             input_schema=input_schema
             or {"type": "object", "properties": {}, "additionalProperties": False},
             risk_level=risk_level,
+            auto_approve=auto_approve,
         )
         self._tools[name] = RegisteredTool(definition=definition, handler=handler)
         return definition
@@ -179,7 +182,11 @@ class ToolRegistry:
         tool = self._tools[name]
         args = arguments or {}
 
-        if requires_approval(tool.definition.risk_level):
+        needs_confirm = requires_approval(tool.definition.risk_level) and not (
+            tool.definition.auto_approve
+            and tool.definition.risk_level is not RiskLevel.DESTRUCTIVE
+        )
+        if needs_confirm:
             approved = False
             if confirm is not None:
                 approved = bool(await _maybe_await(confirm(tool.definition, args)))

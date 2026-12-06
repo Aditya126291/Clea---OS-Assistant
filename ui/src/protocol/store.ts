@@ -16,6 +16,7 @@ import type {
   MemoryArchiveItem,
   MemorySectionItem,
   MemoryStatusResult,
+  RiskTier,
   ScreenCaptureTarget,
   SettingsGetResult,
   TaskStatusData,
@@ -188,6 +189,52 @@ function updateAssistantByRequest(
   return messages;
 }
 
+function isRiskTier(value: unknown): value is RiskTier {
+  return value === "read_only" || value === "reversible" || value === "destructive";
+}
+
+const FALLBACK_REVERSIBLE_OS_TOOLS = new Set([
+  "gui_action",
+  "open_url",
+  "ui_act",
+  "ui_batch",
+  "open_or_focus_app",
+  "click_ui_element",
+  "locate_visual_target",
+]);
+
+export function resolveToolRiskLevel(
+  tc: Record<string, unknown>,
+  tools?: SettingsGetResult["tools"],
+): RiskTier {
+  if (isRiskTier(tc.risk_level)) {
+    return tc.risk_level;
+  }
+  const toolName = typeof tc.name === "string" ? tc.name.trim() : "";
+  const normalizedName = toolName.toLowerCase().replace(/^os\./, "");
+  if (normalizedName === "locate_visual_target") {
+    const args = tc.arguments as Record<string, unknown> | undefined;
+    const rawAction =
+      typeof args?.action === "string" ? args.action.trim().toLowerCase() : "locate";
+    if (!rawAction || rawAction === "locate") {
+      return "read_only";
+    }
+  }
+  if (toolName && tools) {
+    const match = tools.find((t) => {
+      const candidate = t.name.trim().toLowerCase();
+      return candidate === toolName.toLowerCase() || candidate === normalizedName;
+    });
+    if (match && isRiskTier(match.risk_level)) {
+      return match.risk_level;
+    }
+  }
+  if (FALLBACK_REVERSIBLE_OS_TOOLS.has(normalizedName)) {
+    return "reversible";
+  }
+  return "read_only";
+}
+
 function mapTranscriptMessages(
   sessionId: string,
   rawMessages: ReadonlyArray<{
@@ -195,6 +242,7 @@ function mapTranscriptMessages(
     text: string;
     tool_calls?: Array<Record<string, unknown>>;
   }>,
+  tools?: SettingsGetResult["tools"],
 ): ChatMessage[] {
   return rawMessages.map((m, idx) => ({
     id: `resumed-${sessionId}-${idx}`,
@@ -205,7 +253,7 @@ function mapTranscriptMessages(
       callId: `tc-${idx}-${tcIdx}`,
       name: (tc.name as string) || "tool",
       arguments: (tc.arguments as Record<string, unknown>) || {},
-      riskLevel: "read_only" as const,
+      riskLevel: resolveToolRiskLevel(tc, tools),
       status: "done" as const,
       output: typeof tc.output === "string" ? tc.output : undefined,
     })),
@@ -325,7 +373,7 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
                       callId: `tc-${idx}-${tcIdx}`,
                       name: (tc.name as string) || "tool",
                       arguments: (tc.arguments as Record<string, unknown>) || {},
-                      riskLevel: "read_only" as const,
+                      riskLevel: resolveToolRiskLevel(tc, get().settings?.tools),
                       status: "done" as const,
                       output: typeof tc.output === "string" ? tc.output : undefined,
                     })),
@@ -771,7 +819,7 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
           callId: `tc-${idx}-${tcIdx}`,
           name: (tc.name as string) || "tool",
           arguments: (tc.arguments as Record<string, unknown>) || {},
-          riskLevel: "read_only" as const,
+          riskLevel: resolveToolRiskLevel(tc, get().settings?.tools),
           status: "done" as const,
           output: typeof tc.output === "string" ? tc.output : undefined,
         })),
@@ -814,7 +862,7 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
           callId: `tc-${idx}-${tcIdx}`,
           name: (tc.name as string) || "tool",
           arguments: (tc.arguments as Record<string, unknown>) || {},
-          riskLevel: "read_only" as const,
+          riskLevel: resolveToolRiskLevel(tc, get().settings?.tools),
           status: "done" as const,
           output: typeof tc.output === "string" ? tc.output : undefined,
         })),
@@ -1526,11 +1574,15 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
             const client = activeClient;
             void client
               .request("conversation.resume", { session_id: cid })
-              .then((res) => mapTranscriptMessages(res.session_id, res.messages ?? []))
+              .then((res) =>
+                mapTranscriptMessages(res.session_id, res.messages ?? [], get().settings?.tools),
+              )
               .catch(() =>
                 client
                   .request("transcripts.get", { session_id: cid })
-                  .then((res) => mapTranscriptMessages(res.session_id, res.messages ?? [])),
+                  .then((res) =>
+                    mapTranscriptMessages(res.session_id, res.messages ?? [], get().settings?.tools),
+                  ),
               )
               .then((loaded) => {
                 if (get().sessionId !== cid) return;

@@ -196,7 +196,11 @@ def test_route_4_system_instruction_covers_general_windows_os_tools() -> None:
     assert "lock_screen" in prompt
     assert "open_settings" in prompt
     assert "read_clipboard(max_chars?, include_history?, max_items?)" in prompt
-    assert "ui_snapshot(app_name?, max_elements?, interactive_only?)" in prompt
+    assert "ui_snapshot(app_name?, max_elements?, include_ocr?)" in prompt
+    assert (
+        "locate_visual_target(target_description, app_name?, action?, include_som_overlay?)"
+        in prompt
+    )
     assert "ui_act(ref, action, value?, interval_ms?)" in prompt
     assert "ui_batch(steps, stop_on_error?, stop_on_window_change?)" in prompt
     assert "ui_batch(actions" not in prompt

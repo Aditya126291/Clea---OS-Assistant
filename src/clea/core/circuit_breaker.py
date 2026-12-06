@@ -14,7 +14,8 @@ from typing import Any
 
 SUGGESTED_RECOVERY_ACTIONS: list[str] = [
     "Use open_url() for direct URL navigation",
-    "Use CDP refs (b1..bN)",
+    "Use CDP refs (b1..bN), UIA refs (e1..eN), or OCR text refs (o1..oN) from ui_snapshot()",
+    "Use locate_visual_target() for icon/non-text targets (v1..vN)",
     "Use navigate_back",
     "Ask the user for clarification",
 ]
@@ -32,6 +33,8 @@ _DETERMINISTIC_RECOVERY_TOOLS: frozenset[str] = frozenset(
         "os.ui_act",
         "click_ui_element",
         "os.click_ui_element",
+        "locate_visual_target",
+        "os.locate_visual_target",
         "cdp_act",
         "cdp_navigate",
         "cdp_navigate_history",
@@ -52,6 +55,8 @@ _STATE_DIFF_MUTATING_TOOLS: frozenset[str] = frozenset(
         "os.ui_batch",
         "click_ui_element",
         "os.click_ui_element",
+        "locate_visual_target",
+        "os.locate_visual_target",
         "cdp_act",
         "cdp_navigate",
         "cdp_navigate_history",
@@ -70,6 +75,36 @@ _READ_ONLY_SYSTEM_ACTIONS: frozenset[str] = frozenset(
 DEFAULT_VIEW_DHASH_THRESHOLD: float = 0.04
 _DHASH_BITS: int = 256
 _DHASH_MASK: int = (1 << _DHASH_BITS) - 1
+
+RFC3986_SCHEME_PREFIX_RE = re.compile(r"^([a-zA-Z][a-zA-Z0-9+.-]*):")
+_WINDOWS_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
+HOST_PORT_RE = re.compile(
+    r"^(?:localhost|[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+):\d+(?:[/?#]|$)",
+    re.IGNORECASE,
+)
+_STANDARD_WEB_SCHEMES: frozenset[str] = frozenset({"http", "https"})
+
+
+def is_custom_protocol_uri(url: str | None) -> bool:
+    """Return True iff *url* has a leading RFC 3986 ``<scheme>:`` other than http/https.
+
+    Rejects empty strings, Windows drive prefixes (``C:\\...``), and ``host:port``
+    (restricted to ``localhost:<port>`` or dotted hostnames like ``example.com:8080``
+    so numeric custom-protocol payloads such as ``tel:5551234``, ``steam:730``, or
+    ``discord:123456`` are recognized as custom URIs).
+    """
+    if not isinstance(url, str):
+        return False
+    stripped = url.strip()
+    if not stripped or _WINDOWS_DRIVE_PREFIX_RE.match(stripped):
+        return False
+    if HOST_PORT_RE.match(stripped):
+        return False
+    match = RFC3986_SCHEME_PREFIX_RE.match(stripped)
+    if match is None:
+        return False
+    return match.group(1).lower() not in _STANDARD_WEB_SCHEMES
+
 
 StateCaptureFn = Callable[[], dict[str, Any]]
 
@@ -108,6 +143,10 @@ def is_state_diff_tool(tool_name: str, arguments: dict[str, Any] | None = None) 
     if norm in {"control_system", "os.control_system"}:
         action = str((arguments or {}).get("action") or "").strip().lower()
         if action in _READ_ONLY_SYSTEM_ACTIONS:
+            return False
+    if norm in {"locate_visual_target", "os.locate_visual_target"}:
+        action = str((arguments or {}).get("action") or "locate").strip().lower()
+        if action == "locate":
             return False
     return True
 

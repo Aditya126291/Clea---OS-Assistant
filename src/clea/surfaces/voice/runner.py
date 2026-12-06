@@ -33,6 +33,7 @@ from clea.core.circuit_breaker import (
     ActionCircuitBreaker,
     StateCaptureFn,
     compute_state_diff,
+    is_custom_protocol_uri,
     is_state_diff_tool,
     merge_tool_state_diff,
 )
@@ -81,6 +82,8 @@ from clea.core.protocol import (
     OsInspectScreenRequest,
     OsInspectUiElementsParams,
     OsInspectUiElementsRequest,
+    OsLocateVisualTargetParams,
+    OsLocateVisualTargetRequest,
     OsOpenOrFocusAppParams,
     OsOpenOrFocusAppRequest,
     OsOpenPathOrUrlParams,
@@ -403,6 +406,8 @@ def _is_app_candidate_url(url: str, norm_target: str) -> bool:
     if not norm_target:
         return False
     stripped = url.strip()
+    if is_custom_protocol_uri(stripped):
+        return False
     if "://" not in stripped and "/" not in stripped and "?" not in stripped:
         return True
     candidate = stripped if "://" in stripped else f"https://{stripped}"
@@ -3377,7 +3382,9 @@ class VoiceRunner:
                 if call_epoch is not None and call_epoch < self._turn_epoch:
                     return
                 res_payload = dict(res) if isinstance(res, dict) else {"result": res}
-                if isinstance(req, (OsUiSnapshotRequest, OsOpenUrlRequest)):
+                if isinstance(
+                    req, (OsUiSnapshotRequest, OsOpenUrlRequest, OsLocateVisualTargetRequest)
+                ):
                     raw_target_hwnd = res_payload.get("hwnd") or res_payload.get("window_hwnd")
                     if (
                         isinstance(raw_target_hwnd, int)
@@ -3424,6 +3431,7 @@ class VoiceRunner:
                     req,
                     (
                         OsGuiActionRequest,
+                        OsLocateVisualTargetRequest,
                         OsUiActRequest,
                         OsUiBatchRequest,
                         OsClickUiElementRequest,
@@ -4244,9 +4252,12 @@ class VoiceRunner:
                 await _send_error("url must not be empty.")
                 return
             browser = _req_str("browser")
-            norm_target = normalize_launch_target(url)
+            is_custom_scheme = is_custom_protocol_uri(url)
+            norm_target = "" if is_custom_scheme else normalize_launch_target(url)
             is_root_candidate = _is_app_candidate_url(url, norm_target)
-            if is_root_candidate:
+            if is_custom_scheme:
+                dedup_key = url.lower()
+            elif is_root_candidate:
                 dedup_key = norm_target
             else:
                 parsed_u = urllib.parse.urlsplit(url if "://" in url else f"https://{url}")
@@ -4732,6 +4743,7 @@ class VoiceRunner:
                     "right_click",
                     "move",
                     "type_text",
+                    "press",
                     "press_keys",
                     "scroll",
                 }
@@ -4749,6 +4761,15 @@ class VoiceRunner:
                     and candidate_hwnd > 0
                 ):
                     expected_hwnd_val = int(candidate_hwnd)
+
+            raw_key_arg = event.arguments.get("key")
+            key_arg: str | None = None
+            if isinstance(raw_key_arg, str):
+                if raw_key_arg == " ":
+                    key_arg = " "
+                else:
+                    stripped_key = raw_key_arg.strip()
+                    key_arg = stripped_key or None
 
             await _execute_rpc_tool(
                 OsGuiActionRequest(
@@ -4773,7 +4794,7 @@ class VoiceRunner:
                         capture_id=capture_id_val,
                         capture_bounds=capture_bounds_val,
                         ref=ref_arg,
-                        key=_req_str("key"),
+                        key=key_arg,
                         app_name=app_arg,
                         expected_hwnd=expected_hwnd_val,
                     )
@@ -4789,16 +4810,124 @@ class VoiceRunner:
                 with contextlib.suppress(TypeError, ValueError):
                     max_elements = int(raw_max)
             interactive_only = _parse_bool("interactive_only", default=False)
+            include_ocr = _parse_bool("include_ocr", default=False)
             await _execute_rpc_tool(
                 OsUiSnapshotRequest(
                     params=OsUiSnapshotParams(
                         app_name=_req_str("app_name"),
                         max_elements=max_elements,
                         interactive_only=interactive_only,
+                        include_ocr=include_ocr,
                     )
                 ),
                 error_prefix="Failed to capture UI snapshot",
             )
+            return
+
+        if event.name == "locate_visual_target":
+            target_desc = _req_str("target_description")
+            if not target_desc:
+                await _send_error("target_description must not be empty.")
+                return
+            action = (_req_str("action") or "locate").lower()
+            if action not in {"locate", "click", "double_click", "right_click"}:
+                await _send_error(f"Unsupported locate_visual_target action: {action!r}")
+                return
+            include_som_overlay = _parse_bool("include_som_overlay", default=True)
+            try:
+                req = OsLocateVisualTargetRequest(
+                    params=OsLocateVisualTargetParams(
+                        target_description=target_desc,
+                        app_name=_req_str("app_name"),
+                        action=action,  # type: ignore[arg-type]
+                        include_som_overlay=include_som_overlay,
+                    )
+                )
+            except Exception as exc:
+                await _send_error(f"Invalid locate_visual_target parameters: {exc}")
+                return
+            call_epoch = _CURRENT_TURN_EPOCH.get()
+            should_diff = is_state_diff_tool(event.name, event.arguments)
+            before_state = await self._capture_desktop_state() if should_diff else None
+            try:
+                res = await self._rpc(req, timeout=15.0)
+                if call_epoch is not None and call_epoch < self._turn_epoch:
+                    return
+                raw_dict = dict(res) if isinstance(res, dict) else {"result": res}
+                forbidden_binary_keys = {"attachment", "image_base64", "png_bytes", "bgra_bytes"}
+                res_payload = {
+                    k: v
+                    for k, v in raw_dict.items()
+                    if k not in forbidden_binary_keys
+                    and not isinstance(v, (bytes, bytearray, memoryview))
+                }
+                raw_target_hwnd = res_payload.get("hwnd") or res_payload.get("window_hwnd")
+                if (
+                    isinstance(raw_target_hwnd, int)
+                    and not isinstance(raw_target_hwnd, bool)
+                    and raw_target_hwnd > 0
+                ):
+                    self._active_target_hwnd = int(raw_target_hwnd)
+                merged_diff: dict[str, Any] | None = None
+                if should_diff:
+                    after_state = await self._capture_desktop_state()
+                    captured_diff = (
+                        compute_state_diff(before_state, after_state)
+                        if (before_state is not None or after_state is not None)
+                        else None
+                    )
+                    merged_diff = merge_tool_state_diff(captured_diff, res_payload)
+                    if merged_diff is not None and (
+                        "state_diff" not in res_payload or captured_diff is not None
+                    ):
+                        res_payload["state_diff"] = merged_diff
+                if call_epoch is not None and call_epoch < self._turn_epoch:
+                    return
+                self._circuit_breaker.record_outcome(
+                    event.name,
+                    event.arguments,
+                    result=res_payload,
+                    is_error=False,
+                    state_diff=merged_diff,
+                )
+                tool_resp = VoiceToolResponse(
+                    call_id=event.call_id,
+                    name=event.name,
+                    response=res_payload,
+                    media_parts=[],
+                    is_error=False,
+                    scheduling="when_idle",
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if call_epoch is not None and call_epoch < self._turn_epoch:
+                    return
+                if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+                    with contextlib.suppress(Exception):
+                        await self._rpc(
+                            OsCancelInflightRequest(
+                                params=OsCancelInflightParams(reason="rpc_timeout")
+                            ),
+                            timeout=1.5,
+                        )
+                err_payload = {"error": f"Failed to locate visual target: {exc}"}
+                self._circuit_breaker.record_outcome(
+                    event.name,
+                    event.arguments,
+                    result=err_payload,
+                    is_error=True,
+                    state_diff=None,
+                )
+                tool_resp = VoiceToolResponse(
+                    call_id=event.call_id,
+                    name=event.name,
+                    response=err_payload,
+                    media_parts=[],
+                    is_error=True,
+                    scheduling="when_idle",
+                )
+            await backend.send_tool_responses([tool_resp])
             return
 
         if event.name == "ui_act":

@@ -178,6 +178,8 @@ import type {
   OsUiActResult,
   OsUiBatchParams,
   OsUiBatchResult,
+  OsLocateVisualTargetParams,
+  OsLocateVisualTargetResult,
   OsCancelInflightParams,
   OsCancelInflightResult,
   UiSnapshotElement,
@@ -370,6 +372,8 @@ export type {
   OsUiActResult,
   OsUiBatchParams,
   OsUiBatchResult,
+  OsLocateVisualTargetParams,
+  OsLocateVisualTargetResult,
   OsCancelInflightParams,
   OsCancelInflightResult,
   UiSnapshotElement,
@@ -452,6 +456,7 @@ export interface MethodParamsMap {
   "os.ui_snapshot": OsUiSnapshotParams;
   "os.ui_act": OsUiActParams;
   "os.ui_batch": OsUiBatchParams;
+  "os.locate_visual_target": OsLocateVisualTargetParams;
   "os.cancel_inflight": OsCancelInflightParams;
   "workspace.git_inspect": WorkspaceGitInspectParams;
 }
@@ -524,6 +529,7 @@ export interface MethodResultMap {
   "os.ui_snapshot": OsUiSnapshotResult;
   "os.ui_act": OsUiActResult;
   "os.ui_batch": OsUiBatchResult;
+  "os.locate_visual_target": OsLocateVisualTargetResult;
   "os.cancel_inflight": OsCancelInflightResult;
   "workspace.git_inspect": WorkspaceGitInspectResult;
 }

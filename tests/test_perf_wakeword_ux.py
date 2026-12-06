@@ -1036,14 +1036,16 @@ def test_chat_and_voice_prompts_enforce_anti_refusal_and_cheap_first_escalation(
         )
         assert "step 1" in low, f"{label} prompt missing anti-stop-at-Step-1 guidance"
 
-        # Cheap-first escalation ladder: Step A -> Step B -> Step C
-        assert "cheap-first" in low, f"{label} prompt missing cheap-first escalation policy"
-        assert "step a" in low and "ui_snapshot" in low and "gsmtc" in low, (
-            f"{label} prompt missing Step A deterministic/native/UIA guidance"
+        # Cheap-first escalation ladder: 5-step universal UI ladder + mechanical verification
+        assert "cheap-first" in low or "5-step universal ui ladder" in low, (
+            f"{label} prompt missing cheap-first escalation policy"
         )
-        assert "step b" in low and "mechanical" in low, (
-            f"{label} prompt missing Step B mechanical verification guidance"
+        assert "ui_snapshot" in low and "gsmtc" in low and "o1..on" in low, (
+            f"{label} prompt missing deterministic/native/UIA/OCR ladder guidance"
         )
-        assert "step c" in low and "single" in low and "escalat" in low, (
-            f"{label} prompt missing Step C single-shot vision escalation on failure"
+        assert "locate_visual_target" in low, (
+            f"{label} prompt missing Step 4 locate_visual_target fallback guidance"
+        )
+        assert "mechanical" in low and "look_at_screen" in low, (
+            f"{label} prompt missing mechanical verification and Step 5 vision fallback guidance"
         )

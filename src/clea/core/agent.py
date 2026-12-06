@@ -23,6 +23,7 @@ from clea.tools.action_harness import (
     StateCaptureFn,
     capture_desktop_state,
     compute_state_diff,
+    is_custom_protocol_uri,
     is_state_diff_tool,
     merge_tool_state_diff,
 )
@@ -133,31 +134,39 @@ _BASE_SYSTEM_PROMPT = (
     "Gmail, Discord, etc.) are already signed in as the user. NEVER stop after Step 1 (such as "
     "only opening an app) and NEVER refuse with 'I don't have access to your watch history / "
     "Spotify library / account'. Complete multi-step local desktop tasks end-to-end autonomously.\n"
-    "- **Cheap-first escalation ladder (minimize vision token burn):**\n"
-    "  1. **Step A (Deterministic / Cheap First):** Prefer direct deterministic paths first — "
-    "direct URL navigation via `open_url(url)` (without `browser=...` to navigate directly inside "
-    "an installed PWA such as YouTube Watch Later `https://www.youtube.com/playlist?list=WL`, or "
-    "with `browser=\"chrome\"` when the user explicitly requests Chrome/browser), "
-    "`open_or_focus_app` / `manage_window`, registered OS custom URL protocols via `open_url` "
-    "(e.g., `spotify:...`, verified via `goal_verified` / `view_changed`), media "
-    "keys, WinRT `GSMTC`, and `ui_snapshot` + `ui_act` / `ui_batch` (CDP refs `b1`..`bN` for "
-    "Chrome/PWAs, bounded native UIA refs `e1`..`eN` for Windows apps) rather than screenshots or "
-    "blind pixel clicks. Prefer `gui_action(type_text)` / `ui_act(type)` / `ui_act(set_value)` "
-    "over raw `write_clipboard` + `Ctrl+V`. Reuse any already-open app or browser window instead "
-    "of spawning duplicate app or browser windows.\n"
-    "  2. **Step B (Mechanical Verification):** Verify outcomes deterministically using "
-    "`goal_verified`, the returned `state_diff` (`view_changed`, `url_changed`, `title_changed`, "
-    "`window_changed`, `after.url` / `after.title`), `GSMTC` live playback state/title, Win32 "
-    "Z-order/bounds via `inspect_window_layout`, or UIA diffs—do NOT take verification screenshots "
-    "when mechanical checks suffice, and NEVER claim goal success when `goal_verified == False` "
-    "or unless `state_diff` (`view_changed` / URL / title) confirms it (escalate or report "
-    "observed state honestly).\n"
-    "  3. **Step C (Targeted Single-Shot Escalation Only on Failure):** If Step A/B fails or "
-    "`ui_snapshot` lacks usable controls in a canvas/video surface, escalate to a single targeted "
-    "`inspect_screen` or `look_at_screen` call, always pass `coord_space=\"normalized_1000\"` "
-    "when clicking visually, and re-verify via `state_diff` (`view_changed`) and "
-    "`goal_verified`. If a click circuit breaker blocks blind clicks, switch "
-    "immediately to `open_url()`, CDP refs (`b1`..`bN`), `navigate_back`, or ask the user.\n"
+    "- **Cheap-first 5-step universal UI ladder (minimize vision token burn):**\n"
+    "  1. **Step 1 — Browser DOM (`b#`):** For Chromium browsers/PWAs, navigate directly with "
+    "`open_url(url)` (without `browser=...` to stay inside an installed PWA, or "
+    "`browser=\"chrome\"` when explicitly asked for Chrome) or use CDP refs `b1..bN` from "
+    "`ui_snapshot` -> `ui_act` / `ui_batch`.\n"
+    "  2. **Step 2 — COM UIA (`e#`):** For native Windows apps, use `open_or_focus_app` / "
+    "`manage_window` / registered OS custom URL protocols via `open_url` (e.g., `spotify:...`, "
+    "verified via `goal_verified` / `view_changed`), media keys, WinRT `GSMTC`, and `ui_snapshot` "
+    "UIA refs `e1..eN` -> `ui_act` / `ui_batch`.\n"
+    "  3. **Step 3 — WinRT OCR (`o#`):** When an Electron/Chromium/custom-rendered app reports "
+    "`accessibility_coverage == \"chrome_only\"` (auto-returned) or `\"sparse\"` (pass "
+    "`include_ocr=True` to `ui_snapshot`), click visible text controls directly using OCR refs "
+    "`o1..oN` via `ui_act` / `ui_batch`.\n"
+    "  4. **Step 4 — `locate_visual_target` (`v#`):** For icons, thumbnails, or unlabeled non-text "
+    "controls not covered by `b#` / `e#` / `o#`, call `locate_visual_target(target_description, "
+    "app_name?, action='click' | 'locate')` (`v#`) once instead of blind coordinate guessing.\n"
+    "  5. **Step 5 — `look_at_screen` / `inspect_screen`:** Use ONLY when the user explicitly "
+    "asks to inspect/describe what is visually on screen (or when all earlier steps fail), always "
+    "passing `coord_space=\"normalized_1000\"` when clicking visually.\n"
+    "- **Anti-thrashing & step-planning discipline:** NEVER burn 3+ blind `gui_action` "
+    "keyboard/click guesses in a row on a `chrome_only` or sparse app — inspect once via "
+    "`ui_snapshot` (`o#`, with `include_ocr=True` if needed) or `locate_visual_target` (`v#`) "
+    "and act directly. Group "
+    "deterministic sequences into `ui_batch`, prefer `gui_action(type_text)` / `ui_act(type)` / "
+    "`ui_act(set_value)` over raw `write_clipboard` + `Ctrl+V`, and reuse already-open windows.\n"
+    "- **Mechanical verification:** Verify outcomes deterministically using `goal_verified`, the "
+    "returned `state_diff` (`view_changed`, `url_changed`, `title_changed`, `window_changed`, "
+    "`after.url` / `after.title`), `GSMTC` playback state, Win32 Z-order/bounds via "
+    "`inspect_window_layout`, or UIA diffs—do NOT take verification screenshots when mechanical "
+    "checks suffice, and NEVER claim goal success when `goal_verified == False` or unless "
+    "`state_diff` (`view_changed` / URL / title) confirms it. If a click circuit breaker blocks "
+    "blind clicks, switch immediately to `open_url()`, `b#`/`o#`/`v#` refs, `navigate_back`, or "
+    "ask the user.\n"
     "- **Pause only on genuine blockers:** login wall, missing credentials, ambiguous user choice, "
     "destructive confirmation, or `user_interrupted` / `focus_lost`."
 )
@@ -411,6 +420,8 @@ def _extract_launch_target(
     if name in ("open_url", "os.open_url"):
         raw_url = str(args.get("url") or args.get("target") or "").strip()
         if not raw_url:
+            return None
+        if is_custom_protocol_uri(raw_url):
             return None
         return ("url", normalize_launch_target(raw_url))
 
@@ -902,7 +913,11 @@ class AgentLoop:
         self._background_memory_tasks: set[asyncio.Task[Any]] = set()
         self._session_memory_locks: dict[str, asyncio.Lock] = {}
 
-    async def _capture_desktop_state(self) -> dict[str, Any] | None:
+    async def _capture_desktop_state(
+        self,
+        *,
+        allow_live_cdp: bool = True,
+    ) -> dict[str, Any] | None:
         """Capture lightweight foreground window, CDP page, and GSMTC state if configured."""
         if self._state_capture_fn is not None:
             with contextlib.suppress(Exception):
@@ -910,7 +925,7 @@ class AgentLoop:
             return None
         if (
             self._focus_backend is None
-            and self._cdp_bridge is None
+            and (self._cdp_bridge is None or not allow_live_cdp)
             and self._media_backend is None
         ):
             return None
@@ -918,8 +933,9 @@ class AgentLoop:
             return await asyncio.to_thread(
                 capture_desktop_state,
                 focus_backend=self._focus_backend,
-                cdp_bridge=self._cdp_bridge,
+                cdp_bridge=self._cdp_bridge if allow_live_cdp else None,
                 media_backend=self._media_backend,
+                allow_live_cdp=allow_live_cdp,
             )
         return None
 
@@ -985,6 +1001,17 @@ class AgentLoop:
             return True
         except KeyError:
             return False
+
+    def _tool_risk_level(self, name: str, arguments: dict[str, Any] | None = None) -> str:
+        norm_name = (name or "").strip().lower()
+        if norm_name in {"locate_visual_target", "os.locate_visual_target"}:
+            action = str((arguments or {}).get("action") or "locate").strip().lower()
+            if action == "locate":
+                return "read_only"
+        try:
+            return self.registry.get(name).risk_level.value
+        except KeyError:
+            return "reversible"
 
     def _build_system_prompt(self) -> str:
         injected = self.memory.build_injected_context().strip()
@@ -1365,8 +1392,14 @@ class AgentLoop:
                     handled_via_app_first = False
 
                     should_capture_diff = is_state_diff_tool(call.name, call.arguments)
+                    is_custom_scheme_url = (
+                        call.name.strip().lower() in {"open_url", "os.open_url"}
+                        and is_custom_protocol_uri(raw_url_arg)
+                    )
                     before_state = (
-                        await self._capture_desktop_state() if should_capture_diff else None
+                        await self._capture_desktop_state(allow_live_cdp=not is_custom_scheme_url)
+                        if should_capture_diff
+                        else None
                     )
 
                     # Fix 2: Installed-App-First redirect for root/shorthand URLs without explicit
@@ -1397,10 +1430,14 @@ class AgentLoop:
                                     raw_result = app_res
                                     output = app_out
                                     handled_via_app_first = True
+                                    app_args = {"app_name": norm_target}
                                     executed_tool_calls.append(
                                         {
                                             "name": "open_or_focus_app",
-                                            "arguments": {"app_name": norm_target},
+                                            "arguments": app_args,
+                                            "risk_level": self._tool_risk_level(
+                                                "open_or_focus_app", app_args
+                                            ),
                                         }
                                     )
                                     launched_targets_in_turn[dedup_key or norm_target] = {
@@ -1416,7 +1453,13 @@ class AgentLoop:
                                 failed_app_targets_in_turn.add(norm_target)
 
                     if not handled_via_app_first:
-                        executed_tool_calls.append({"name": call.name, "arguments": call.arguments})
+                        executed_tool_calls.append(
+                            {
+                                "name": call.name,
+                                "arguments": call.arguments,
+                                "risk_level": self._tool_risk_level(call.name, call.arguments),
+                            }
+                        )
                         t_start = time.perf_counter()
                         try:
                             raw_result = await self.registry.execute(
@@ -1462,7 +1505,17 @@ class AgentLoop:
                     # Capture post-action desktop/CDP/media state_diff and update circuit breaker
                     merged_state_diff: dict[str, Any] | None = None
                     if should_capture_diff:
-                        after_state = await self._capture_desktop_state()
+                        after_allow_live_cdp = not (
+                            is_custom_scheme_url
+                            or (
+                                isinstance(raw_result, dict)
+                                and str(raw_result.get("resolution_layer") or "").strip().lower()
+                                in {"url_protocol", "custom_protocol"}
+                            )
+                        )
+                        after_state = await self._capture_desktop_state(
+                            allow_live_cdp=after_allow_live_cdp
+                        )
                         captured_diff = (
                             compute_state_diff(before_state, after_state)
                             if (before_state is not None or after_state is not None)

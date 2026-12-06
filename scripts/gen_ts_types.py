@@ -98,6 +98,7 @@ from clea.core.protocol import (  # noqa: E402
     OsGuiActionRequest,
     OsInspectScreenRequest,
     OsInspectUiElementsRequest,
+    OsLocateVisualTargetRequest,
     OsOpenOrFocusAppRequest,
     OsOpenPathOrUrlRequest,
     OsOpenUrlRequest,
@@ -141,6 +142,7 @@ from clea.core.protocol import (  # noqa: E402
     UiSnapshotElement,
     UiView,
     UsageEvent,
+    VisualGroundAction,
     VoiceConversationListItem,
     VoiceConversationTurnItem,
     VoiceDelegateTaskRequest,
@@ -273,7 +275,9 @@ def build_json_schema() -> dict[str, Any]:
         os_ui_snapshot_request: OsUiSnapshotRequest
         os_ui_act_request: OsUiActRequest
         os_ui_batch_request: OsUiBatchRequest
+        os_locate_visual_target_request: OsLocateVisualTargetRequest
         os_cancel_inflight_request: OsCancelInflightRequest
+        visual_ground_action: VisualGroundAction
         ui_snapshot_element: UiSnapshotElement
         ui_diff: UiDiff
         ui_diff_changed_value: UiDiffChangedValue
