@@ -54,6 +54,7 @@ VerificationScope = Literal[
     "ui_element_delta",
     "in_app_view",
     "browser_dom",
+    "mcp",
 ]
 
 
@@ -418,7 +419,18 @@ UiActAction = Literal[
     "click", "set_value", "type", "clear", "double_click", "right_click", "press"
 ]
 VisualGroundAction = Literal["locate", "click", "double_click", "right_click"]
-UiBatchOp = Literal["act", "press_keys", "scroll", "wait", "click_at"]
+UiBatchOp = Literal[
+    "act",
+    "ui_act",
+    "press_keys",
+    "scroll",
+    "wait",
+    "wait_ms",
+    "click_at",
+    "focus",
+    "gui_action",
+    "open_url",
+]
 AccessibilityCoverage = Literal["chrome_only", "sparse", "rich"]
 
 
@@ -426,7 +438,7 @@ class OsUiSnapshotParams(_Model):
     app_name: str | None = None
     max_elements: int = 60
     interactive_only: bool = False
-    include_ocr: bool = False
+    include_ocr: bool | None = None
 
 
 class OsLocateVisualTargetParams(_Model):
@@ -447,11 +459,20 @@ class OsUiActParams(_Model):
 class UiBatchStep(_Model):
     op: UiBatchOp
     ref: str | None = None
-    action: UiActAction | None = None
+    action: str | None = None
+    gui_action: GuiActionType | None = None
     value: str | None = None
+    text: str | None = None
+    key: str | None = None
     keys: list[str] | None = None
     delta: int | None = None
     seconds: float | None = None
+    ms: int | float | None = None
+    app_name: str | None = None
+    target_path: str | None = None
+    url: str | None = None
+    browser: str | None = None
+    prefer_browser: bool | None = None
     x: int | float | None = None
     y: int | float | None = None
     coord_space: GuiCoordSpace | None = None
@@ -465,6 +486,7 @@ class UiBatchStep(_Model):
     clicks: int | None = None
     button: GuiClickButton | None = None
     interval_ms: int | None = None
+    label: str | None = None
 
 
 class OsUiBatchParams(_Model):
@@ -474,6 +496,23 @@ class OsUiBatchParams(_Model):
 
 
 class OsCancelInflightParams(_Model):
+    reason: str = Field(default="user_cancelled", max_length=200)
+
+
+class TaskRunParams(_Model):
+    goal: str = Field(min_length=1, max_length=4000)
+    task_id: str | None = None
+    call_id: str | None = None
+    max_steps: int = Field(default=12, ge=1, le=20)
+
+
+class TaskSteerParams(_Model):
+    task_id: str = Field(min_length=1, max_length=128)
+    instruction: str = Field(min_length=1, max_length=2000)
+
+
+class TaskCancelParams(_Model):
+    task_id: str = Field(min_length=1, max_length=128)
     reason: str = Field(default="user_cancelled", max_length=200)
 
 
@@ -874,6 +913,26 @@ class WorkspaceGitInspectRequest(_Request):
     params: WorkspaceGitInspectParams = Field(default_factory=WorkspaceGitInspectParams)
 
 
+class TaskRunRequest(_Request):
+    method: Literal["task.run"] = "task.run"
+    params: TaskRunParams
+
+
+class TaskSteerRequest(_Request):
+    method: Literal["task.steer"] = "task.steer"
+    params: TaskSteerParams
+
+
+class TaskCancelRequest(_Request):
+    method: Literal["task.cancel"] = "task.cancel"
+    params: TaskCancelParams
+
+
+class McpListServersRequest(_Request):
+    method: Literal["mcp.list_servers"] = "mcp.list_servers"
+    params: _EmptyParams = Field(default_factory=_EmptyParams)
+
+
 RequestFrame = Annotated[
     HealthPingRequest
     | SessionNewRequest
@@ -944,7 +1003,11 @@ RequestFrame = Annotated[
     | OsUiBatchRequest
     | OsLocateVisualTargetRequest
     | OsCancelInflightRequest
-    | WorkspaceGitInspectRequest,
+    | WorkspaceGitInspectRequest
+    | TaskRunRequest
+    | TaskSteerRequest
+    | TaskCancelRequest
+    | McpListServersRequest,
     Field(discriminator="method"),
 ]
 """Any client-to-daemon request (discriminated by ``method``)."""
@@ -1884,9 +1947,16 @@ class OsUiBatchResult(_Model):
         "cancelled",
     ] = "completed"
     steps_executed: int = 0
+    completed_steps: int | None = None
+    aborted_at_step: int | None = None
+    abort_reason: str | None = None
     step_results: list[dict[str, Any]] = Field(default_factory=list)
     transport: Literal["mv3_extension", "cdp"] | None = None
     state_diff: dict[str, Any] | None = None
+    view_changed: bool | None = None
+    visual_delta: float | None = None
+    heading_before: str | None = None
+    heading_after: str | None = None
     verification_scope: VerificationScope | None = None
     goal_verified: bool | None = None
     diff: UiDiff | None = None
@@ -1980,6 +2050,54 @@ class WorkspaceGitInspectResult(_Model):
     diff_truncated: bool = False
 
 
+class TaskRunResult(_Model):
+    ok: bool = True
+    task_id: str
+    status: Literal["succeeded", "failed", "cancelled"] = "succeeded"
+    goal_verified: bool = False
+    verification_scope: VerificationScope = "dispatch_only"
+    summary: str = ""
+    steps_taken: int = 0
+    used_tiers: list[str] = Field(default_factory=list)
+    abort_reason: str | None = None
+    error: str | None = None
+
+
+class TaskSteerResult(_Model):
+    ok: bool = True
+    task_id: str
+    accepted: bool = True
+    message: str = ""
+
+
+class TaskCancelResult(_Model):
+    ok: bool = True
+    task_id: str
+    cancelled: bool = True
+    status: str = "cancelled"
+    message: str = ""
+
+
+McpRiskTier = Literal["read_only", "reversible", "mutating"]
+
+
+class McpServerItem(_Model):
+    name: str
+    transport: Literal["stdio", "streamable_http"]
+    enabled: bool = True
+    connected: bool = False
+    tool_count: int = 0
+    tags: list[str] = Field(default_factory=list)
+    risk_tier: McpRiskTier = Field(default="reversible", title="McpRiskTier")
+    error: str | None = None
+
+
+class McpListServersResult(_Model):
+    ok: bool = True
+    servers: list[McpServerItem] = Field(default_factory=list)
+    total_tools: int = 0
+
+
 METHOD_RESULTS: dict[str, type[_Model]] = {
     "health.ping": HealthPingResult,
     "session.new": SessionNewResult,
@@ -2051,6 +2169,10 @@ METHOD_RESULTS: dict[str, type[_Model]] = {
     "os.locate_visual_target": OsLocateVisualTargetResult,
     "os.cancel_inflight": OsCancelInflightResult,
     "workspace.git_inspect": WorkspaceGitInspectResult,
+    "task.run": TaskRunResult,
+    "task.steer": TaskSteerResult,
+    "task.cancel": TaskCancelResult,
+    "mcp.list_servers": McpListServersResult,
 }
 """Result payload model for each request method (carried in ``ResponseFrame.result``)."""
 
@@ -2312,6 +2434,22 @@ class ReminderFiredEvent(_Event):
     data: ReminderFiredData
 
 
+class TaskProgressData(_Model):
+    task_id: str
+    status: TaskState = "running"
+    step: int = 0
+    max_steps: int = 12
+    tier: str | None = None
+    tool: str | None = None
+    summary: str = ""
+    goal_verified: bool | None = None
+
+
+class TaskProgressEvent(_Event):
+    event: Literal["task.progress"] = "task.progress"
+    data: TaskProgressData
+
+
 EventFrame = Annotated[
     AssistantTokenEvent
     | ToolCallStartedEvent
@@ -2332,7 +2470,8 @@ EventFrame = Annotated[
     | ConversationCreatedEvent
     | MemoryUpdatedEvent
     | TimerFiredEvent
-    | ReminderFiredEvent,
+    | ReminderFiredEvent
+    | TaskProgressEvent,
     Field(discriminator="event"),
 ]
 """Any daemon-to-client event (discriminated by ``event``)."""
@@ -2359,6 +2498,7 @@ EVENT_NAMES: tuple[str, ...] = (
     "ui.navigate",
     "conversation_created",
     "memory.updated",
+    "task.progress",
 )
 
 

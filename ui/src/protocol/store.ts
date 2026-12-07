@@ -19,6 +19,7 @@ import type {
   RiskTier,
   ScreenCaptureTarget,
   SettingsGetResult,
+  TaskState,
   TaskStatusData,
   TranscriptData,
   TranscriptSummaryItem,
@@ -243,6 +244,10 @@ const FALLBACK_REVERSIBLE_OS_TOOLS = new Set([
   "open_path_or_url",
   "manage_window",
   "manage_file",
+  "run_desktop_task",
+  "steer_desktop_task",
+  "cancel_desktop_task",
+  "task.run",
 ]);
 
 export function resolveToolRiskLevel(
@@ -1394,6 +1399,41 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
           }
           const next = [...state.tasks];
           next[existingIdx] = task;
+          return { tasks: next.slice(0, 50) };
+        });
+        break;
+      }
+      case "task.progress": {
+        const p = event.data;
+        const progressStatus: TaskState = p.status ?? "running";
+        const detail = p.summary || (p.tool ? `Step ${p.step}/${p.max_steps}: ${p.tool}` : undefined);
+        const nowIso = new Date().toISOString();
+        set((state) => {
+          const existingIdx = state.tasks.findIndex((t) => t.task_id === p.task_id);
+          if (existingIdx === -1) {
+            const synthetic: TaskStatusData = {
+              task_id: p.task_id,
+              title: p.summary || `Desktop task (${p.task_id.slice(0, 8)})`,
+              status: progressStatus,
+              started_at: nowIso,
+              kind: "agent_run",
+              detail,
+            };
+            return { tasks: [synthetic, ...state.tasks].slice(0, 50) };
+          }
+          const next = [...state.tasks];
+          const prev = next[existingIdx];
+          next[existingIdx] = {
+            ...prev,
+            status: progressStatus,
+            detail: detail ?? prev.detail,
+            finished_at:
+              progressStatus === "succeeded" ||
+              progressStatus === "failed" ||
+              progressStatus === "cancelled"
+                ? nowIso
+                : prev.finished_at,
+          };
           return { tasks: next.slice(0, 50) };
         });
         break;

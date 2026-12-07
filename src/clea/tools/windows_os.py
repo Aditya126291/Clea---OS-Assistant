@@ -6037,7 +6037,40 @@ _LAST_UI_SNAPSHOT: dict[str, Any] | None = None
 _LAST_UI_SNAPSHOT_TIME: float = 0.0
 _LAST_UI_WINDOW_TITLE: str = ""
 
-VALID_UI_BATCH_OPS: frozenset[str] = frozenset({"act", "press_keys", "scroll", "wait", "click_at"})
+MAX_UI_BATCH_STEPS: int = 6
+MAX_UI_BATCH_WAIT_MS: int = 500
+SPARSE_UI_AUTO_OCR_THRESHOLD: int = 5
+VALID_UI_BATCH_OPS: frozenset[str] = frozenset(
+    {
+        "act",
+        "ui_act",
+        "press_keys",
+        "scroll",
+        "wait",
+        "wait_ms",
+        "click_at",
+        "focus",
+        "gui_action",
+        "open_url",
+    }
+)
+_NON_INTERACTIVE_UIA_ROLES: frozenset[str] = frozenset(
+    {
+        "text",
+        "static",
+        "ocr_text",
+        "visual_target",
+        "window",
+        "pane",
+        "group",
+        "separator",
+        "image",
+        "document",
+        "titlebar",
+        "statusbar",
+        "tooltip",
+    }
+)
 
 
 def clear_ui_ref_store() -> None:
@@ -7417,21 +7450,52 @@ def _extract_element_geometry(item: dict[str, Any]) -> tuple[dict[str, int], dic
     return {"x": bx, "y": by, "width": bw, "height": bh}, {"cx": cx, "cy": cy}
 
 
+def _count_interactive_uia_controls(elements: list[dict[str, Any]]) -> int:
+    """Count enabled interactive UIA controls (excluding static text/OCR/visual refs)."""
+    count = 0
+    for el in elements:
+        if not isinstance(el, dict):
+            continue
+        ref = str(el.get("ref") or "").strip().lower()
+        if ref.startswith(("o", "v")):
+            continue
+        role = str(el.get("role") or "").strip().lower()
+        if role in _NON_INTERACTIVE_UIA_ROLES:
+            continue
+        if el.get("enabled") is False:
+            continue
+        count += 1
+    return count
+
+
 def _augment_snapshot_with_ocr(
     *,
     resolved_hwnd: int,
     coverage: str | None,
-    include_ocr: bool,
+    include_ocr: bool | None,
     clamped_max: int,
     elements_by_ref: dict[str, dict[str, Any]],
     llm_elements: list[dict[str, Any]],
     ocr_backend: Any = None,
 ) -> tuple[int | None, bool | None]:
-    """Optionally enrich a UIA snapshot with WinRT OCR ``o1..oN`` clickable text refs."""
+    """Optionally enrich a UIA snapshot with WinRT OCR ``o1..oN`` clickable text refs.
+
+    Auto-runs OCR whenever ``coverage == 'chrome_only'``, OR whenever ``include_ocr is None``
+    (auto mode) and UIA returned fewer than ``SPARSE_UI_AUTO_OCR_THRESHOLD`` (5) interactive
+    controls, OR whenever ``include_ocr is True``.
+    """
+    interactive_count = _count_interactive_uia_controls(
+        list(elements_by_ref.values()) or llm_elements
+    )
+    auto_sparse_trigger = (
+        include_ocr is None
+        and coverage != "rich"
+        and interactive_count < SPARSE_UI_AUTO_OCR_THRESHOLD
+    )
     should_run_ocr = (
         coverage == "chrome_only"
-        or (coverage == "sparse" and include_ocr)
-        or (include_ocr and resolved_hwnd > 0)
+        or auto_sparse_trigger
+        or (include_ocr is True and (resolved_hwnd > 0 or ocr_backend is not None))
     )
     if not should_run_ocr:
         return None, None
@@ -7562,7 +7626,7 @@ def ui_snapshot(
     app_name: str | None = None,
     max_elements: int = 80,
     interactive_only: bool = False,
-    include_ocr: bool = False,
+    include_ocr: bool | None = None,
     *,
     powershell_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
     user32: Any = None,
@@ -7582,7 +7646,7 @@ def ui_snapshot(
         raise ValueError("max_elements must be an integer.")
     if not isinstance(interactive_only, bool):
         raise ValueError("interactive_only must be a boolean.")
-    if not isinstance(include_ocr, bool):
+    if include_ocr is not None and not isinstance(include_ocr, bool):
         raise ValueError("include_ocr must be a boolean.")
     clamped_max = max(1, min(MAX_UI_INSPECT_ELEMENTS, max_elements))
 
@@ -10293,6 +10357,9 @@ def ui_batch(
     *,
     ui_snapshot_fn: Callable[..., dict[str, Any]] | None = None,
     gui_action_fn: Callable[..., dict[str, Any]] | None = None,
+    open_or_focus_fn: Callable[..., dict[str, Any]] | None = None,
+    open_url_fn: Callable[..., dict[str, Any]] | None = None,
+    view_fingerprint_fn: Callable[..., Any] | None = None,
     window_title_fn: Callable[[], str] | None = None,
     user32: Any = None,
     focus_backend: FocusPreconditionBackend | None = None,
@@ -10301,9 +10368,11 @@ def ui_batch(
     cdp_bridge: CDPBridge | None = None,
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
-    """Execute speculative multi-step GUI actions in a single round-trip with state diffing."""
-    if not isinstance(steps, list) or len(steps) < 1 or len(steps) > 20:
-        raise ValueError("steps must be a list containing between 1 and 20 step operations.")
+    """Execute bounded deterministic multi-step UI actions (max 6 steps) with verification."""
+    if not isinstance(steps, list) or len(steps) < 1 or len(steps) > MAX_UI_BATCH_STEPS:
+        raise ValueError(
+            f"steps must be a list containing between 1 and {MAX_UI_BATCH_STEPS} step operations."
+        )
 
     # Validate step shapes
     for idx, s in enumerate(steps):
@@ -10319,21 +10388,47 @@ def ui_batch(
             raise ValueError(
                 f"Unsupported batch op {op!r} in step {idx}. Must be one of {valid_ops}."
             )
-        if op == "act":
+        if op in {"act", "ui_act"}:
             if not s_dict.get("ref"):
-                raise ValueError(f"Step {idx} 'act' requires 'ref'.")
+                raise ValueError(f"Step {idx} '{op}' requires 'ref'.")
             act = str(s_dict.get("action") or "").strip().lower()
             if act not in VALID_UI_ACT_ACTIONS:
                 valid_acts = sorted(VALID_UI_ACT_ACTIONS)
                 raise ValueError(
-                    f"Unsupported action {act!r} in step {idx} 'act'. Must be one of {valid_acts}."
+                    f"Unsupported action {act!r} in step {idx} '{op}'. Must be one of {valid_acts}."
                 )
             if act == "type":
                 val = s_dict.get("value")
                 if val is None or not isinstance(val, str):
                     raise ValueError(
-                        f"Step {idx} 'act' with action 'type' requires string 'value'."
+                        f"Step {idx} '{op}' with action 'type' requires string 'value'."
                     )
+        elif op == "focus":
+            app_val = s_dict.get("app_name") or s_dict.get("value")
+            if not isinstance(app_val, str) or not app_val.strip():
+                raise ValueError(f"Step {idx} 'focus' requires non-empty string 'app_name'.")
+        elif op == "open_url":
+            url_val = s_dict.get("url") or s_dict.get("value")
+            if not isinstance(url_val, str) or not url_val.strip():
+                raise ValueError(f"Step {idx} 'open_url' requires non-empty string 'url'.")
+        elif op == "gui_action":
+            ga = str(s_dict.get("gui_action") or s_dict.get("action") or "").strip().lower()
+            if ga not in VALID_GUI_ACTIONS:
+                raise ValueError(
+                    f"Step {idx} 'gui_action' unsupported action {ga!r}. "
+                    f"Must be one of {sorted(VALID_GUI_ACTIONS)}."
+                )
+        elif op == "wait_ms":
+            ms_val = s_dict.get("ms", 100)
+            if (
+                isinstance(ms_val, bool)
+                or not isinstance(ms_val, (int, float))
+                or not math.isfinite(float(ms_val))
+                or float(ms_val) < 0
+            ):
+                raise ValueError(
+                    f"Step {idx} 'wait_ms' requires non-negative finite number for 'ms'."
+                )
         elif op == "press_keys":
             keys = s_dict.get("keys")
             if not isinstance(keys, list) or len(keys) == 0:
@@ -10442,6 +10537,8 @@ def ui_batch(
 
     snap_runner = ui_snapshot_fn or ui_snapshot
     action_runner = gui_action_fn or gui_action
+    focus_runner = open_or_focus_fn or open_or_focus_app
+    url_runner = open_url_fn or open_url
     title_getter = window_title_fn or (lambda: _get_foreground_window_title(user32))
 
     def _run_snap() -> dict[str, Any]:
@@ -10478,6 +10575,8 @@ def ui_batch(
 
     step_results: list[dict[str, Any]] = []
     status = "completed"
+    aborted_at_step: int | None = None
+    abort_reason: str | None = None
     should_guard = focus_backend is not None or (
         user32 is None and (gui_action_fn is None or gui_action_fn is gui_action)
     )
@@ -10486,6 +10585,22 @@ def ui_batch(
         if expected_hwnd is not None
         else (_UI_REF_STORE.hwnd if _UI_REF_STORE.hwnd > 0 else None)
     )
+    should_capture_fp = view_fingerprint_fn is not None or (
+        should_guard
+        and target_guard_hwnd is not None
+        and target_guard_hwnd > 0
+        and sys.platform == "win32"
+    )
+    before_fp = (
+        _capture_view_fp_safe(
+            target_guard_hwnd,
+            view_fingerprint_fn=view_fingerprint_fn,
+            include_heading=True,
+        )
+        if should_capture_fp
+        else None
+    )
+    current_step_idx = 0
     guard_cm: Any = (
         PreconditionGuard(
             focus_backend or Win32FocusPreconditionBackend(),
@@ -10521,7 +10636,11 @@ def ui_batch(
                     return str(after_snap["transport"])
                 return None
 
+            def _completed_count() -> int:
+                return sum(1 for r in step_results if r.get("status") == "ok")
+
             for idx, s in enumerate(steps):
+                current_step_idx = idx
                 _check_cancelled(cancel_event)
                 s_dict = (
                     s.model_dump(exclude_unset=True) if hasattr(s, "model_dump") else dict(s)
@@ -10530,12 +10649,12 @@ def ui_batch(
                 trigger_nav = False
                 step_transport: str | None = None
 
-                if guard is not None:
+                if guard is not None and op != "focus":
                     step_label = str(s_dict.get("label") or f"step_{idx + 1}")
                     guard.assert_ready(step_label)
 
                 try:
-                    if op == "act":
+                    if op in {"act", "ui_act"}:
                         ref = str(s_dict.get("ref") or "").strip()
                         action = str(s_dict.get("action") or "").strip().lower()
                         val = s_dict.get("value")
@@ -10563,13 +10682,33 @@ def ui_batch(
                             "cdp",
                         }:
                             step_transport = str(act_res["transport"])
-                        if (
-                            isinstance(act_res, dict)
-                            and act_res.get("status") == "aborted_precondition"
+                        if isinstance(act_res, dict) and (
+                            act_res.get("status") == "aborted_precondition"
+                            or act_res.get("stale_ref") is True
+                            or str(act_res.get("status") or "").strip().lower() == "stale_bounds"
                         ):
                             abort_res = dict(act_res)
+                            abort_res["ok"] = False
+                            if (
+                                abort_res.get("stale_ref") is True
+                                and abort_res.get("status") != "aborted_precondition"
+                            ):
+                                abort_res["status"] = "aborted_precondition"
+                            reason_val = str(
+                                abort_res.get("reason")
+                                or (
+                                    "stale_bounds"
+                                    if abort_res.get("stale_ref") is True
+                                    else "aborted_precondition"
+                                )
+                            )
                             abort_res["steps_executed"] = len(step_results)
+                            abort_res["completed_steps"] = _completed_count()
+                            abort_res["aborted_at_step"] = idx
+                            abort_res["abort_reason"] = reason_val
                             abort_res["step_results"] = step_results
+                            abort_res["goal_verified"] = False
+                            abort_res["verification_scope"] = "dispatch_only"
                             bt = _extract_batch_transport(fallback_transport=step_transport)
                             if bt and not abort_res.get("transport"):
                                 abort_res["transport"] = bt
@@ -10584,7 +10723,7 @@ def ui_batch(
                             )
                         act_entry: dict[str, Any] = {
                             "step": idx,
-                            "op": "act",
+                            "op": op,
                             "ref": ref,
                             "action": action,
                             "status": "ok",
@@ -10594,6 +10733,165 @@ def ui_batch(
                         step_results.append(act_entry)
                         if action in {"click", "double_click"}:
                             trigger_nav = True
+
+                    elif op == "focus":
+                        app_target = str(
+                            s_dict.get("app_name") or s_dict.get("value") or ""
+                        ).strip()
+                        target_path = s_dict.get("target_path")
+                        focus_kw: dict[str, Any] = {}
+                        if focus_runner is open_or_focus_app:
+                            focus_kw["user32"] = user32
+                            if focus_backend is not None:
+                                focus_kw["focus_backend"] = focus_backend
+                        f_res = focus_runner(app_target, target_path, **focus_kw)
+                        if isinstance(f_res, dict) and f_res.get("ok") is False:
+                            raise RuntimeError(
+                                str(f_res.get("error") or f"Failed to focus '{app_target}'")
+                            )
+                        new_hwnd = f_res.get("hwnd") if isinstance(f_res, dict) else None
+                        if (
+                            isinstance(new_hwnd, int)
+                            and not isinstance(new_hwnd, bool)
+                            and new_hwnd > 0
+                        ):
+                            target_guard_hwnd = new_hwnd
+                            if guard is not None and hasattr(guard, "expected_hwnd"):
+                                guard.expected_hwnd = new_hwnd
+                        step_results.append(
+                            {
+                                "step": idx,
+                                "op": "focus",
+                                "app_name": app_target,
+                                "hwnd": new_hwnd,
+                                "status": "ok",
+                            }
+                        )
+
+                    elif op == "open_url":
+                        url_target = str(s_dict.get("url") or s_dict.get("value") or "").strip()
+                        browser_arg = s_dict.get("browser")
+                        url_kw: dict[str, Any] = {}
+                        if url_runner is open_url:
+                            if browser_arg is not None:
+                                url_kw["browser"] = str(browser_arg)
+                            if s_dict.get("prefer_browser") is not None:
+                                url_kw["prefer_browser"] = bool(s_dict["prefer_browser"])
+                            if cdp_bridge is not None:
+                                url_kw["cdp_bridge"] = cdp_bridge
+                            if user32 is not None:
+                                url_kw["user32"] = user32
+                        u_res = url_runner(url_target, **url_kw)
+                        if isinstance(u_res, dict) and u_res.get("transport") in {
+                            "mv3_extension",
+                            "cdp",
+                        }:
+                            step_transport = str(u_res["transport"])
+                        if isinstance(u_res, dict) and u_res.get("ok") is False:
+                            raise RuntimeError(
+                                str(u_res.get("error") or f"open_url failed for {url_target!r}")
+                            )
+                        url_entry: dict[str, Any] = {
+                            "step": idx,
+                            "op": "open_url",
+                            "url": url_target,
+                            "status": "ok",
+                        }
+                        if step_transport is not None:
+                            url_entry["transport"] = step_transport
+                        step_results.append(url_entry)
+                        trigger_nav = True
+
+                    elif op == "gui_action":
+                        ga_name = str(
+                            s_dict.get("gui_action") or s_dict.get("action") or ""
+                        ).strip().lower()
+                        ga_kwargs: dict[str, Any] = {"action": ga_name, "user32": user32}
+                        for passthrough in (
+                            "x",
+                            "y",
+                            "text",
+                            "keys",
+                            "clicks",
+                            "button",
+                            "delta",
+                            "seconds",
+                            "coord_space",
+                            "image_width",
+                            "image_height",
+                            "screen_width",
+                            "screen_height",
+                            "virtual_left",
+                            "virtual_top",
+                            "dpi_scale",
+                            "ref",
+                            "key",
+                            "app_name",
+                        ):
+                            if passthrough in s_dict and s_dict[passthrough] is not None:
+                                ga_kwargs[passthrough] = s_dict[passthrough]
+                        if ga_name == "wait" and "seconds" in ga_kwargs:
+                            ga_kwargs["seconds"] = min(
+                                float(ga_kwargs["seconds"]), MAX_UI_BATCH_WAIT_MS / 1000.0
+                            )
+                        step_res = action_runner(**ga_kwargs, **runner_guard_kw)
+                        if (
+                            isinstance(step_res, dict)
+                            and step_res.get("status") == "aborted_precondition"
+                        ):
+                            abort_res = dict(step_res)
+                            abort_res["ok"] = False
+                            abort_res["steps_executed"] = len(step_results)
+                            abort_res["completed_steps"] = _completed_count()
+                            abort_res["aborted_at_step"] = idx
+                            abort_res["abort_reason"] = str(
+                                abort_res.get("reason") or "aborted_precondition"
+                            )
+                            abort_res["step_results"] = step_results
+                            abort_res["goal_verified"] = False
+                            abort_res["verification_scope"] = "dispatch_only"
+                            bt = _extract_batch_transport()
+                            if bt and not abort_res.get("transport"):
+                                abort_res["transport"] = bt
+                            return abort_res
+                        if isinstance(step_res, dict) and step_res.get("ok") is False:
+                            raise RuntimeError(
+                                str(step_res.get("error") or f"gui_action '{ga_name}' failed")
+                            )
+                        step_results.append(
+                            {
+                                "step": idx,
+                                "op": "gui_action",
+                                "action": ga_name,
+                                "status": "ok",
+                            }
+                        )
+                        if ga_name in {
+                            "click_at",
+                            "double_click",
+                            "click",
+                            "navigate_back",
+                            "navigate_forward",
+                        }:
+                            trigger_nav = True
+
+                    elif op == "wait_ms":
+                        raw_ms = float(s_dict.get("ms", 100))
+                        capped_ms = min(raw_ms, float(MAX_UI_BATCH_WAIT_MS))
+                        sec = capped_ms / 1000.0
+                        if sec > 0:
+                            action_runner(
+                                action="wait", seconds=sec, user32=user32, **runner_guard_kw
+                            )
+                        step_results.append(
+                            {
+                                "step": idx,
+                                "op": "wait_ms",
+                                "waited_ms": round(capped_ms, 2),
+                                "capped": raw_ms > MAX_UI_BATCH_WAIT_MS,
+                                "status": "ok",
+                            }
+                        )
 
                     elif op == "press_keys":
                         keys = [str(k) for k in s_dict["keys"]]
@@ -10605,8 +10903,16 @@ def ui_batch(
                             and step_res.get("status") == "aborted_precondition"
                         ):
                             abort_res = dict(step_res)
+                            abort_res["ok"] = False
                             abort_res["steps_executed"] = len(step_results)
+                            abort_res["completed_steps"] = _completed_count()
+                            abort_res["aborted_at_step"] = idx
+                            abort_res["abort_reason"] = str(
+                                abort_res.get("reason") or "aborted_precondition"
+                            )
                             abort_res["step_results"] = step_results
+                            abort_res["goal_verified"] = False
+                            abort_res["verification_scope"] = "dispatch_only"
                             bt = _extract_batch_transport()
                             if bt and not abort_res.get("transport"):
                                 abort_res["transport"] = bt
@@ -10634,8 +10940,16 @@ def ui_batch(
                             and step_res.get("status") == "aborted_precondition"
                         ):
                             abort_res = dict(step_res)
+                            abort_res["ok"] = False
                             abort_res["steps_executed"] = len(step_results)
+                            abort_res["completed_steps"] = _completed_count()
+                            abort_res["aborted_at_step"] = idx
+                            abort_res["abort_reason"] = str(
+                                abort_res.get("reason") or "aborted_precondition"
+                            )
                             abort_res["step_results"] = step_results
+                            abort_res["goal_verified"] = False
+                            abort_res["verification_scope"] = "dispatch_only"
                             bt = _extract_batch_transport()
                             if bt and not abort_res.get("transport"):
                                 abort_res["transport"] = bt
@@ -10649,7 +10963,7 @@ def ui_batch(
                         )
 
                     elif op == "wait":
-                        sec = float(s_dict.get("seconds", 0.5))
+                        sec = min(float(s_dict.get("seconds", 0.5)), MAX_UI_BATCH_WAIT_MS / 1000.0)
                         action_runner(action="wait", seconds=sec, user32=user32, **runner_guard_kw)
                         step_results.append(
                             {
@@ -10708,8 +11022,16 @@ def ui_batch(
                             and step_res.get("status") == "aborted_precondition"
                         ):
                             abort_res = dict(step_res)
+                            abort_res["ok"] = False
                             abort_res["steps_executed"] = len(step_results)
+                            abort_res["completed_steps"] = _completed_count()
+                            abort_res["aborted_at_step"] = idx
+                            abort_res["abort_reason"] = str(
+                                abort_res.get("reason") or "aborted_precondition"
+                            )
                             abort_res["step_results"] = step_results
+                            abort_res["goal_verified"] = False
+                            abort_res["verification_scope"] = "dispatch_only"
                             bt = _extract_batch_transport()
                             if bt and not abort_res.get("transport"):
                                 abort_res["transport"] = bt
@@ -10737,6 +11059,8 @@ def ui_batch(
                     step_results.append(err_entry)
                     if stop_on_error:
                         status = "partial_error"
+                        aborted_at_step = idx
+                        abort_reason = str(exc) or "step_error"
                         break
                     continue
 
@@ -10754,11 +11078,18 @@ def ui_batch(
                         current_title = title_getter()
                     if current_title and current_title != initial_title:
                         status = "stopped_on_window_change"
+                        aborted_at_step = idx
+                        abort_reason = "window_changed"
                         break
     except PreconditionFailedError as exc:
         abort = exc.to_abort_payload()
         abort["steps_executed"] = len(step_results)
+        abort["completed_steps"] = sum(1 for r in step_results if r.get("status") == "ok")
+        abort["aborted_at_step"] = current_step_idx
+        abort["abort_reason"] = str(getattr(exc, "reason", None) or "aborted_precondition")
         abort["step_results"] = step_results
+        abort["goal_verified"] = False
+        abort["verification_scope"] = "dispatch_only"
         for sr in step_results:
             t = sr.get("transport")
             if t in {"mv3_extension", "cdp"}:
@@ -10772,7 +11103,12 @@ def ui_batch(
             "cancelled": True,
             "error": str(exc),
             "steps_executed": len(step_results),
+            "completed_steps": sum(1 for r in step_results if r.get("status") == "ok"),
+            "aborted_at_step": current_step_idx,
+            "abort_reason": "os_action_cancelled",
             "step_results": step_results,
+            "goal_verified": False,
+            "verification_scope": "dispatch_only",
         }
         for sr in step_results:
             t = sr.get("transport")
@@ -10800,6 +11136,33 @@ def ui_batch(
         set_ui_snapshot_state(after_snapshot)
     diff = compute_ui_diff(before_snapshot, after_snapshot)
 
+    after_fp = (
+        _capture_view_fp_safe(
+            target_guard_hwnd,
+            view_fingerprint_fn=view_fingerprint_fn,
+            include_heading=True,
+        )
+        if should_capture_fp and before_fp is not None
+        else None
+    )
+    fp_cmp = (
+        _compare_view_fps_safe(before_fp, after_fp)
+        if (before_fp is not None and after_fp is not None)
+        else None
+    )
+
+    diff_changed = bool(
+        isinstance(diff, dict)
+        and (
+            diff.get("window_changed")
+            or diff.get("changed_values")
+            or diff.get("added_elements")
+            or int(diff.get("removed_count") or 0) > 0
+        )
+    )
+    fp_view_changed = bool(fp_cmp.get("view_changed")) if isinstance(fp_cmp, dict) else False
+    batch_view_changed = bool(fp_view_changed or diff_changed)
+
     batch_transport: str | None = None
     for sr in step_results:
         t = sr.get("transport")
@@ -10813,14 +11176,38 @@ def ui_batch(
     ):
         batch_transport = str(after_snapshot["transport"])
 
+    completed_steps = sum(1 for r in step_results if r.get("status") == "ok")
+    if batch_transport in {"mv3_extension", "cdp"}:
+        ver_scope = "browser_dom"
+        goal_ver = status == "completed" and (batch_view_changed or completed_steps > 0)
+    elif diff_changed:
+        ver_scope = "ui_element_delta"
+        goal_ver = status in {"completed", "stopped_on_window_change"}
+    elif fp_cmp is not None:
+        ver_scope = "in_app_view"
+        goal_ver = status == "completed" and fp_view_changed
+    else:
+        ver_scope = "dispatch_only"
+        goal_ver = False
+
     out: dict[str, Any] = {
         "ok": True,
         "status": status,
         "steps_executed": len(step_results),
+        "completed_steps": completed_steps,
+        "aborted_at_step": aborted_at_step,
+        "abort_reason": abort_reason,
         "step_results": step_results,
         "diff": diff,
         "snapshot": after_snapshot,
+        "view_changed": batch_view_changed,
+        "verification_scope": ver_scope,
+        "goal_verified": goal_ver,
     }
+    if isinstance(fp_cmp, dict):
+        out["visual_delta"] = fp_cmp.get("visual_delta", 0.0)
+        out["heading_before"] = fp_cmp.get("heading_before", "")
+        out["heading_after"] = fp_cmp.get("heading_after", "")
     if batch_transport is not None:
         out["transport"] = batch_transport
     return out
@@ -10866,13 +11253,13 @@ def register_windows_os_tools(
         app_name: str | None = None,
         max_elements: int | None = 60,
         interactive_only: bool | None = False,
-        include_ocr: bool | None = False,
+        include_ocr: bool | None = None,
     ) -> dict[str, Any]:
         return ui_snapshot(
             app_name,
             60 if max_elements is None else max_elements,
             interactive_only=False if interactive_only is None else interactive_only,
-            include_ocr=False if include_ocr is None else include_ocr,
+            include_ocr=include_ocr,
             user32=user32,
             kernel32=kernel32,
             cdp_bridge=cdp_bridge,
@@ -11093,7 +11480,8 @@ def register_windows_os_tools(
             "specified application with stable element reference IDs: CDP refs ('b1', 'b2', ...) "
             "for Chrome/Edge/Brave browsers and Chromium PWAs, UIA refs ('e1', 'e2', ...) for "
             "native Windows apps, and WinRT OCR clickable text refs ('o1', 'o2', ...) "
-            "automatically on chrome_only windows or when include_ocr=true."
+            "automatically on chrome_only or sparse (<5 interactive controls) windows or when "
+            "include_ocr=true."
         ),
         input_schema={
             "type": "object",
@@ -11176,14 +11564,18 @@ def register_windows_os_tools(
     registry.register(
         name="ui_batch",
         description=(
-            "Execute a sequence of 1..20 GUI/UI steps in one call with focus precondition "
-            "checks and one final UI diff snapshot."
+            "Execute a bounded deterministic micro-sequence of 1..6 UI steps (focus, ui_act/act, "
+            "gui_action, open_url, wait_ms <= 500 ms, press_keys, scroll) in one call with "
+            "per-step PreconditionGuard checks, immediate abort on focus loss/stale bounds/"
+            "cancellation, and a single before/after WindowViewFingerprint + UI diff."
         ),
         input_schema={
             "type": "object",
             "properties": {
                 "steps": {
                     "type": "array",
+                    "minItems": 1,
+                    "maxItems": MAX_UI_BATCH_STEPS,
                     "items": {
                         "type": "object",
                         "properties": {
@@ -11194,12 +11586,29 @@ def register_windows_os_tools(
                             "ref": {"type": "string"},
                             "action": {
                                 "type": "string",
-                                "enum": sorted(VALID_UI_ACT_ACTIONS),
+                                "description": "Action for ui_act/act or gui_action step.",
+                            },
+                            "gui_action": {
+                                "type": "string",
+                                "enum": sorted(VALID_GUI_ACTIONS),
                             },
                             "value": {"type": "string"},
+                            "text": {"type": "string"},
+                            "key": {"type": "string"},
                             "keys": {"type": "array", "items": {"type": "string"}},
                             "delta": {"type": "integer"},
                             "seconds": {"type": "number"},
+                            "ms": {
+                                "type": "number",
+                                "description": (
+                                    "Wait duration in milliseconds for wait_ms (capped <= 500)."
+                                ),
+                            },
+                            "app_name": {"type": "string"},
+                            "target_path": {"type": "string"},
+                            "url": {"type": "string"},
+                            "browser": {"type": "string"},
+                            "prefer_browser": {"type": "boolean"},
                             "x": {"type": "number"},
                             "y": {"type": "number"},
                             "coord_space": {
@@ -11216,7 +11625,7 @@ def register_windows_os_tools(
                         },
                         "required": ["op"],
                     },
-                    "description": "1 to 20 action steps to execute sequentially.",
+                    "description": "1 to 6 bounded deterministic micro-sequence steps.",
                 },
                 "stop_on_error": {
                     "type": "boolean",

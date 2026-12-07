@@ -167,6 +167,7 @@ def test_all_required_event_types_exist_and_roundtrip() -> None:
         "conversation_created",
         "ui.navigate",
         "memory.updated",
+        "task.progress",
     }
     assert set(EVENT_NAMES) == required
 
@@ -283,6 +284,10 @@ def test_every_method_has_a_result_model() -> None:
             ("os.locate_visual_target", {"target_description": "Play button"}),
             ("os.cancel_inflight", {}),
             ("workspace.git_inspect", {}),
+            ("task.run", {"goal": "Open Notepad"}),
+            ("task.steer", {"task_id": "t1", "instruction": "Use Calculator"}),
+            ("task.cancel", {"task_id": "t1"}),
+            ("mcp.list_servers", {}),
         ]
     }
     assert methods == set(METHOD_RESULTS)

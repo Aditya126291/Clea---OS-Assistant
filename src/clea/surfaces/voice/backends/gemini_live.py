@@ -104,9 +104,16 @@ class GeminiLiveBackend(VoiceBackend):
         await self._open_session(config)
 
     def _build_live_config(self, config: VoiceSessionConfig) -> types.LiveConnectConfig:
-        # Build tool definitions
+        # Build tool definitions (never expose raw MCP server__tool schemas to Gemini Live)
         function_declarations: list[types.FunctionDeclaration] = []
         for t in config.tools:
+            if "__" in t.name:
+                logger.warning(
+                    "Blocking raw MCP tool '%s' from Gemini Live declarations; "
+                    "route MCP tools through TaskPlanner instead.",
+                    t.name,
+                )
+                continue
             function_declarations.append(
                 types.FunctionDeclaration(
                     name=t.name,

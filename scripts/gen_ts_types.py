@@ -73,6 +73,8 @@ from clea.core.protocol import (  # noqa: E402
     GitCommitItem,
     GitWorktreeItem,
     HealthPingRequest,
+    McpListServersRequest,
+    McpServerItem,
     MediaVolumeAction,
     MemoryAddFactRequest,
     MemoryArchiveRequest,
@@ -119,9 +121,14 @@ from clea.core.protocol import (  # noqa: E402
     ScreenCaptureTarget,
     SessionNewRequest,
     SettingsGetRequest,
+    TaskCancelRequest,
     TaskKind,
+    TaskProgressData,
+    TaskProgressEvent,
+    TaskRunRequest,
     TaskState,
     TaskStatusEvent,
+    TaskSteerRequest,
     TimerFiredData,
     TimerFiredEvent,
     ToolCallFinishedEvent,
@@ -288,6 +295,11 @@ def build_json_schema() -> dict[str, Any]:
         clipboard_item: ClipboardItem
         ui_element_item: UiElementItem
         workspace_git_inspect_request: WorkspaceGitInspectRequest
+        task_run_request: TaskRunRequest
+        task_steer_request: TaskSteerRequest
+        task_cancel_request: TaskCancelRequest
+        mcp_list_servers_request: McpListServersRequest
+        mcp_server_item: McpServerItem
         git_worktree_item: GitWorktreeItem
         git_commit_item: GitCommitItem
         conversation_search_hit: ConversationSearchHit
@@ -316,6 +328,8 @@ def build_json_schema() -> dict[str, Any]:
         timer_fired_data: TimerFiredData
         reminder_fired_event: ReminderFiredEvent
         reminder_fired_data: ReminderFiredData
+        task_progress_event: TaskProgressEvent
+        task_progress_data: TaskProgressData
         conversation_updated_data: ConversationUpdatedData
         conversation_deleted_data: ConversationDeletedData
         ui_navigate_data: UiNavigateData

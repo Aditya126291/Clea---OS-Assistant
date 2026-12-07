@@ -1466,6 +1466,121 @@ def default_voice_tools() -> list[VoiceToolDeclaration]:
     ]
 
 
+MAX_LIVE_VOICE_TOOLS = 14
+
+_LIVE_VOICE_TOOL_KEEP: tuple[str, ...] = (
+    "control_media_volume",
+    "open_or_focus_app",
+    "look_at_screen",
+    "search_memory",
+    "manage_memory",
+    "search_conversations",
+    "read_conversation",
+    "post_to_active_chat",
+    "create_chat",
+    "end_call",
+)
+
+
+def live_voice_tools() -> list[VoiceToolDeclaration]:
+    """Return the lean Gemini Live tool surface (<= 14 tools, zero raw MCP/UIA/DOM schemas).
+
+    Delegates multi-step desktop, browser, file, clipboard, git, and MCP workflows to
+    ``TaskPlanner`` inside ``CleaDaemon`` via ``run_desktop_task`` / ``steer_desktop_task`` /
+    ``cancel_desktop_task`` while keeping fast single-shot voice tools directly callable.
+    """
+    planner_tools: list[VoiceToolDeclaration] = [
+        VoiceToolDeclaration(
+            name="run_desktop_task",
+            description=(
+                "Run a multi-step desktop, browser, file, clipboard, git, or MCP workflow via "
+                "Clea's stateless grounded TaskPlanner inside CleaDaemon. Awaits the final "
+                "verified outcome and returns one concise summary (never raw DOM/UIA/OCR dumps "
+                "or PNGs). Give at most one brief acknowledgement ('On it.') when starting and "
+                "ONE concise final confirmation when this returns; never claim success when "
+                "goal_verified is false."
+            ),
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "goal": {
+                        "type": "string",
+                        "description": (
+                            "Clear natural-language goal for the desktop/browser/MCP task to "
+                            "complete end-to-end."
+                        ),
+                    },
+                    "max_steps": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 20,
+                        "description": "Optional step budget (default 12).",
+                    },
+                },
+                "required": ["goal"],
+            },
+            behavior="non_blocking",
+        ),
+        VoiceToolDeclaration(
+            name="steer_desktop_task",
+            description=(
+                "Send a mid-flight correction or steering instruction to the currently running "
+                "desktop task without restarting from scratch."
+            ),
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "instruction": {
+                        "type": "string",
+                        "description": "Updated instruction or correction for the active task.",
+                    },
+                    "task_id": {
+                        "type": "string",
+                        "description": (
+                            "Optional task_id; defaults to the currently active desktop task."
+                        ),
+                    },
+                },
+                "required": ["instruction"],
+            },
+            behavior="non_blocking",
+        ),
+        VoiceToolDeclaration(
+            name="cancel_desktop_task",
+            description=(
+                "Immediately cancel the currently running desktop task and abort any in-flight "
+                "OS actions."
+            ),
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "task_id": {
+                        "type": "string",
+                        "description": (
+                            "Optional task_id; defaults to the currently active desktop task."
+                        ),
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Short reason for cancelling (default 'user_cancelled').",
+                    },
+                },
+                "required": [],
+            },
+            behavior="non_blocking",
+        ),
+    ]
+
+    catalog = {tool.name: tool for tool in default_voice_tools()}
+    lean = list(planner_tools)
+    for name in _LIVE_VOICE_TOOL_KEEP:
+        decl = catalog.get(name)
+        if decl is not None:
+            lean.append(decl)
+    assert len(lean) <= MAX_LIVE_VOICE_TOOLS
+    return lean
+
+
 class SessionResumptionConfig(_StrictModel):
     """Configures live session resumption across transient disconnects."""
 

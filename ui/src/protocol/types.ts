@@ -190,6 +190,15 @@ import type {
   GitCommitItem,
   WorkspaceGitInspectParams,
   WorkspaceGitInspectResult,
+  TaskRunParams,
+  TaskRunResult,
+  TaskSteerParams,
+  TaskSteerResult,
+  TaskCancelParams,
+  TaskCancelResult,
+  TaskProgressData,
+  McpServerItem,
+  McpListServersResult,
 } from "./generated";
 
 export type {
@@ -384,6 +393,15 @@ export type {
   GitCommitItem,
   WorkspaceGitInspectParams,
   WorkspaceGitInspectResult,
+  TaskRunParams,
+  TaskRunResult,
+  TaskSteerParams,
+  TaskSteerResult,
+  TaskCancelParams,
+  TaskCancelResult,
+  TaskProgressData,
+  McpServerItem,
+  McpListServersResult,
 };
 
 export type CleaMethod = NonNullable<Request["method"]>;
@@ -459,6 +477,10 @@ export interface MethodParamsMap {
   "os.locate_visual_target": OsLocateVisualTargetParams;
   "os.cancel_inflight": OsCancelInflightParams;
   "workspace.git_inspect": WorkspaceGitInspectParams;
+  "task.run": TaskRunParams;
+  "task.steer": TaskSteerParams;
+  "task.cancel": TaskCancelParams;
+  "mcp.list_servers": Record<string, never>;
 }
 
 export interface MethodResultMap {
@@ -532,6 +554,10 @@ export interface MethodResultMap {
   "os.locate_visual_target": OsLocateVisualTargetResult;
   "os.cancel_inflight": OsCancelInflightResult;
   "workspace.git_inspect": WorkspaceGitInspectResult;
+  "task.run": TaskRunResult;
+  "task.steer": TaskSteerResult;
+  "task.cancel": TaskCancelResult;
+  "mcp.list_servers": McpListServersResult;
 }
 
 export type ConnectionState =

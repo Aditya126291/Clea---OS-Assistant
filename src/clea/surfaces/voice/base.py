@@ -6,6 +6,7 @@ from clea.surfaces.voice.backends.base import (
     AUDIO_CHANNELS,
     AUDIO_SAMPLE_WIDTH_BYTES,
     INPUT_AUDIO_SAMPLE_RATE_HZ,
+    MAX_LIVE_VOICE_TOOLS,
     OUTPUT_AUDIO_SAMPLE_RATE_HZ,
     AudioOutputEvent,
     BackendErrorEvent,
@@ -30,12 +31,14 @@ from clea.surfaces.voice.backends.base import (
     VoiceToolMediaPart,
     VoiceToolResponse,
     default_voice_tools,
+    live_voice_tools,
 )
 
 __all__ = [
     "AUDIO_CHANNELS",
     "AUDIO_SAMPLE_WIDTH_BYTES",
     "INPUT_AUDIO_SAMPLE_RATE_HZ",
+    "MAX_LIVE_VOICE_TOOLS",
     "OUTPUT_AUDIO_SAMPLE_RATE_HZ",
     "AudioOutputEvent",
     "BackendErrorEvent",
@@ -60,4 +63,5 @@ __all__ = [
     "VoiceToolMediaPart",
     "VoiceToolResponse",
     "default_voice_tools",
+    "live_voice_tools",
 ]

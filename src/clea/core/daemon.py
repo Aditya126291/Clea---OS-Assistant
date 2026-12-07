@@ -57,6 +57,7 @@ from clea.core.protocol import (
     EpisodicSessionHit,
     ErrorData,
     ErrorEvent,
+    McpServerItem,
     MemoryArchiveItem,
     MemoryBankFactItem,
     MemoryFactItem,
@@ -68,6 +69,8 @@ from clea.core.protocol import (
     ResponseFrame,
     ScreenCaptureTarget,
     SettingsGetResult,
+    TaskProgressData,
+    TaskProgressEvent,
     TaskStatusData,
     TaskStatusEvent,
     ToolCallFinishedData,
@@ -90,6 +93,8 @@ from clea.core.protocol import (
     parse_frame,
 )
 from clea.core.sessions import Session, SessionManager
+from clea.core.task_planner import TaskPlanner, resolve_planner_model
+from clea.mcp.host import McpClientHost
 from clea.memory.consolidation import ConsolidationManager
 from clea.memory.database import is_synthetic_episodic_session, normalize_fact_category
 from clea.memory.facts import FactBankReconciler
@@ -312,6 +317,10 @@ class CleaDaemon:
         extension_bridge: ExtensionBridge | None = None,
         extension_bridge_port: int | None = None,
         extension_bridge_token_file: Path | None = None,
+        mcp_host: McpClientHost | None = None,
+        mcp_config_path: Path | None = None,
+        task_planner: TaskPlanner | None = None,
+        planner_provider: LLMProvider | None = None,
     ) -> None:
         self.host = _validate_localhost(host)
         self.port = port
@@ -457,6 +466,29 @@ class CleaDaemon:
                     token_file=ext_token_path,
                     on_audit=lambda act, det: self._audit_log(act, **det),
                 )
+        self.mcp_host: McpClientHost = mcp_host or McpClientHost(
+            config_path=mcp_config_path,
+            data_dir=data_base_dir,
+            audit_logger=self.agent.registry._audit,
+        )
+        resolved_planner_provider: LLMProvider | None = planner_provider
+        if resolved_planner_provider is None:
+            if type(self.agent.provider) is not GeminiProvider:
+                # Reuse injected/mocked provider or subclass in tests/custom deployments
+                resolved_planner_provider = self.agent.provider
+            else:
+                planner_model = resolve_planner_model()
+                agent_model = getattr(self.agent.provider, "model", None)
+                if agent_model is None or planner_model == agent_model:
+                    resolved_planner_provider = self.agent.provider
+        self.task_planner: TaskPlanner = task_planner or TaskPlanner(
+            registry=self.agent.registry,
+            mcp_host=self.mcp_host,
+            provider=resolved_planner_provider,
+            on_progress=self._emit_task_progress,
+            on_cancel_inflight=self._cancel_inflight_from_planner,
+            audit_logger=self.agent.registry._audit,
+        )
 
     def _on_housekeeping_tick(self) -> None:
         """Periodic housekeeping tick called by background monitor loop."""
@@ -587,6 +619,10 @@ class CleaDaemon:
                         self.extension_bridge.port,
                         exc,
                     )
+            try:
+                await self.mcp_host.start()
+            except Exception as exc:
+                logger.warning("MCP client host startup failed (%s); continuing without MCP.", exc)
         except Exception:
             if self._server is not None:
                 self._server.close()
@@ -621,6 +657,10 @@ class CleaDaemon:
 
     async def stop(self) -> None:
         """Gracefully close the WebSocket server and remove the token and lock files."""
+        with contextlib.suppress(Exception):
+            await self.task_planner.cancel_all(reason="daemon_shutdown")
+        with contextlib.suppress(Exception):
+            await self.mcp_host.stop()
         with contextlib.suppress(Exception):
             await self.timer_manager.stop()
         if get_default_timer_manager() is self.timer_manager:
@@ -1137,6 +1177,13 @@ class CleaDaemon:
                         self._spawn_os_rpc_task(conn, frame)
                         continue
 
+                    if frame.method == "task.run":
+                        self._spawn_background_task(
+                            self._dispatch_request_safe(conn, frame),
+                            name=f"task-run-{frame.id}",
+                        )
+                        continue
+
                     try:
                         await self._dispatch_request(conn, frame)
                     except ConnectionClosed:
@@ -1517,6 +1564,112 @@ class CleaDaemon:
             ws,
             req,
             model_cls(ok=True, cancelled=True, cancelled_count=count),
+        )
+
+    async def _dispatch_request_safe(self, conn: _Connection, req: Any) -> None:
+        """Run a detached request handler and send an error frame on unhandled exception."""
+        try:
+            await self._dispatch_request(conn, req)
+        except ConnectionClosed:
+            return
+        except Exception as exc:
+            logger.exception(
+                "Unhandled error dispatching async request %s: %s",
+                getattr(req, "method", "<unknown>"),
+                exc,
+            )
+            with contextlib.suppress(Exception):
+                await self._respond(
+                    conn.ws,
+                    req,
+                    error=str(exc).strip() or type(exc).__name__,
+                )
+
+    async def _emit_task_progress(self, progress: TaskProgressData) -> None:
+        """Broadcast compact TaskPlanner progress notifications to connected UI surfaces."""
+        with contextlib.suppress(Exception):
+            await self._broadcast(TaskProgressEvent(data=progress))
+
+    async def _cancel_inflight_from_planner(self, reason: str) -> None:
+        """Abort any active OS input actions when TaskPlanner cancels a task."""
+        ev_count = cancel_inflight_os_actions()
+        tasks_to_cancel: list[asyncio.Task[Any]] = []
+        for task in list(self._os_inflight_tasks):
+            if task.done():
+                self._os_inflight_tasks.discard(task)
+                continue
+            ev = getattr(task, "_clea_cancel_ev", None)
+            if isinstance(ev, threading.Event):
+                ev.set()
+            self._os_inflight_tasks.discard(task)
+            tasks_to_cancel.append(task)
+        for task in tasks_to_cancel:
+            task.cancel()
+        self._audit_log(
+            "os_cancel_inflight",
+            reason=reason,
+            cancelled_count=max(ev_count, len(tasks_to_cancel)),
+            source="task_planner",
+        )
+
+    async def _handle_task_run(self, conn: _Connection, req: Any) -> None:
+        ws = conn.ws
+        p = req.params
+        result = await self.task_planner.run_task(
+            p.goal,
+            task_id=p.task_id,
+            max_steps=p.max_steps,
+        )
+        self._audit_log(
+            "task_run",
+            task_id=result.task_id,
+            status=result.status,
+            goal_verified=result.goal_verified,
+            verification_scope=result.verification_scope,
+            steps_taken=result.steps_taken,
+            used_tiers=result.used_tiers,
+            abort_reason=result.abort_reason,
+        )
+        await self._respond(ws, req, result)
+
+    async def _handle_task_steer(self, conn: _Connection, req: Any) -> None:
+        ws = conn.ws
+        p = req.params
+        out = await self.task_planner.steer(p.task_id, p.instruction)
+        self._audit_log(
+            "task_steer",
+            task_id=p.task_id,
+            accepted=out.get("accepted"),
+        )
+        model_cls = METHOD_RESULTS["task.steer"]
+        await self._respond(ws, req, model_cls.model_validate(out))
+
+    async def _handle_task_cancel(self, conn: _Connection, req: Any) -> None:
+        ws = conn.ws
+        p = req.params
+        out = await self.task_planner.cancel(p.task_id, reason=p.reason)
+        self._audit_log(
+            "task_cancel",
+            task_id=p.task_id,
+            cancelled=out.get("cancelled"),
+            reason=p.reason,
+        )
+        model_cls = METHOD_RESULTS["task.cancel"]
+        await self._respond(ws, req, model_cls.model_validate(out))
+
+    async def _handle_mcp_list_servers(self, conn: _Connection, req: Any) -> None:
+        ws = conn.ws
+        raw_servers = self.mcp_host.list_servers()
+        items = [McpServerItem.model_validate(s) for s in raw_servers]
+        model_cls = METHOD_RESULTS["mcp.list_servers"]
+        await self._respond(
+            ws,
+            req,
+            model_cls(
+                ok=True,
+                servers=items,
+                total_tools=len(self.mcp_host.list_tools()),
+            ),
         )
 
     async def _dispatch_request(self, conn: _Connection, req: Any) -> None:
@@ -2557,6 +2710,14 @@ class CleaDaemon:
             await self._handle_os_cancel_inflight(conn, req)
         elif method == "workspace.git_inspect":
             await self._handle_workspace_git_inspect(conn, req)
+        elif method == "task.run":
+            await self._handle_task_run(conn, req)
+        elif method == "task.steer":
+            await self._handle_task_steer(conn, req)
+        elif method == "task.cancel":
+            await self._handle_task_cancel(conn, req)
+        elif method == "mcp.list_servers":
+            await self._handle_mcp_list_servers(conn, req)
 
     async def _perform_conversation_delete(
         self,
@@ -4534,7 +4695,8 @@ class CleaDaemon:
 
     async def _handle_os_ui_snapshot(self, conn: _Connection, req: Any) -> None:
         ws = conn.ws
-        include_ocr = bool(getattr(req.params, "include_ocr", False))
+        raw_include_ocr = getattr(req.params, "include_ocr", None)
+        include_ocr = None if raw_include_ocr is None else bool(raw_include_ocr)
         try:
             snap_kwargs: dict[str, Any] = {}
             try:
@@ -5803,6 +5965,10 @@ def build_daemon(
     focus_backend: FocusPreconditionBackend | None = None,
     media_backend: MediaVerificationBackend | None = None,
     action_verifier: ActionVerifier | None = None,
+    mcp_host: McpClientHost | None = None,
+    mcp_config_path: Path | None = None,
+    task_planner: TaskPlanner | None = None,
+    planner_provider: LLMProvider | None = None,
 ) -> CleaDaemon:
     """Assemble a CleaDaemon wired with default memory, tools, and Gemini provider."""
     resolved_memory = memory or MemoryStore()
@@ -5882,6 +6048,10 @@ def build_daemon(
         focus_backend=focus_backend,
         media_backend=media_backend,
         action_verifier=action_verifier,
+        mcp_host=mcp_host,
+        mcp_config_path=mcp_config_path,
+        task_planner=task_planner,
+        planner_provider=planner_provider,
     )
 
 

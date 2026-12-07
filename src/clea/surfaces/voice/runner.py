@@ -107,6 +107,12 @@ from clea.core.protocol import (
     OsWriteClipboardParams,
     OsWriteClipboardRequest,
     ResponseFrame,
+    TaskCancelParams,
+    TaskCancelRequest,
+    TaskRunParams,
+    TaskRunRequest,
+    TaskSteerParams,
+    TaskSteerRequest,
     TranscriptData,
     TranscriptEvent,
     TranscriptsGetParams,
@@ -161,6 +167,7 @@ from clea.surfaces.voice.backends.base import (
     VoiceSessionConfig,
     VoiceToolMediaPart,
     VoiceToolResponse,
+    live_voice_tools,
 )
 from clea.surfaces.voice.backends.gemini_live import GeminiLiveBackend
 from clea.surfaces.voice.config import (
@@ -534,6 +541,11 @@ class VoiceRunner:
         self._call_id_to_name: dict[str, str] = {}
         self._server_cancelled_call_ids: set[str] = set()
         self._barge_in_responded_call_ids: set[str] = set()
+        self._active_desktop_task_id: str | None = None
+        self._call_id_to_desktop_task_id: dict[str, str] = {}
+        self._last_assistant_final_norm: str = ""
+        self._last_assistant_final_epoch: int = -1
+        self._suppress_duplicate_audio_epoch: int = -1
         self._audio_health_task: asyncio.Task[None] | None = None
         self._audio_health_poll_interval: float = 3.0
         self._input_warmup_timeout: float = 1.5
@@ -1495,8 +1507,14 @@ class VoiceRunner:
             context_ms = (time.monotonic() - call_start_t0) * 1000.0
 
             # 4. Create backend and connect with latency measurement
+            self._active_desktop_task_id = None
+            self._call_id_to_desktop_task_id.clear()
+            self._last_assistant_final_norm = ""
+            self._last_assistant_final_epoch = -1
+            self._suppress_duplicate_audio_epoch = -1
             session_cfg = VoiceSessionConfig(
                 system_instruction=system_instruction,
+                tools=live_voice_tools(),
                 enable_web_search=self.config.enable_web_search,
                 media_resolution=self.config.media_resolution,
                 reconnect_limit=self.config.reconnect_limit,
@@ -2033,6 +2051,8 @@ class VoiceRunner:
                     print(f"[AUDIO-DEBUG] RECV server message: {evt_type} {desc}", flush=True)
 
                 if isinstance(event, AudioOutputEvent):
+                    if self._suppress_duplicate_audio_epoch == self._turn_epoch:
+                        continue
                     if self._first_audio_latency_ms is None:
                         self._first_audio_latency_ms = (
                             time.monotonic() - self._call_start_time
@@ -2045,6 +2065,9 @@ class VoiceRunner:
                     # in-flight tool tasks + daemon actions without wedging Gemini Live.
                     logger.debug("Barge-in: flushing audio buffer and cancelling inflight tools.")
                     self._turn_epoch += 1
+                    self._suppress_duplicate_audio_epoch = -1
+                    self._last_assistant_final_norm = ""
+                    self._last_assistant_final_epoch = -1
                     if self._audio_manager is not None:
                         self._audio_manager.stop_output()
                     await self._cancel_inflight_tools_on_barge_in(backend)
@@ -2054,16 +2077,54 @@ class VoiceRunner:
                     await self._handle_turn_complete()
                     if self._transcript_history:
                         self._transcript_history[-1]["final"] = True
+                        if self._transcript_history[-1].get("role") == "assistant":
+                            final_norm = self._normalize_confirmation_text(
+                                str(self._transcript_history[-1].get("text") or "")
+                            )
+                            if final_norm:
+                                self._last_assistant_final_norm = final_norm
+                                self._last_assistant_final_epoch = self._turn_epoch
+                    self._suppress_duplicate_audio_epoch = -1
                     self._set_voice_state("listening")
                 elif isinstance(event, TranscriptOutputEvent):
                     if event.role == "user":
                         self._last_user_speech_time = time.monotonic()
+                        if event.text.strip():
+                            self._last_assistant_final_norm = ""
+                            self._last_assistant_final_epoch = -1
+                            self._suppress_duplicate_audio_epoch = -1
                         # Never wipe circuit breaker or target HWND mid-utterance on streaming
                         # user transcript chunks; only reset per-turn launch dedup on final text.
                         if event.final:
                             self._turn_launched_targets.clear()
                     ts_iso = datetime.now().astimezone().isoformat()
                     norm_evt_text = event.text.strip()
+                    norm_conf = self._normalize_confirmation_text(norm_evt_text)
+                    # Suppress duplicate consecutive assistant confirmation utterances /
+                    # self-echo re-triggers on the same turn epoch or without an intervening
+                    # user utterance.
+                    if (
+                        event.role == "assistant"
+                        and norm_conf
+                        and self._last_assistant_final_norm
+                        and norm_conf == self._last_assistant_final_norm
+                        and (
+                            self._last_assistant_final_epoch == self._turn_epoch
+                            or (
+                                self._transcript_history
+                                and self._transcript_history[-1].get("role") == "assistant"
+                                and bool(self._transcript_history[-1].get("final"))
+                            )
+                        )
+                    ):
+                        logger.debug(
+                            "Suppressing duplicate assistant confirmation utterance on epoch=%d.",
+                            self._turn_epoch,
+                        )
+                        self._suppress_duplicate_audio_epoch = self._turn_epoch
+                        if self._audio_manager is not None:
+                            self._audio_manager.stop_output()
+                        continue
                     if (
                         event.role == "assistant"
                         and norm_evt_text
@@ -2077,6 +2138,9 @@ class VoiceRunner:
                             continue
                         prev_entry["final"] = bool(event.final)
                         prev_entry["timestamp"] = ts_iso
+                        if event.final and norm_conf:
+                            self._last_assistant_final_norm = norm_conf
+                            self._last_assistant_final_epoch = self._turn_epoch
                     else:
                         self._transcript_history.append(
                             {
@@ -2086,6 +2150,9 @@ class VoiceRunner:
                                 "timestamp": ts_iso,
                             }
                         )
+                        if event.role == "assistant" and event.final and norm_conf:
+                            self._last_assistant_final_norm = norm_conf
+                            self._last_assistant_final_epoch = self._turn_epoch
                     self._emit_event(
                         TranscriptEvent(
                             data=TranscriptData(
@@ -2118,9 +2185,15 @@ class VoiceRunner:
                 elif isinstance(event, ToolCallCancellationEvent):
                     cancelled_any = False
                     tasks_to_cancel: set[asyncio.Task[Any]] = set()
+                    desktop_tasks_to_cancel: set[str] = set()
                     for cid in event.call_ids:
                         if cid:
                             self._server_cancelled_call_ids.add(cid)
+                        dtid = self._call_id_to_desktop_task_id.pop(cid, None)
+                        if dtid:
+                            desktop_tasks_to_cancel.add(dtid)
+                            if self._active_desktop_task_id == dtid:
+                                self._active_desktop_task_id = None
                         entry = self._call_id_to_task.pop(cid, None)
                         self._call_id_to_name.pop(cid, None)
                         if entry is not None:
@@ -2138,6 +2211,8 @@ class VoiceRunner:
                             cancelled_any = True
                     for task in tasks_to_cancel:
                         task.cancel()
+                    for dtid in desktop_tasks_to_cancel:
+                        self._fire_cancel_desktop_task(dtid, reason="user_barge_in")
                     if cancelled_any or event.call_ids:
                         self._fire_cancel_inflight(reason="user_barge_in")
                     if self._state == "thinking" and (
@@ -2245,6 +2320,41 @@ class VoiceRunner:
             current_dhash=cur_dhash,
         )
 
+    @staticmethod
+    def _normalize_confirmation_text(text: str) -> str:
+        """Normalize assistant utterance text for duplicate-confirmation suppression."""
+        cleaned = " ".join(text.strip().lower().split())
+        return cleaned.rstrip(".!?…")
+
+    def _fire_cancel_desktop_task(
+        self,
+        task_id: str,
+        *,
+        reason: str = "user_barge_in",
+    ) -> None:
+        """Fire out-of-band ``task.cancel`` to CleaDaemon without blocking the event loop."""
+        if not task_id:
+            return
+        has_custom_rpc = "_rpc" in self.__dict__
+        ws = self._daemon_ws
+        if not has_custom_rpc and ws is None:
+            return
+
+        req = TaskCancelRequest(params=TaskCancelParams(task_id=task_id, reason=reason))
+
+        async def _send_task_cancel() -> None:
+            with contextlib.suppress(Exception):
+                if has_custom_rpc:
+                    await self._rpc(req, timeout=1.5)
+                elif self._daemon_ws is not None and self._daemon_listener_active:
+                    await self._request_daemon(req, timeout=1.5)
+                elif self._daemon_ws is not None:
+                    await self._daemon_ws.send(req.model_dump_json())
+
+        self._spawn_daemon_callback_task(
+            _send_task_cancel(), name=f"task-cancel-{task_id[:8]}"
+        )
+
     def _fire_cancel_inflight(self, *, reason: str = "user_barge_in") -> None:
         """Fire out-of-band ``os.cancel_inflight`` to the daemon without blocking the event loop."""
         has_custom_rpc = "_rpc" in self.__dict__
@@ -2304,6 +2414,7 @@ class VoiceRunner:
 
         current_epoch = self._turn_epoch
         tasks_to_cancel: set[asyncio.Task[Any]] = set()
+        desktop_tasks_to_cancel: set[str] = set()
         fast_responses: list[VoiceToolResponse] = []
         had_inflight = self._active_tool_calls > 0 or bool(self._call_id_to_task)
 
@@ -2313,6 +2424,11 @@ class VoiceRunner:
                 continue
             self._call_id_to_task.pop(cid, None)
             tool_name = self._call_id_to_name.pop(cid, "tool")
+            dtid = self._call_id_to_desktop_task_id.pop(cid, None)
+            if dtid:
+                desktop_tasks_to_cancel.add(dtid)
+                if self._active_desktop_task_id == dtid:
+                    self._active_desktop_task_id = None
             if rpc_id is not None:
                 rpc_fut = self._pending_tasks.pop(rpc_id, None)
                 if rpc_fut is not None and not rpc_fut.done():
@@ -2338,6 +2454,10 @@ class VoiceRunner:
                     )
                 )
 
+        if self._active_desktop_task_id and had_inflight:
+            desktop_tasks_to_cancel.add(self._active_desktop_task_id)
+            self._active_desktop_task_id = None
+
         for task in list(self._active_tool_tasks):
             if not task.done() and getattr(task, "_clea_turn_epoch", -1) < current_epoch:
                 tasks_to_cancel.add(task)
@@ -2345,7 +2465,10 @@ class VoiceRunner:
         for task in tasks_to_cancel:
             task.cancel()
 
-        if had_inflight or tasks_to_cancel or fast_responses:
+        for dtid in desktop_tasks_to_cancel:
+            self._fire_cancel_desktop_task(dtid, reason="user_barge_in")
+
+        if had_inflight or tasks_to_cancel or fast_responses or desktop_tasks_to_cancel:
             self._fire_cancel_inflight(reason="user_barge_in")
 
         if fast_responses:
@@ -2413,8 +2536,20 @@ class VoiceRunner:
             self._tool_exec_lock = asyncio.Lock()
         lock = self._tool_exec_lock
         batch_epoch = self._turn_epoch
+        is_control_only = all(
+            ev.name in {"steer_desktop_task", "cancel_desktop_task"} for ev in batch
+        )
 
         async def _runner() -> None:
+            if is_control_only:
+                if (
+                    self._call_state != "active"
+                    or self._active_backend is not backend
+                    or batch_epoch < self._turn_epoch
+                ):
+                    return
+                await self._execute_tool_call_batch(batch, backend, turn_epoch=batch_epoch)
+                return
             async with lock:
                 if (
                     self._call_state != "active"
@@ -2813,6 +2948,191 @@ class VoiceRunner:
             )
             await backend.send_tool_responses([resp])
             await self.end_call(reason=reason)
+            return
+
+        # 2a. Grounded TaskPlanner delegation tools (run/steer/cancel_desktop_task)
+        if event.name == "run_desktop_task":
+            goal = str(event.arguments.get("goal") or "").strip()
+            if not goal:
+                await backend.send_tool_responses(
+                    [
+                        VoiceToolResponse(
+                            call_id=event.call_id,
+                            name=event.name,
+                            response={
+                                "ok": False,
+                                "goal_verified": False,
+                                "error": "goal must not be empty.",
+                            },
+                            is_error=True,
+                            scheduling="when_idle",
+                        )
+                    ]
+                )
+                return
+            raw_max = event.arguments.get("max_steps", 12)
+            max_steps = 12
+            if not isinstance(raw_max, bool):
+                with contextlib.suppress(TypeError, ValueError):
+                    max_steps = max(1, min(20, int(raw_max)))
+            task_id = new_id()
+            self._active_desktop_task_id = task_id
+            if event.call_id:
+                self._call_id_to_desktop_task_id[event.call_id] = task_id
+            req = TaskRunRequest(
+                params=TaskRunParams(
+                    goal=goal,
+                    task_id=task_id,
+                    call_id=self._call_id,
+                    max_steps=max_steps,
+                )
+            )
+            try:
+                res = await self._rpc(req, timeout=120.0)
+                compact = {
+                    "ok": bool(res.get("ok", False)),
+                    "task_id": str(res.get("task_id") or task_id),
+                    "status": str(
+                        res.get("status") or ("succeeded" if res.get("ok") else "failed")
+                    ),
+                    "goal_verified": bool(res.get("goal_verified", False)),
+                    "verification_scope": str(res.get("verification_scope") or "dispatch_only"),
+                    "summary": str(res.get("summary") or ""),
+                    "steps_taken": int(res.get("steps_taken") or 0),
+                    "used_tiers": list(res.get("used_tiers") or []),
+                }
+                if res.get("abort_reason"):
+                    compact["abort_reason"] = str(res["abort_reason"])
+                if res.get("error"):
+                    compact["error"] = str(res["error"])
+                tool_resp = VoiceToolResponse(
+                    call_id=event.call_id,
+                    name=event.name,
+                    response=compact,
+                    is_error=False,
+                    scheduling="when_idle",
+                )
+            except asyncio.CancelledError:
+                self._fire_cancel_desktop_task(task_id, reason="user_barge_in")
+                raise
+            except Exception as exc:
+                tool_resp = VoiceToolResponse(
+                    call_id=event.call_id,
+                    name=event.name,
+                    response={
+                        "ok": False,
+                        "task_id": task_id,
+                        "status": "failed",
+                        "goal_verified": False,
+                        "error": str(exc) or type(exc).__name__,
+                    },
+                    is_error=True,
+                    scheduling="when_idle",
+                )
+            finally:
+                if event.call_id:
+                    self._call_id_to_desktop_task_id.pop(event.call_id, None)
+                if self._active_desktop_task_id == task_id:
+                    self._active_desktop_task_id = None
+            await backend.send_tool_responses([tool_resp])
+            return
+
+        if event.name == "steer_desktop_task":
+            instruction = str(event.arguments.get("instruction") or "").strip()
+            target_tid = str(
+                event.arguments.get("task_id") or self._active_desktop_task_id or ""
+            ).strip()
+            if not instruction or not target_tid:
+                await backend.send_tool_responses(
+                    [
+                        VoiceToolResponse(
+                            call_id=event.call_id,
+                            name=event.name,
+                            response={
+                                "ok": False,
+                                "accepted": False,
+                                "error": (
+                                    "No active desktop task to steer."
+                                    if not target_tid
+                                    else "instruction must not be empty."
+                                ),
+                            },
+                            is_error=True,
+                            scheduling="when_idle",
+                        )
+                    ]
+                )
+                return
+            req = TaskSteerRequest(
+                params=TaskSteerParams(task_id=target_tid, instruction=instruction)
+            )
+            try:
+                res = await self._rpc(req, timeout=5.0)
+                tool_resp = VoiceToolResponse(
+                    call_id=event.call_id,
+                    name=event.name,
+                    response=dict(res),
+                    is_error=not bool(res.get("ok", True)),
+                    scheduling="silent",
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                tool_resp = VoiceToolResponse(
+                    call_id=event.call_id,
+                    name=event.name,
+                    response={"ok": False, "accepted": False, "error": str(exc)},
+                    is_error=True,
+                    scheduling="when_idle",
+                )
+            await backend.send_tool_responses([tool_resp])
+            return
+
+        if event.name == "cancel_desktop_task":
+            target_tid = str(
+                event.arguments.get("task_id") or self._active_desktop_task_id or ""
+            ).strip()
+            reason = str(event.arguments.get("reason") or "user_cancelled").strip()
+            if not target_tid:
+                await backend.send_tool_responses(
+                    [
+                        VoiceToolResponse(
+                            call_id=event.call_id,
+                            name=event.name,
+                            response={
+                                "ok": False,
+                                "cancelled": False,
+                                "message": "No active desktop task is running.",
+                            },
+                            is_error=False,
+                            scheduling="when_idle",
+                        )
+                    ]
+                )
+                return
+            req = TaskCancelRequest(params=TaskCancelParams(task_id=target_tid, reason=reason))
+            try:
+                res = await self._rpc(req, timeout=5.0)
+                if self._active_desktop_task_id == target_tid:
+                    self._active_desktop_task_id = None
+                tool_resp = VoiceToolResponse(
+                    call_id=event.call_id,
+                    name=event.name,
+                    response=dict(res),
+                    is_error=False,
+                    scheduling="when_idle",
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                tool_resp = VoiceToolResponse(
+                    call_id=event.call_id,
+                    name=event.name,
+                    response={"ok": False, "cancelled": False, "error": str(exc)},
+                    is_error=True,
+                    scheduling="when_idle",
+                )
+            await backend.send_tool_responses([tool_resp])
             return
 
         # 2. delegate_task tool

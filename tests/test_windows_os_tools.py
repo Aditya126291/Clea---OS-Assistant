@@ -3269,11 +3269,11 @@ def test_ui_batch_stop_on_error_handling() -> None:
 
 
 def test_ui_batch_validates_step_constraints() -> None:
-    with pytest.raises(ValueError, match="between 1 and 20 step operations"):
+    with pytest.raises(ValueError, match="between 1 and 6 step operations"):
         ui_batch([])
 
-    with pytest.raises(ValueError, match="between 1 and 20 step operations"):
-        ui_batch([{"op": "wait"}] * 21)
+    with pytest.raises(ValueError, match="between 1 and 6 step operations"):
+        ui_batch([{"op": "wait"}] * 7)
 
     with pytest.raises(ValueError, match="Unsupported batch op 'teleport'"):
         ui_batch([{"op": "teleport"}])
