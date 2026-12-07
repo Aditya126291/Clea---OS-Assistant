@@ -3,6 +3,7 @@ import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Button } from "@/components/ui/button";
 import { ApprovalCard } from "@/features/approvals/ApprovalCard";
 import { MarkdownContent } from "@/features/chat/MarkdownContent";
+import { ToolCallCard } from "@/features/chat/ToolCallCard";
 import { useCleaStore } from "@/protocol/store";
 
 function StreamingIndicator() {
@@ -119,6 +120,13 @@ export function QuickAskWindow() {
 
         {latestAssistant && (
           <div className="mt-2.5 max-h-64 space-y-2 overflow-y-auto border-t border-[var(--glass-border)] pt-2.5">
+            {latestAssistant.toolCalls.length > 0 && (
+              <div data-testid="quick-ask-tool-calls" className="space-y-1.5">
+                {latestAssistant.toolCalls.map((call) => (
+                  <ToolCallCard key={call.callId} call={call} />
+                ))}
+              </div>
+            )}
             {latestAssistant.approvals.map((approval) => (
               <ApprovalCard
                 key={approval.approvalId}

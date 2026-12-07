@@ -4040,6 +4040,8 @@ def open_url(
                         routed["target_id"] = nav.get("target_id")
                         routed["is_pwa"] = bool(nav.get("is_pwa", True))
                         routed["cdp_used"] = True
+                        if nav.get("transport") in {"mv3_extension", "cdp"}:
+                            routed["transport"] = nav["transport"]
                         routed["before_url"] = nav.get("before_url")
                         routed["after_url"] = nav.get("after_url")
                         if isinstance(nav.get("state_diff"), dict):
@@ -4152,6 +4154,8 @@ def open_url(
                         routed_cdp["target_id"] = nav_existing.get("target_id")
                         routed_cdp["is_pwa"] = bool(nav_existing.get("is_pwa", True))
                         routed_cdp["cdp_used"] = True
+                        if nav_existing.get("transport") in {"mv3_extension", "cdp"}:
+                            routed_cdp["transport"] = nav_existing["transport"]
                         routed_cdp["before_url"] = nav_existing.get("before_url")
                         routed_cdp["after_url"] = nav_existing.get("after_url")
                         if isinstance(nav_existing.get("state_diff"), dict):
@@ -4223,6 +4227,8 @@ def open_url(
                             routed_l3["target_id"] = nav.get("target_id")
                             routed_l3["is_pwa"] = bool(nav.get("is_pwa", True))
                             routed_l3["cdp_used"] = True
+                            if nav.get("transport") in {"mv3_extension", "cdp"}:
+                                routed_l3["transport"] = nav["transport"]
                             routed_l3["guidance"] = _CDP_PWA_NAVIGATED_GUIDANCE
                             routed_l3["message"] = (
                                 f"Launched and navigated installed PWA '{routed_l3['app_name']}' "
@@ -4293,6 +4299,59 @@ def open_url(
                     f"isolated desktop '{non_default}' instead of 'WinSta0\\Default'."
                 ),
             }
+        if (
+            effective_cdp_bridge is not None
+            and getattr(effective_cdp_bridge, "extension_connected", False)
+            and hasattr(effective_cdp_bridge, "open_or_focus_url_sync")
+        ):
+            nav = effective_cdp_bridge.open_or_focus_url_sync(
+                target_url,
+                prefer_pwa=False,
+                create_if_missing=True,
+                focus_window=True,
+            )
+            if isinstance(nav, dict) and nav.get("ok"):
+                if allow_live_win32:
+                    u32_b = _get_u32_optional()
+                    existing_browser = _find_existing_browser_window(
+                        _enumerate_current_windows(),
+                        browser_name=None,
+                        url_tokens=url_tokens,
+                        user32=u32_b,
+                    )
+                    if existing_browser is not None:
+                        reused_browser_hwnd = (
+                            _resolve_root_window_hwnd(int(existing_browser.hwnd), u32_b)
+                            if u32_b is not None
+                            else int(existing_browser.hwnd)
+                        )
+                        reused_browser_title = existing_browser.title
+                        if u32_b is not None:
+                            _focus_window_hwnd(u32_b, reused_browser_hwnd, kernel32=kernel32)
+                ext_result: dict[str, Any] = {
+                    "ok": True,
+                    "success": True,
+                    "url": str(nav.get("url") or target_url),
+                    "title": str(nav.get("title") or ""),
+                    "browser": "default",
+                    "status": "navigated",
+                    "launched_app": False,
+                    "routed_to_installed_app": False,
+                    "reused_browser_window": True,
+                    "hwnd": reused_browser_hwnd,
+                    "window_hwnd": reused_browser_hwnd,
+                    "window_title": str(nav.get("title") or "") or reused_browser_title,
+                    "target_id": nav.get("target_id"),
+                    "is_pwa": bool(nav.get("is_pwa", False)),
+                    "cdp_used": True,
+                    "transport": nav.get("transport") or "mv3_extension",
+                    "before_url": nav.get("before_url"),
+                    "after_url": nav.get("after_url"),
+                    "normalized_target": norm_target,
+                }
+                if isinstance(nav.get("state_diff"), dict):
+                    ext_result["state_diff"] = nav["state_diff"]
+                return ext_result
         if allow_live_win32:
             u32_b = _get_u32_optional()
             existing_browser = _find_existing_browser_window(
@@ -4388,6 +4447,7 @@ def open_url(
                 "target_id": nav.get("target_id"),
                 "is_pwa": bool(nav.get("is_pwa", False)),
                 "cdp_used": True,
+                "transport": nav.get("transport"),
                 "before_url": nav.get("before_url"),
                 "after_url": nav.get("after_url"),
                 "normalized_target": norm_target,
@@ -7079,9 +7139,10 @@ def track_cancellable_os_action(
 
 
 def cancel_inflight_os_actions() -> int:
-    """Signal all registered in-flight OS input cancellation events and return count."""
+    """Signal and evict all registered in-flight OS input cancellation events, returning count."""
     with _ACTIVE_CANCEL_LOCK:
         events = list(_ACTIVE_CANCEL_EVENTS)
+        _ACTIVE_CANCEL_EVENTS.clear()
     for ev in events:
         ev.set()
     return len(events)
@@ -7532,14 +7593,23 @@ def ui_snapshot(
     if _target_hwnd is not None and _target_hwnd > 0:
         hwnd = int(_target_hwnd)
     else:
-        hwnd = _resolve_target_hwnd_optional(
-            cleaned_app,
-            powershell_runner=powershell_runner,
-            user32=user32,
-            kernel32=kernel32,
-            window_enumerator=window_enumerator,
-            focus_if_app_name=True,
-        )
+        try:
+            hwnd = _resolve_target_hwnd_optional(
+                cleaned_app,
+                powershell_runner=powershell_runner,
+                user32=user32,
+                kernel32=kernel32,
+                window_enumerator=window_enumerator,
+                focus_if_app_name=True,
+            )
+        except ValueError:
+            _ext_bridge_check = cdp_bridge or get_default_cdp_bridge()
+            if is_chromium_app_name(cleaned_app) and getattr(
+                _ext_bridge_check, "extension_connected", False
+            ):
+                hwnd = 0
+            else:
+                raise
 
     # Chromium UIA Guard: NEVER run UIA (COM or PowerShell) against chrome/msedge/brave.
     # Always delegate to the CDP bridge or return a fast (<200ms) structured fallback.
@@ -7553,8 +7623,20 @@ def ui_snapshot(
     )
     if is_chromium_process(proc_name) or is_chromium_app_name(cleaned_app):
         bridge = cdp_bridge or get_default_cdp_bridge()
-        eff_title_hint = target_title or (
-            None if is_chromium_app_name(cleaned_app) else cleaned_app
+        # When caller passes no specific title (app_name=None or a generic browser name like
+        # "chrome") on a non-PWA browser window and MV3 extension is connected, let the extension
+        # resolve the active / most-recently-navigated tab rather than biasing toward an arbitrary
+        # or momentarily stale Win32 Chrome window title (such as "New Tab").
+        eff_title_hint = (
+            None
+            if (
+                getattr(bridge, "extension_connected", False)
+                and not is_pwa_hint
+                and (cleaned_app is None or is_chromium_app_name(cleaned_app))
+            )
+            else (
+                target_title or (None if is_chromium_app_name(cleaned_app) else cleaned_app)
+            )
         )
         cdp_res = bridge.snapshot_sync(
             max_elements=min(clamped_max, 60),
@@ -8968,14 +9050,23 @@ def inspect_ui_elements(
     if cleaned_app == "":
         raise ValueError("app_name must not be empty when provided.")
 
-    hwnd = _resolve_target_hwnd_optional(
-        cleaned_app,
-        powershell_runner=powershell_runner,
-        user32=user32,
-        kernel32=kernel32,
-        window_enumerator=window_enumerator,
-        focus_if_app_name=True,
-    )
+    try:
+        hwnd = _resolve_target_hwnd_optional(
+            cleaned_app,
+            powershell_runner=powershell_runner,
+            user32=user32,
+            kernel32=kernel32,
+            window_enumerator=window_enumerator,
+            focus_if_app_name=True,
+        )
+    except ValueError:
+        _ext_bridge_check = cdp_bridge or get_default_cdp_bridge()
+        if is_chromium_app_name(cleaned_app) and getattr(
+            _ext_bridge_check, "extension_connected", False
+        ):
+            hwnd = 0
+        else:
+            raise
 
     proc_name, target_title, is_pwa_hint = _resolve_target_process_info(
         hwnd=hwnd,
@@ -8987,8 +9078,16 @@ def inspect_ui_elements(
     )
     if is_chromium_process(proc_name) or is_chromium_app_name(cleaned_app):
         bridge = cdp_bridge or get_default_cdp_bridge()
-        eff_title_hint = target_title or (
-            None if is_chromium_app_name(cleaned_app) else cleaned_app
+        eff_title_hint = (
+            None
+            if (
+                getattr(bridge, "extension_connected", False)
+                and not is_pwa_hint
+                and (cleaned_app is None or is_chromium_app_name(cleaned_app))
+            )
+            else (
+                target_title or (None if is_chromium_app_name(cleaned_app) else cleaned_app)
+            )
         )
         cdp_res = bridge.snapshot_sync(
             max_elements=min(clamped_max, 60),
@@ -8999,7 +9098,7 @@ def inspect_ui_elements(
             ),
         )
         if isinstance(cdp_res, dict) and cdp_res.get("ok"):
-            return {
+            out_insp: dict[str, Any] = {
                 "ok": True,
                 "source": "cdp",
                 "window_title": str(cdp_res.get("window_title") or cdp_res.get("title") or ""),
@@ -9018,6 +9117,9 @@ def inspect_ui_elements(
                     if isinstance(el, dict)
                 ],
             }
+            if cdp_res.get("transport") in {"mv3_extension", "cdp"}:
+                out_insp["transport"] = cdp_res["transport"]
+            return out_insp
         if isinstance(cdp_res, dict) and cdp_res.get("cdp_available") is True:
             out = dict(cdp_res)
             if not out.get("window_title"):
@@ -9543,9 +9645,12 @@ def gui_action(
         normalized_action = "press_keys"
         keys = resolved_keys
 
-    if normalized_action in {"click", "type"}:
+    if normalized_action == "type":
+        normalized_action = "type_text"
+
+    if normalized_action == "click":
         raise ValueError(
-            f"Action {normalized_action!r} requires a browser CDP ref (e.g. ref='b1')."
+            "Action 'click' requires a browser CDP ref (e.g. ref='b1')."
         )
 
     if normalized_action == "wait":
@@ -10398,6 +10503,24 @@ def ui_batch(
                 if (guard is not None and _action_runner_accepts_guard(action_runner))
                 else {}
             )
+            def _extract_batch_transport(
+                *,
+                after_snap: Any = None,
+                fallback_transport: str | None = None,
+            ) -> str | None:
+                for sr in step_results:
+                    t = sr.get("transport")
+                    if t in {"mv3_extension", "cdp"}:
+                        return str(t)
+                if fallback_transport in {"mv3_extension", "cdp"}:
+                    return str(fallback_transport)
+                if isinstance(after_snap, dict) and after_snap.get("transport") in {
+                    "mv3_extension",
+                    "cdp",
+                }:
+                    return str(after_snap["transport"])
+                return None
+
             for idx, s in enumerate(steps):
                 _check_cancelled(cancel_event)
                 s_dict = (
@@ -10405,6 +10528,7 @@ def ui_batch(
                 )
                 op = str(s_dict.get("op") or "").strip().lower()
                 trigger_nav = False
+                step_transport: str | None = None
 
                 if guard is not None:
                     step_label = str(s_dict.get("label") or f"step_{idx + 1}")
@@ -10434,6 +10558,11 @@ def ui_batch(
                             val,
                             **act_kwargs,
                         )
+                        if isinstance(act_res, dict) and act_res.get("transport") in {
+                            "mv3_extension",
+                            "cdp",
+                        }:
+                            step_transport = str(act_res["transport"])
                         if (
                             isinstance(act_res, dict)
                             and act_res.get("status") == "aborted_precondition"
@@ -10441,6 +10570,9 @@ def ui_batch(
                             abort_res = dict(act_res)
                             abort_res["steps_executed"] = len(step_results)
                             abort_res["step_results"] = step_results
+                            bt = _extract_batch_transport(fallback_transport=step_transport)
+                            if bt and not abort_res.get("transport"):
+                                abort_res["transport"] = bt
                             return abort_res
                         if isinstance(act_res, dict) and act_res.get("ok") is False:
                             raise RuntimeError(
@@ -10450,15 +10582,16 @@ def ui_batch(
                                     or f"Action {action!r} on {ref!r} failed"
                                 )
                             )
-                        step_results.append(
-                            {
-                                "step": idx,
-                                "op": "act",
-                                "ref": ref,
-                                "action": action,
-                                "status": "ok",
-                            }
-                        )
+                        act_entry: dict[str, Any] = {
+                            "step": idx,
+                            "op": "act",
+                            "ref": ref,
+                            "action": action,
+                            "status": "ok",
+                        }
+                        if step_transport is not None:
+                            act_entry["transport"] = step_transport
+                        step_results.append(act_entry)
                         if action in {"click", "double_click"}:
                             trigger_nav = True
 
@@ -10474,6 +10607,9 @@ def ui_batch(
                             abort_res = dict(step_res)
                             abort_res["steps_executed"] = len(step_results)
                             abort_res["step_results"] = step_results
+                            bt = _extract_batch_transport()
+                            if bt and not abort_res.get("transport"):
+                                abort_res["transport"] = bt
                             return abort_res
                         step_results.append(
                             {
@@ -10500,6 +10636,9 @@ def ui_batch(
                             abort_res = dict(step_res)
                             abort_res["steps_executed"] = len(step_results)
                             abort_res["step_results"] = step_results
+                            bt = _extract_batch_transport()
+                            if bt and not abort_res.get("transport"):
+                                abort_res["transport"] = bt
                             return abort_res
                         step_results.append(
                             {
@@ -10571,6 +10710,9 @@ def ui_batch(
                             abort_res = dict(step_res)
                             abort_res["steps_executed"] = len(step_results)
                             abort_res["step_results"] = step_results
+                            bt = _extract_batch_transport()
+                            if bt and not abort_res.get("transport"):
+                                abort_res["transport"] = bt
                             return abort_res
                         step_results.append(
                             {
@@ -10584,14 +10726,15 @@ def ui_batch(
                 except (PreconditionFailedError, ActionCancelledError):
                     raise
                 except Exception as exc:
-                    step_results.append(
-                        {
-                            "step": idx,
-                            "op": op,
-                            "status": "error",
-                            "error": str(exc),
-                        }
-                    )
+                    err_entry: dict[str, Any] = {
+                        "step": idx,
+                        "op": op,
+                        "status": "error",
+                        "error": str(exc),
+                    }
+                    if step_transport is not None:
+                        err_entry["transport"] = step_transport
+                    step_results.append(err_entry)
                     if stop_on_error:
                         status = "partial_error"
                         break
@@ -10616,9 +10759,14 @@ def ui_batch(
         abort = exc.to_abort_payload()
         abort["steps_executed"] = len(step_results)
         abort["step_results"] = step_results
+        for sr in step_results:
+            t = sr.get("transport")
+            if t in {"mv3_extension", "cdp"}:
+                abort["transport"] = str(t)
+                break
         return abort
     except ActionCancelledError as exc:
-        return {
+        cancel_out: dict[str, Any] = {
             "ok": False,
             "status": "cancelled",
             "cancelled": True,
@@ -10626,6 +10774,12 @@ def ui_batch(
             "steps_executed": len(step_results),
             "step_results": step_results,
         }
+        for sr in step_results:
+            t = sr.get("transport")
+            if t in {"mv3_extension", "cdp"}:
+                cancel_out["transport"] = str(t)
+                break
+        return cancel_out
 
     if status == "completed" and any(r.get("status") == "error" for r in step_results):
         status = "partial_error"
@@ -10646,7 +10800,20 @@ def ui_batch(
         set_ui_snapshot_state(after_snapshot)
     diff = compute_ui_diff(before_snapshot, after_snapshot)
 
-    return {
+    batch_transport: str | None = None
+    for sr in step_results:
+        t = sr.get("transport")
+        if t in {"mv3_extension", "cdp"}:
+            batch_transport = str(t)
+            break
+    if (
+        batch_transport is None
+        and isinstance(after_snapshot, dict)
+        and after_snapshot.get("transport") in {"mv3_extension", "cdp"}
+    ):
+        batch_transport = str(after_snapshot["transport"])
+
+    out: dict[str, Any] = {
         "ok": True,
         "status": status,
         "steps_executed": len(step_results),
@@ -10654,6 +10821,9 @@ def ui_batch(
         "diff": diff,
         "snapshot": after_snapshot,
     }
+    if batch_transport is not None:
+        out["transport"] = batch_transport
+    return out
 
 
 def _record_cdp_snapshot_state(cdp_res: dict[str, Any]) -> None:
@@ -10824,6 +10994,7 @@ def register_windows_os_tools(
             60 if max_elements is None else max_elements,
             user32=user32,
             kernel32=kernel32,
+            cdp_bridge=cdp_bridge,
         )
 
     def _locate_visual_target_handler(

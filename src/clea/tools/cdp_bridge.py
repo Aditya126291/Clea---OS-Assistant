@@ -1777,10 +1777,28 @@ class CDPBridge:
             except (
                 ExtensionUnavailableError,
                 ExtensionRestrictedPageError,
-                ExtensionCommandError,
-                TimeoutError,
             ) as exc:
                 logger.debug("Extension list_tabs failed (%s); falling back to CDP.", exc)
+            except TimeoutError as exc:
+                if not ext.is_connected:
+                    logger.debug(
+                        "Extension list_tabs timed out after disconnect (%s); falling back to CDP.",
+                        exc,
+                    )
+                else:
+                    self._last_transport = "mv3_extension"
+                    logger.debug(
+                        "Extension list_tabs timed out while connected (%s); "
+                        "keeping MV3 transport.",
+                        exc,
+                    )
+                    return []
+            except ExtensionCommandError as exc:
+                self._last_transport = "mv3_extension"
+                logger.debug(
+                    "Extension list_tabs command error (%s); keeping MV3 transport.", exc
+                )
+                return []
 
         async def _op(
             conn: _CDPConnection, _mark_mutated: Callable[[], None]
@@ -1812,9 +1830,36 @@ class CDPBridge:
                 }
             except (ExtensionUnavailableError, ExtensionRestrictedPageError) as exc:
                 logger.debug("Extension list_tabs unavailable (%s); falling back to CDP.", exc)
-            except (TimeoutError, ExtensionCommandError) as exc:
-                ext_err = exc
-                logger.debug("Extension list_tabs error (%s); attempting CDP fallback.", exc)
+            except ExtensionCommandError as exc:
+                self._last_transport = "mv3_extension"
+                return {
+                    "ok": False,
+                    "cdp_available": True,
+                    "transport": "mv3_extension",
+                    "status": "extension_error",
+                    "count": 0,
+                    "tabs": [],
+                    "error": str(exc),
+                }
+            except TimeoutError as exc:
+                if not ext.is_connected:
+                    ext_err = exc
+                    logger.debug(
+                        "Extension list_tabs timed out after disconnect (%s); "
+                        "attempting CDP fallback.",
+                        exc,
+                    )
+                else:
+                    self._last_transport = "mv3_extension"
+                    return {
+                        "ok": False,
+                        "cdp_available": True,
+                        "transport": "mv3_extension",
+                        "status": "timeout",
+                        "count": 0,
+                        "tabs": [],
+                        "error": str(exc),
+                    }
 
         async def _op(
             conn: _CDPConnection, _mark_mutated: Callable[[], None]
@@ -1977,7 +2022,10 @@ class CDPBridge:
         hint_raw_low = " ".join((title_hint or "").strip().lower().split())
         hint_clean = _strip_browser_title_suffix(hint_raw_low)
 
-        def _score(t: CDPTargetInfo) -> tuple[int, int, int, int, int]:
+        with self._cache_lock:
+            preferred_tid = self._last_target_id
+
+        def _score(t: CDPTargetInfo) -> tuple[int, int, int, int, int, int]:
             t_url_clean = (t.url or "").strip().lower()
             t_url_trimmed = t_url_clean.rstrip("/")
             t_origin = _extract_origin(t.url)
@@ -2028,9 +2076,23 @@ class CDPBridge:
                     title_rank = 2
                     title_specificity = len(t_title_clean)
 
-            focus_rank = 2 if t.has_focus else (1 if t.visibility_state == "visible" else 0)
+            apply_preferred = match_rank == 0 and title_rank == 0 and not require_match
+            is_preferred = (
+                1 if (apply_preferred and preferred_tid and t.target_id == preferred_tid) else 0
+            )
             non_blank = 0 if t.url.startswith(("about:blank", "chrome://newtab")) else 1
-            return (match_rank, title_rank, title_specificity, focus_rank, non_blank)
+            is_visible = t.visibility_state == "visible"
+            if t.has_focus and non_blank:
+                focus_rank = 4
+            elif is_visible and is_preferred and non_blank:
+                focus_rank = 3
+            elif is_visible or t.has_focus:
+                focus_rank = 2
+            elif is_preferred:
+                focus_rank = 1
+            else:
+                focus_rank = 0
+            return (match_rank, title_rank, title_specificity, focus_rank, is_preferred, non_blank)
 
         scored = sorted(pool, key=_score, reverse=True)
         best = scored[0]
@@ -2332,15 +2394,46 @@ class CDPBridge:
                     title_hint=title_hint,
                 )
                 return self._adapt_extension_result(ext_res)
+            except ExtensionCommandError as exc:
+                self._last_transport = "mv3_extension"
+                return {
+                    "ok": False,
+                    "cdp_available": True,
+                    "transport": "mv3_extension",
+                    "status": "extension_error",
+                    "url": "",
+                    "title": "",
+                    "target_id": target_id,
+                    "is_pwa": False,
+                    "error": str(exc),
+                }
             except (
                 ExtensionUnavailableError,
                 ExtensionRestrictedPageError,
-                ExtensionCommandError,
-                TimeoutError,
             ) as exc:
                 logger.debug(
                     "Extension get_active_page_state failed (%s); falling back to CDP.", exc
                 )
+            except TimeoutError as exc:
+                if not ext.is_connected:
+                    logger.debug(
+                        "Extension get_active_page_state timed out after disconnect (%s); "
+                        "falling back to CDP.",
+                        exc,
+                    )
+                else:
+                    self._last_transport = "mv3_extension"
+                    return {
+                        "ok": False,
+                        "cdp_available": True,
+                        "transport": "mv3_extension",
+                        "status": "timeout",
+                        "url": "",
+                        "title": "",
+                        "target_id": target_id,
+                        "is_pwa": False,
+                        "error": str(exc),
+                    }
 
         async def _op(
             conn: _CDPConnection, _mark_mutated: Callable[[], None]
@@ -2449,9 +2542,42 @@ class CDPBridge:
                         "error": str(exc),
                     }
                 logger.debug("Extension snapshot unavailable (%s); falling back to CDP.", exc)
-            except (TimeoutError, ExtensionCommandError) as exc:
-                ext_err = exc
-                logger.debug("Extension snapshot error (%s); attempting CDP fallback.", exc)
+            except ExtensionCommandError as exc:
+                self._last_transport = "mv3_extension"
+                return {
+                    "ok": False,
+                    "cdp_available": True,
+                    "source": "cdp",
+                    "transport": "mv3_extension",
+                    "status": "extension_error",
+                    "window_title": "",
+                    "count": 0,
+                    "element_count": 0,
+                    "elements": [],
+                    "error": str(exc),
+                }
+            except TimeoutError as exc:
+                if not ext.is_connected:
+                    ext_err = exc
+                    logger.debug(
+                        "Extension snapshot timed out after disconnect (%s); "
+                        "attempting CDP fallback.",
+                        exc,
+                    )
+                else:
+                    self._last_transport = "mv3_extension"
+                    return {
+                        "ok": False,
+                        "cdp_available": True,
+                        "source": "cdp",
+                        "transport": "mv3_extension",
+                        "status": "timeout",
+                        "window_title": "",
+                        "count": 0,
+                        "element_count": 0,
+                        "elements": [],
+                        "error": str(exc),
+                    }
 
         eff_url_hint = (
             str(restricted_res.get("url") or "").strip() or None
@@ -3384,9 +3510,38 @@ class CDPBridge:
                         "truncated": False,
                     }
                 logger.debug("Extension read_text unavailable (%s); falling back to CDP.", exc)
-            except (TimeoutError, ExtensionCommandError) as exc:
-                ext_err = exc
-                logger.debug("Extension read_text error (%s); attempting CDP fallback.", exc)
+            except ExtensionCommandError as exc:
+                self._last_transport = "mv3_extension"
+                return {
+                    "ok": False,
+                    "cdp_available": True,
+                    "transport": "mv3_extension",
+                    "status": "extension_error",
+                    "text": "",
+                    "char_count": 0,
+                    "truncated": False,
+                    "error": str(exc),
+                }
+            except TimeoutError as exc:
+                if not ext.is_connected:
+                    ext_err = exc
+                    logger.debug(
+                        "Extension read_text timed out after disconnect (%s); "
+                        "attempting CDP fallback.",
+                        exc,
+                    )
+                else:
+                    self._last_transport = "mv3_extension"
+                    return {
+                        "ok": False,
+                        "cdp_available": True,
+                        "transport": "mv3_extension",
+                        "status": "timeout",
+                        "text": "",
+                        "char_count": 0,
+                        "truncated": False,
+                        "error": str(exc),
+                    }
 
         eff_url_hint = (
             str(restricted_res.get("url") or "").strip() or None

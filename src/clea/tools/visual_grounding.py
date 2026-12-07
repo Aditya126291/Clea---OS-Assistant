@@ -10,8 +10,10 @@ are NEVER returned to callers or injected into conversation/Gemini Live history.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import ctypes
+import inspect
 import io
 import json
 import logging
@@ -20,7 +22,7 @@ import os
 import sys
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, Literal, Protocol, runtime_checkable
 
 from google import genai
@@ -43,17 +45,21 @@ VALID_VISUAL_GROUND_ACTIONS: frozenset[str] = frozenset(
 )
 MAX_SOM_ELEMENTS = 40
 DEFAULT_MIN_CONFIDENCE = 0.35
+DEFAULT_VISION_GROUND_TIMEOUT_S = 12.0
 _SOM_TICKS = (0, 200, 400, 600, 800, 1000)
 _BINARY_RESPONSE_KEYS = frozenset({"attachment", "image_base64", "png_bytes"})
 
 
 def resolve_vision_ground_model(model: str | None = None) -> str:
-    """Resolve the visual grounding model from arg, CLEA_VISION_GROUND_MODEL, or default."""
+    """Resolve visual grounding model from arg, CLEA_VISION_GROUND_MODEL, CLEA_MODEL, or default."""
     if isinstance(model, str) and model.strip():
         return model.strip()
     env_model = os.environ.get("CLEA_VISION_GROUND_MODEL", "")
     if env_model.strip():
         return env_model.strip()
+    clea_model = os.environ.get("CLEA_MODEL", "")
+    if clea_model.strip():
+        return clea_model.strip()
     return DEFAULT_GEMINI_MODEL
 
 
@@ -175,6 +181,21 @@ def _is_thinking_rejection(exc: Exception) -> bool:
     )
 
 
+def _build_http_options(timeout_s: float) -> Any:
+    """Build google-genai HttpOptions with strict ms timeout and no multi-minute retry loops."""
+    clamped_s = max(0.2, float(timeout_s))
+    timeout_ms = max(200, int(round(clamped_s * 1000.0)))
+    retry_opts = (
+        types.HttpRetryOptions(attempts=1) if hasattr(types, "HttpRetryOptions") else None
+    )
+    if hasattr(types, "HttpOptions"):
+        kwargs: dict[str, Any] = {"timeout": timeout_ms}
+        if retry_opts is not None:
+            kwargs["retry_options"] = retry_opts
+        return types.HttpOptions(**kwargs)
+    return None
+
+
 class GeminiVisionGrounderBackend:
     """Gemini-backed visual grounder using zero-thinking structured JSON output."""
 
@@ -184,10 +205,12 @@ class GeminiVisionGrounderBackend:
         api_key: str | None = None,
         model: str | None = None,
         client: Any = None,
+        timeout_s: float = DEFAULT_VISION_GROUND_TIMEOUT_S,
     ) -> None:
         self._api_key = api_key
         self._model = model
         self._client = client
+        self._timeout_s = max(0.2, float(timeout_s))
 
     def _get_client(self) -> Any:
         if self._client is not None:
@@ -197,6 +220,20 @@ class GeminiVisionGrounderBackend:
             raise ValueError(
                 "GEMINI_API_KEY is not set. Add it to .env or your environment before grounding."
             )
+        http_opts = _build_http_options(self._timeout_s)
+        accepts_http_opts = False
+        if http_opts is not None:
+            with contextlib.suppress(ValueError, TypeError):
+                sig = inspect.signature(genai.Client)
+                accepts_http_opts = "http_options" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+        if accepts_http_opts and http_opts is not None:
+            try:
+                self._client = genai.Client(api_key=resolved_key, http_options=http_opts)
+                return self._client
+            except TypeError:
+                pass
         self._client = genai.Client(api_key=resolved_key)
         return self._client
 
@@ -227,6 +264,34 @@ class GeminiVisionGrounderBackend:
         )
         return "\n".join(parts)
 
+    def _make_config(
+        self,
+        *,
+        thinking_cfg: Any = None,
+        remaining_s: float | None = None,
+    ) -> Any:
+        config_kwargs: dict[str, Any] = {
+            "temperature": 0.0,
+            "response_mime_type": "application/json",
+            "response_schema": VisualGroundResult,
+        }
+        if remaining_s is not None:
+            http_opts = _build_http_options(remaining_s)
+            if http_opts is not None:
+                config_kwargs["http_options"] = http_opts
+        if thinking_cfg is not None:
+            config_kwargs["thinking_config"] = thinking_cfg
+        return types.GenerateContentConfig(**config_kwargs)
+
+    @staticmethod
+    def _build_thinking_cfg() -> Any:
+        if hasattr(types, "ThinkingConfig"):
+            try:
+                return types.ThinkingConfig(thinking_budget=0)
+            except Exception as exc:
+                logger.debug("ThinkingConfig(thinking_budget=0) rejected locally: %s", exc)
+        return None
+
     def locate(
         self,
         *,
@@ -235,10 +300,13 @@ class GeminiVisionGrounderBackend:
         window_title: str = "",
         som_legend: str = "",
         model: str | None = None,
+        timeout_s: float | None = None,
     ) -> VisualGroundResult:
         """Send a single PNG frame to Gemini and return structured VisualGroundResult."""
         if not png_bytes:
             raise ValueError("png_bytes must not be empty.")
+        eff_timeout = max(0.2, float(self._timeout_s if timeout_s is None else timeout_s))
+        deadline = time.monotonic() + eff_timeout
         resolved_model = resolve_vision_ground_model(model or self._model)
         client = self._get_client()
 
@@ -249,21 +317,14 @@ class GeminiVisionGrounderBackend:
             som_legend=som_legend,
         )
 
-        config_kwargs: dict[str, Any] = {
-            "temperature": 0.0,
-            "response_mime_type": "application/json",
-            "response_schema": VisualGroundResult,
-        }
-        thinking_cfg: Any = None
-        if hasattr(types, "ThinkingConfig"):
-            try:
-                thinking_cfg = types.ThinkingConfig(thinking_budget=0)
-            except Exception as exc:
-                logger.debug("ThinkingConfig(thinking_budget=0) rejected locally: %s", exc)
-                thinking_cfg = None
-
+        thinking_cfg = self._build_thinking_cfg()
         if thinking_cfg is not None:
-            config = types.GenerateContentConfig(**config_kwargs, thinking_config=thinking_cfg)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.05:
+                raise TimeoutError(
+                    f"Visual grounding timed out after {eff_timeout:.1f}s before request."
+                )
+            config = self._make_config(thinking_cfg=thinking_cfg, remaining_s=remaining)
             try:
                 response = client.models.generate_content(
                     model=resolved_model,
@@ -280,12 +341,107 @@ class GeminiVisionGrounderBackend:
                     exc,
                 )
 
-        fallback_config = types.GenerateContentConfig(**config_kwargs)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.05:
+            raise TimeoutError(
+                f"Visual grounding timed out after {eff_timeout:.1f}s before fallback retry."
+            )
+        fallback_config = self._make_config(thinking_cfg=None, remaining_s=remaining)
         response = client.models.generate_content(
             model=resolved_model,
             contents=[image_part, prompt],
             config=fallback_config,
         )
+        return _parse_ground_response(response)
+
+    async def locate_async(
+        self,
+        *,
+        png_bytes: bytes,
+        target_description: str,
+        window_title: str = "",
+        som_legend: str = "",
+        model: str | None = None,
+        timeout_s: float | None = None,
+    ) -> VisualGroundResult:
+        """Async lock-free Gemini grounding with strict asyncio + HTTP timeout."""
+        if not png_bytes:
+            raise ValueError("png_bytes must not be empty.")
+        eff_timeout = max(0.2, float(self._timeout_s if timeout_s is None else timeout_s))
+        deadline = time.monotonic() + eff_timeout
+        resolved_model = resolve_vision_ground_model(model or self._model)
+        client = self._get_client()
+
+        aio_models = getattr(getattr(client, "aio", None), "models", None)
+        aio_generate = getattr(aio_models, "generate_content", None)
+        if not callable(aio_generate):
+            return await _run_sync_callable_async(
+                lambda: self.locate(
+                    png_bytes=png_bytes,
+                    target_description=target_description,
+                    window_title=window_title,
+                    som_legend=som_legend,
+                    model=resolved_model,
+                    timeout_s=eff_timeout,
+                ),
+                timeout_s=eff_timeout,
+            )
+
+        image_part = types.Part.from_bytes(data=png_bytes, mime_type="image/png")
+        prompt = self._build_prompt(
+            target_description=target_description,
+            window_title=window_title,
+            som_legend=som_legend,
+        )
+
+        thinking_cfg = self._build_thinking_cfg()
+        if thinking_cfg is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.05:
+                raise TimeoutError(f"Visual grounding timed out after {eff_timeout:.1f}s.")
+            config = self._make_config(thinking_cfg=thinking_cfg, remaining_s=remaining)
+            try:
+                response = await asyncio.wait_for(
+                    aio_generate(
+                        model=resolved_model,
+                        contents=[image_part, prompt],
+                        config=config,
+                    ),
+                    timeout=remaining,
+                )
+                return _parse_ground_response(response)
+            except TimeoutError as exc:
+                raise TimeoutError(
+                    f"Visual grounding request timed out after {eff_timeout:.1f}s."
+                ) from exc
+            except Exception as exc:
+                if not _is_thinking_rejection(exc):
+                    raise
+                logger.debug(
+                    "Model %s rejected thinking_budget=0 (%s); retrying without thinking_config.",
+                    resolved_model,
+                    exc,
+                )
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.05:
+            raise TimeoutError(
+                f"Visual grounding timed out after {eff_timeout:.1f}s before fallback retry."
+            )
+        fallback_config = self._make_config(thinking_cfg=None, remaining_s=remaining)
+        try:
+            response = await asyncio.wait_for(
+                aio_generate(
+                    model=resolved_model,
+                    contents=[image_part, prompt],
+                    config=fallback_config,
+                ),
+                timeout=remaining,
+            )
+        except TimeoutError as exc:
+            raise TimeoutError(
+                f"Visual grounding request timed out after {eff_timeout:.1f}s."
+            ) from exc
         return _parse_ground_response(response)
 
 
@@ -611,29 +767,106 @@ def _resolve_capture_bounds(
     return (0, 0, max(1, img_w), max(1, img_h))
 
 
-def locate_visual_target(
-    target_description: str,
-    app_name: str | None = None,
-    action: Literal["locate", "click", "double_click", "right_click"] = "locate",
-    include_som_overlay: bool = True,
+def _run_sync_with_timeout_and_cancel(
+    fn: Callable[[], Any],
     *,
-    grounder_backend: VisionGrounderBackend | None = None,
-    vision_backend: Any = None,
-    focus_backend: Any = None,
-    user32: Any = None,
-    view_fingerprint_fn: Any = None,
-    window_bounds_fn: Any = None,
-    model: str | None = None,
-    min_confidence: float = DEFAULT_MIN_CONFIDENCE,
+    timeout_s: float,
     cancel_event: threading.Event | None = None,
-    sleep_fn: Any = None,
-) -> dict[str, Any]:
-    """Capture one DWM-cropped window screenshot, ground target visually, and optionally act.
+) -> Any:
+    """Execute a synchronous callable on a daemon thread with hard timeout and cancellation."""
+    from clea.tools.windows_os import _check_cancelled
 
-    Returns compact JSON metadata only (never image bytes or base64 attachments).
-    """
-    t0 = time.perf_counter()
+    _check_cancelled(cancel_event)
+    eff_timeout = max(0.05, float(timeout_s))
+    done = threading.Event()
+    box: dict[str, Any] = {}
 
+    def _worker() -> None:
+        try:
+            box["result"] = fn()
+        except BaseException as exc:  # noqa: BLE001
+            box["exc"] = exc
+        finally:
+            done.set()
+
+    thread = threading.Thread(target=_worker, name="clea-vision-ground", daemon=True)
+    thread.start()
+
+    deadline = time.monotonic() + eff_timeout
+    while not done.is_set():
+        _check_cancelled(cancel_event)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"Visual grounding timed out after {eff_timeout:.1f}s.")
+        done.wait(timeout=min(0.025, remaining))
+
+    _check_cancelled(cancel_event)
+    if "exc" in box:
+        raise box["exc"]
+    return box.get("result")
+
+
+async def _run_sync_callable_async(
+    fn: Callable[[], Any],
+    *,
+    timeout_s: float,
+    cancel_event: threading.Event | None = None,
+) -> Any:
+    """Run a sync grounder callable off-loop on a daemon thread with asyncio timeout & cancel."""
+    from clea.tools.windows_os import _check_cancelled
+
+    _check_cancelled(cancel_event)
+    eff_timeout = max(0.05, float(timeout_s))
+    loop = asyncio.get_running_loop()
+    fut: asyncio.Future[Any] = loop.create_future()
+
+    def _set_result_safe(res: Any) -> None:
+        if not fut.done():
+            fut.set_result(res)
+
+    def _set_exception_safe(exc: BaseException) -> None:
+        if not fut.done():
+            fut.set_exception(exc)
+
+    def _worker() -> None:
+        try:
+            res = fn()
+        except BaseException as exc:  # noqa: BLE001
+            if not fut.done() and not loop.is_closed():
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(_set_exception_safe, exc)
+        else:
+            if not fut.done() and not loop.is_closed():
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(_set_result_safe, res)
+
+    thread = threading.Thread(target=_worker, name="clea-vision-ground-async", daemon=True)
+    thread.start()
+
+    deadline = time.monotonic() + eff_timeout
+    try:
+        while not fut.done():
+            _check_cancelled(cancel_event)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"Visual grounding timed out after {eff_timeout:.1f}s.")
+            with contextlib.suppress(TimeoutError):
+                return await asyncio.wait_for(asyncio.shield(fut), timeout=min(0.05, remaining))
+
+        _check_cancelled(cancel_event)
+        return fut.result()
+    finally:
+        if not fut.done():
+            fut.cancel()
+
+
+def _validate_locate_inputs(
+    target_description: str,
+    app_name: str | None,
+    action: str,
+    min_confidence: float,
+    timeout_s: float,
+) -> tuple[str, str | None, str, float, float]:
     if not isinstance(target_description, str) or not target_description.strip():
         raise ValueError("target_description must be a non-empty string.")
     cleaned_target = target_description.strip()
@@ -659,15 +892,37 @@ def locate_visual_target(
     if not math.isfinite(threshold):
         raise ValueError("min_confidence must be a finite number.")
 
-    # Lazy import avoids circular imports between windows_os.py and visual_grounding.py
+    if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)):
+        raise ValueError("timeout_s must be a number.")
+    eff_timeout = float(timeout_s)
+    if not math.isfinite(eff_timeout) or eff_timeout <= 0:
+        raise ValueError("timeout_s must be a positive finite number.")
+
+    return cleaned_target, cleaned_app, norm_action, threshold, eff_timeout
+
+
+def _prepare_visual_grounding_capture(
+    *,
+    cleaned_app: str | None,
+    norm_action: str,
+    include_som_overlay: bool,
+    vision_backend: Any,
+    focus_backend: Any,
+    user32: Any,
+    window_bounds_fn: Any,
+    cancel_event: threading.Event | None,
+    t0: float,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Phase 1 (fast local DWM capture, lock-free): capture screenshot and build SoM overlay.
+
+    Returns ``(prepared_ctx, early_error_result)``.
+    """
     from clea.tools.windows_os import (
         _check_cancelled,
         _check_interactive_desktop,
         _ensure_window_foreground,
         _get_win32_user32,
         get_fresh_refs_for_hwnd,
-        register_visual_target_ref,
-        ui_act,
     )
 
     _check_cancelled(cancel_event)
@@ -680,7 +935,7 @@ def locate_visual_target(
     if isinstance(resolved_vision, Win32ScreenVisionBackend) and sys.platform == "win32":
         non_default = _check_interactive_desktop()
         if non_default is not None:
-            return _strip_binary_keys(
+            return None, _strip_binary_keys(
                 {
                     "ok": False,
                     "found": False,
@@ -701,7 +956,7 @@ def locate_visual_target(
         else resolved_vision.get_foreground_window()
     )
     if win is None:
-        return _strip_binary_keys(
+        return None, _strip_binary_keys(
             {
                 "ok": False,
                 "found": False,
@@ -719,7 +974,7 @@ def locate_visual_target(
         )
 
     if resolved_vision.is_minimized(win.hwnd):
-        return _strip_binary_keys(
+        return None, _strip_binary_keys(
             {
                 "ok": False,
                 "found": False,
@@ -765,7 +1020,7 @@ def locate_visual_target(
     try:
         capture = resolved_vision.capture_window_png(win.hwnd)
     except Exception as exc:
-        return _strip_binary_keys(
+        return None, _strip_binary_keys(
             {
                 "ok": False,
                 "found": False,
@@ -809,62 +1064,63 @@ def locate_visual_target(
 
     _check_cancelled(cancel_event)
 
-    resolved_model = resolve_vision_ground_model(model)
-    backend = grounder_backend or get_default_vision_grounder_backend()
+    return {
+        "hwnd": win.hwnd,
+        "window_title": window_title,
+        "capture_bounds": capture_bounds,
+        "probe_png_bytes": probe_png_bytes,
+        "som_legend": som_legend,
+    }, None
 
-    try:
-        raw_ground = backend.locate(
-            png_bytes=probe_png_bytes,
-            target_description=cleaned_target,
-            window_title=window_title,
-            som_legend=som_legend,
-            model=resolved_model,
-        )
-        ground_res = (
-            raw_ground
-            if isinstance(raw_ground, VisualGroundResult)
-            else VisualGroundResult.model_validate(raw_ground)
-        )
-    except Exception as exc:
-        return _strip_binary_keys(
-            {
-                "ok": False,
-                "found": False,
-                "status": "error",
-                "action": norm_action,
-                "model": resolved_model,
-                "hwnd": win.hwnd,
-                "window_title": window_title,
-                "goal_verified": False,
-                "verification_scope": "dispatch_only",
-                "error": f"Visual grounding failed: {exc}",
-                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-            }
-        )
+
+def _finalize_visual_grounding(
+    *,
+    raw_ground: dict[str, Any] | VisualGroundResult,
+    cleaned_target: str,
+    norm_action: str,
+    include_som_overlay: bool,
+    resolved_model: str,
+    threshold: float,
+    hwnd: int,
+    window_title: str,
+    capture_bounds: tuple[int, int, int, int],
+    t0: float,
+) -> tuple[dict[str, Any], bool]:
+    """Validate grounder output, register ``v#`` ref, and return ``(result_dict, can_act)``."""
+    from clea.tools.windows_os import register_visual_target_ref
+
+    ground_res = (
+        raw_ground
+        if isinstance(raw_ground, VisualGroundResult)
+        else VisualGroundResult.model_validate(raw_ground)
+    )
 
     raw_confidence = float(ground_res.confidence)
     confidence_is_finite = math.isfinite(raw_confidence)
     confidence = raw_confidence if confidence_is_finite else 0.0
 
     if not ground_res.found:
-        return _strip_binary_keys(
-            {
-                "ok": False,
-                "found": False,
-                "status": "not_found",
-                "action": norm_action,
-                "model": resolved_model,
-                "hwnd": win.hwnd,
-                "window_title": window_title,
-                "matched_label": ground_res.matched_label,
-                "confidence": confidence,
-                "reason": ground_res.reason or "Target was not found visually.",
-                "goal_verified": False,
-                "verification_scope": "dispatch_only",
-                "error": ground_res.reason
-                or f"Target {cleaned_target!r} not found visually in '{window_title}'.",
-                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-            }
+        return (
+            _strip_binary_keys(
+                {
+                    "ok": False,
+                    "found": False,
+                    "status": "not_found",
+                    "action": norm_action,
+                    "model": resolved_model,
+                    "hwnd": hwnd,
+                    "window_title": window_title,
+                    "matched_label": ground_res.matched_label,
+                    "confidence": confidence,
+                    "reason": ground_res.reason or "Target was not found visually.",
+                    "goal_verified": False,
+                    "verification_scope": "dispatch_only",
+                    "error": ground_res.reason
+                    or f"Target {cleaned_target!r} not found visually in '{window_title}'.",
+                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                }
+            ),
+            False,
         )
 
     if not confidence_is_finite or confidence < threshold:
@@ -884,51 +1140,57 @@ def locate_visual_target(
                 f"min_confidence {threshold:.2f}."
             )
         )
-        return _strip_binary_keys(
-            {
-                "ok": False,
-                "found": False,
-                "status": "low_confidence",
-                "action": norm_action,
-                "model": resolved_model,
-                "hwnd": win.hwnd,
-                "window_title": window_title,
-                "matched_label": ground_res.matched_label,
-                "confidence": confidence,
-                "min_confidence": threshold,
-                "reason": reason_text,
-                "goal_verified": False,
-                "verification_scope": "dispatch_only",
-                "error": error_text,
-                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-            }
+        return (
+            _strip_binary_keys(
+                {
+                    "ok": False,
+                    "found": False,
+                    "status": "low_confidence",
+                    "action": norm_action,
+                    "model": resolved_model,
+                    "hwnd": hwnd,
+                    "window_title": window_title,
+                    "matched_label": ground_res.matched_label,
+                    "confidence": confidence,
+                    "min_confidence": threshold,
+                    "reason": reason_text,
+                    "goal_verified": False,
+                    "verification_scope": "dispatch_only",
+                    "error": error_text,
+                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                }
+            ),
+            False,
         )
 
     try:
         norm_box, phys_bbox, px, py = validate_and_map_box_2d(ground_res.box_2d, capture_bounds)
     except ValueError as exc:
-        return _strip_binary_keys(
-            {
-                "ok": False,
-                "found": False,
-                "status": "not_found",
-                "action": norm_action,
-                "model": resolved_model,
-                "hwnd": win.hwnd,
-                "window_title": window_title,
-                "matched_label": ground_res.matched_label,
-                "confidence": confidence,
-                "reason": f"Invalid box_2d from visual grounder: {exc}",
-                "goal_verified": False,
-                "verification_scope": "dispatch_only",
-                "error": f"Visual grounder returned invalid box_2d: {exc}",
-                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-            }
+        return (
+            _strip_binary_keys(
+                {
+                    "ok": False,
+                    "found": False,
+                    "status": "not_found",
+                    "action": norm_action,
+                    "model": resolved_model,
+                    "hwnd": hwnd,
+                    "window_title": window_title,
+                    "matched_label": ground_res.matched_label,
+                    "confidence": confidence,
+                    "reason": f"Invalid box_2d from visual grounder: {exc}",
+                    "goal_verified": False,
+                    "verification_scope": "dispatch_only",
+                    "error": f"Visual grounder returned invalid box_2d: {exc}",
+                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                }
+            ),
+            False,
         )
 
     label_name = (ground_res.matched_label or cleaned_target).strip()
     v_ref = register_visual_target_ref(
-        hwnd=win.hwnd,
+        hwnd=hwnd,
         window_title=window_title,
         name=label_name,
         bbox=phys_bbox,
@@ -959,7 +1221,7 @@ def locate_visual_target(
         "cy": py,
         "x": px,
         "y": py,
-        "hwnd": win.hwnd,
+        "hwnd": hwnd,
         "window_title": window_title,
         "capture_bounds": list(capture_bounds),
         "som_used": bool(include_som_overlay),
@@ -967,17 +1229,32 @@ def locate_visual_target(
         "verification_scope": "dispatch_only",
         "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }
+    return _strip_binary_keys(result), (norm_action != "locate")
 
-    if norm_action == "locate":
-        return _strip_binary_keys(result)
+
+def _execute_visual_grounding_action(
+    *,
+    result: dict[str, Any],
+    norm_action: str,
+    hwnd: int,
+    focus_backend: Any,
+    user32: Any,
+    view_fingerprint_fn: Any,
+    window_bounds_fn: Any,
+    cancel_event: threading.Event | None,
+    sleep_fn: Any,
+    t0: float,
+) -> dict[str, Any]:
+    """Phase 3 (brief OS action dispatch): invoke ``ui_act`` on the registered ``v#`` ref."""
+    from clea.tools.windows_os import _check_cancelled, ui_act
 
     _check_cancelled(cancel_event)
 
     act_res = ui_act(
-        ref=v_ref,
+        ref=str(result["ref"]),
         action=norm_action,
         focus_backend=focus_backend,
-        expected_hwnd=win.hwnd,
+        expected_hwnd=hwnd,
         user32=user32,
         view_fingerprint_fn=view_fingerprint_fn,
         window_bounds_fn=window_bounds_fn,
@@ -985,8 +1262,9 @@ def locate_visual_target(
         sleep_fn=sleep_fn,
     )
 
-    result["ok"] = bool(act_res.get("ok", False))
-    result["status"] = str(act_res.get("status") or ("completed" if result["ok"] else "error"))
+    out = dict(result)
+    out["ok"] = bool(act_res.get("ok", False))
+    out["status"] = str(act_res.get("status") or ("completed" if out["ok"] else "error"))
     for passthrough_key in (
         "method",
         "stale_ref",
@@ -1008,11 +1286,378 @@ def locate_visual_target(
         "active_window_title",
     ):
         if passthrough_key in act_res:
-            result[passthrough_key] = act_res[passthrough_key]
+            out[passthrough_key] = act_res[passthrough_key]
     if "reason" in act_res and act_res["reason"]:
-        result["reason"] = act_res["reason"]
+        out["reason"] = act_res["reason"]
     if "goal_verified" not in act_res:
-        result["goal_verified"] = False
+        out["goal_verified"] = False
 
-    result["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
-    return _strip_binary_keys(result)
+    out["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+    return _strip_binary_keys(out)
+
+
+def _is_timeout_exception(exc: BaseException) -> bool:
+    """Return True for builtin TimeoutError as well as httpx/aiohttp timeout exceptions."""
+    if isinstance(exc, TimeoutError):
+        return True
+    type_names = {cls.__name__ for cls in type(exc).__mro__}
+    return bool(
+        type_names
+        & {
+            "TimeoutException",
+            "ReadTimeout",
+            "ConnectTimeout",
+            "WriteTimeout",
+            "PoolTimeout",
+            "ServerTimeoutError",
+        }
+    )
+
+
+def _format_grounding_exception(
+    exc: Exception,
+    *,
+    norm_action: str,
+    resolved_model: str,
+    hwnd: int,
+    window_title: str,
+    t0: float,
+) -> dict[str, Any]:
+    is_timeout = _is_timeout_exception(exc)
+    return _strip_binary_keys(
+        {
+            "ok": False,
+            "found": False,
+            "status": "timeout" if is_timeout else "error",
+            "action": norm_action,
+            "model": resolved_model,
+            "hwnd": hwnd,
+            "window_title": window_title,
+            "goal_verified": False,
+            "verification_scope": "dispatch_only",
+            "error": (
+                str(exc) if is_timeout else f"Visual grounding failed: {exc}"
+            ),
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+    )
+
+
+def locate_visual_target(
+    target_description: str,
+    app_name: str | None = None,
+    action: Literal["locate", "click", "double_click", "right_click"] = "locate",
+    include_som_overlay: bool = True,
+    *,
+    grounder_backend: VisionGrounderBackend | None = None,
+    vision_backend: Any = None,
+    focus_backend: Any = None,
+    user32: Any = None,
+    view_fingerprint_fn: Any = None,
+    window_bounds_fn: Any = None,
+    model: str | None = None,
+    min_confidence: float = DEFAULT_MIN_CONFIDENCE,
+    cancel_event: threading.Event | None = None,
+    sleep_fn: Any = None,
+    timeout_s: float = DEFAULT_VISION_GROUND_TIMEOUT_S,
+) -> dict[str, Any]:
+    """Capture one DWM-cropped window screenshot, ground target visually, and optionally act.
+
+    Returns compact JSON metadata only (never image bytes or base64 attachments).
+    """
+    from clea.tools.windows_os import ActionCancelledError
+
+    t0 = time.perf_counter()
+    cleaned_target, cleaned_app, norm_action, threshold, eff_timeout = _validate_locate_inputs(
+        target_description, app_name, action, min_confidence, timeout_s
+    )
+
+    ctx, early_err = _prepare_visual_grounding_capture(
+        cleaned_app=cleaned_app,
+        norm_action=norm_action,
+        include_som_overlay=include_som_overlay,
+        vision_backend=vision_backend,
+        focus_backend=focus_backend,
+        user32=user32,
+        window_bounds_fn=window_bounds_fn,
+        cancel_event=cancel_event,
+        t0=t0,
+    )
+    if early_err is not None or ctx is None:
+        return early_err or {
+            "ok": False,
+            "found": False,
+            "status": "error",
+            "action": norm_action,
+            "goal_verified": False,
+        }
+
+    resolved_model = resolve_vision_ground_model(model)
+    backend = grounder_backend or get_default_vision_grounder_backend()
+
+    def _invoke_backend() -> dict[str, Any] | VisualGroundResult:
+        locate_kwargs: dict[str, Any] = {
+            "png_bytes": ctx["probe_png_bytes"],
+            "target_description": cleaned_target,
+            "window_title": ctx["window_title"],
+            "som_legend": ctx["som_legend"],
+            "model": resolved_model,
+        }
+        with contextlib.suppress(ValueError, TypeError):
+            sig = inspect.signature(backend.locate)
+            if "timeout_s" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                locate_kwargs["timeout_s"] = eff_timeout
+        return backend.locate(**locate_kwargs)
+
+    try:
+        raw_ground = _run_sync_with_timeout_and_cancel(
+            _invoke_backend,
+            timeout_s=eff_timeout,
+            cancel_event=cancel_event,
+        )
+    except ActionCancelledError:
+        raise
+    except Exception as exc:
+        return _format_grounding_exception(
+            exc,
+            norm_action=norm_action,
+            resolved_model=resolved_model,
+            hwnd=ctx["hwnd"],
+            window_title=ctx["window_title"],
+            t0=t0,
+        )
+
+    result, can_act = _finalize_visual_grounding(
+        raw_ground=raw_ground,
+        cleaned_target=cleaned_target,
+        norm_action=norm_action,
+        include_som_overlay=include_som_overlay,
+        resolved_model=resolved_model,
+        threshold=threshold,
+        hwnd=ctx["hwnd"],
+        window_title=ctx["window_title"],
+        capture_bounds=ctx["capture_bounds"],
+        t0=t0,
+    )
+    if not can_act:
+        return result
+
+    return _execute_visual_grounding_action(
+        result=result,
+        norm_action=norm_action,
+        hwnd=ctx["hwnd"],
+        focus_backend=focus_backend,
+        user32=user32,
+        view_fingerprint_fn=view_fingerprint_fn,
+        window_bounds_fn=window_bounds_fn,
+        cancel_event=cancel_event,
+        sleep_fn=sleep_fn,
+        t0=t0,
+    )
+
+
+async def locate_visual_target_async(
+    target_description: str,
+    app_name: str | None = None,
+    action: Literal["locate", "click", "double_click", "right_click"] = "locate",
+    include_som_overlay: bool = True,
+    *,
+    grounder_backend: VisionGrounderBackend | None = None,
+    vision_backend: Any = None,
+    focus_backend: Any = None,
+    user32: Any = None,
+    view_fingerprint_fn: Any = None,
+    window_bounds_fn: Any = None,
+    model: str | None = None,
+    min_confidence: float = DEFAULT_MIN_CONFIDENCE,
+    cancel_event: threading.Event | None = None,
+    sleep_fn: Any = None,
+    timeout_s: float = DEFAULT_VISION_GROUND_TIMEOUT_S,
+    action_lock: asyncio.Lock | None = None,
+    before_state_capture: Callable[[], Awaitable[dict[str, Any] | None]] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Lock-free 3-phase async visual grounding.
+
+    Phase 1 (DWM capture) and Phase 2 (cloud Gemini call with strict hard timeout) NEVER hold
+    ``action_lock``. Only Phase 3 (``ui_act`` when ``action != 'locate'``) briefly acquires
+    ``action_lock`` so concurrent/queued OS input calls are never starved.
+    """
+    from clea.tools.windows_os import ActionCancelledError, _check_cancelled
+
+    t0 = time.perf_counter()
+    cleaned_target, cleaned_app, norm_action, threshold, eff_timeout = _validate_locate_inputs(
+        target_description, app_name, action, min_confidence, timeout_s
+    )
+
+    # Phase 1: fast local DWM screenshot capture (lock-free)
+    ctx, early_err = await asyncio.to_thread(
+        _prepare_visual_grounding_capture,
+        cleaned_app=cleaned_app,
+        norm_action=norm_action,
+        include_som_overlay=include_som_overlay,
+        vision_backend=vision_backend,
+        focus_backend=focus_backend,
+        user32=user32,
+        window_bounds_fn=window_bounds_fn,
+        cancel_event=cancel_event,
+        t0=t0,
+    )
+    if early_err is not None or ctx is None:
+        return (
+            early_err
+            or {
+                "ok": False,
+                "found": False,
+                "status": "error",
+                "action": norm_action,
+                "goal_verified": False,
+            },
+            None,
+        )
+
+    # Phase 2: lock-free cloud Gemini inference with strict hard timeout & cancellation
+    resolved_model = resolve_vision_ground_model(model)
+    backend = grounder_backend or get_default_vision_grounder_backend()
+
+    async def _run_inference() -> dict[str, Any] | VisualGroundResult:
+        _check_cancelled(cancel_event)
+        locate_async_fn = getattr(backend, "locate_async", None)
+        if callable(locate_async_fn):
+            async_kwargs: dict[str, Any] = {
+                "png_bytes": ctx["probe_png_bytes"],
+                "target_description": cleaned_target,
+                "window_title": ctx["window_title"],
+                "som_legend": ctx["som_legend"],
+                "model": resolved_model,
+            }
+            with contextlib.suppress(ValueError, TypeError):
+                sig = inspect.signature(locate_async_fn)
+                if "timeout_s" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    async_kwargs["timeout_s"] = eff_timeout
+            coro = locate_async_fn(**async_kwargs)
+            task = asyncio.ensure_future(coro)
+            deadline = time.monotonic() + eff_timeout
+            try:
+                while not task.done():
+                    _check_cancelled(cancel_event)
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        task.cancel()
+                        with contextlib.suppress(BaseException):
+                            await task
+                        raise TimeoutError(
+                            f"Visual grounding timed out after {eff_timeout:.1f}s."
+                        )
+                    with contextlib.suppress(TimeoutError):
+                        return await asyncio.wait_for(
+                            asyncio.shield(task), timeout=min(0.05, remaining)
+                        )
+                _check_cancelled(cancel_event)
+                return task.result()
+            except BaseException:
+                if not task.done():
+                    task.cancel()
+                    with contextlib.suppress(BaseException):
+                        await task
+                raise
+
+        def _invoke_sync() -> dict[str, Any] | VisualGroundResult:
+            locate_kwargs: dict[str, Any] = {
+                "png_bytes": ctx["probe_png_bytes"],
+                "target_description": cleaned_target,
+                "window_title": ctx["window_title"],
+                "som_legend": ctx["som_legend"],
+                "model": resolved_model,
+            }
+            with contextlib.suppress(ValueError, TypeError):
+                sig = inspect.signature(backend.locate)
+                if "timeout_s" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    locate_kwargs["timeout_s"] = eff_timeout
+            return backend.locate(**locate_kwargs)
+
+        return await _run_sync_callable_async(
+            _invoke_sync,
+            timeout_s=eff_timeout,
+            cancel_event=cancel_event,
+        )
+
+    try:
+        raw_ground = await _run_inference()
+    except (ActionCancelledError, asyncio.CancelledError):
+        raise
+    except Exception as exc:
+        return (
+            _format_grounding_exception(
+                exc,
+                norm_action=norm_action,
+                resolved_model=resolved_model,
+                hwnd=ctx["hwnd"],
+                window_title=ctx["window_title"],
+                t0=t0,
+            ),
+            None,
+        )
+
+    result, can_act = _finalize_visual_grounding(
+        raw_ground=raw_ground,
+        cleaned_target=cleaned_target,
+        norm_action=norm_action,
+        include_som_overlay=include_som_overlay,
+        resolved_model=resolved_model,
+        threshold=threshold,
+        hwnd=ctx["hwnd"],
+        window_title=ctx["window_title"],
+        capture_bounds=ctx["capture_bounds"],
+        t0=t0,
+    )
+    if not can_act:
+        return result, None
+
+    # Phase 3: briefly acquire action_lock ONLY for the actual click dispatch
+    before_state: dict[str, Any] | None = None
+    if action_lock is not None:
+        async with action_lock:
+            _check_cancelled(cancel_event)
+            if before_state_capture is not None:
+                before_state = await before_state_capture()
+            acted = await asyncio.to_thread(
+                _execute_visual_grounding_action,
+                result=result,
+                norm_action=norm_action,
+                hwnd=ctx["hwnd"],
+                focus_backend=focus_backend,
+                user32=user32,
+                view_fingerprint_fn=view_fingerprint_fn,
+                window_bounds_fn=window_bounds_fn,
+                cancel_event=cancel_event,
+                sleep_fn=sleep_fn,
+                t0=t0,
+            )
+            return acted, before_state
+
+    _check_cancelled(cancel_event)
+    if before_state_capture is not None:
+        before_state = await before_state_capture()
+    acted = await asyncio.to_thread(
+        _execute_visual_grounding_action,
+        result=result,
+        norm_action=norm_action,
+        hwnd=ctx["hwnd"],
+        focus_backend=focus_backend,
+        user32=user32,
+        view_fingerprint_fn=view_fingerprint_fn,
+        window_bounds_fn=window_bounds_fn,
+        cancel_event=cancel_event,
+        sleep_fn=sleep_fn,
+        t0=t0,
+    )
+    return acted, before_state
+
+
+_REAL_LOCATE_VISUAL_TARGET = locate_visual_target

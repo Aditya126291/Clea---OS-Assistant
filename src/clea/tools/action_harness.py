@@ -64,9 +64,19 @@ def capture_desktop_state(
     )
     if should_probe_cdp and (not proc_name or is_chromium_process(proc_name)):
         bridge = cdp_bridge or get_default_cdp_bridge()
+        raw_title = str(state.get("title") or "").strip()
+        raw_title_low = raw_title.lower()
+        is_regular_browser_title = raw_title_low.endswith(
+            (" - google chrome", " - microsoft edge", " - brave", " - chromium")
+        ) or raw_title_low in {"new tab", "google chrome", "microsoft edge", "brave", "chromium"}
+        eff_title_hint = (
+            None
+            if (getattr(bridge, "extension_connected", False) and is_regular_browser_title)
+            else (raw_title or None)
+        )
         with contextlib.suppress(Exception):
             cdp_state = bridge.get_active_page_state_sync(
-                title_hint=state["title"] or None,
+                title_hint=eff_title_hint,
                 preferred_browser=proc_name if is_chromium_process(proc_name) else None,
             )
             if isinstance(cdp_state, dict) and cdp_state.get("ok"):

@@ -1773,19 +1773,28 @@ async def test_cdp_bridge_ref_ownership_non_numeric_target_id_and_timeout_safety
             assert act_cdp_direct["target_id"] == "cdp-tab-1"
 
             # 5. Extension timeouts NEVER crash read-only or mutating CDPBridge operations!
-            #    - Read-only ops fall back cleanly to CDP.
+            #    - While the MV3 extension is still connected, read-only ops stay on
+            #      mv3_extension and return structured timeout (never probing/attaching CDP).
             ext_client.hang_methods.update({"tabs.list", "dom.snapshot", "dom.read_text"})
             listed = await cdp_bridge.list_tabs()
-            assert listed["ok"] is True
-            assert listed["transport"] == "cdp"
+            assert listed["ok"] is False
+            assert listed["status"] == "timeout"
+            assert listed["transport"] == "mv3_extension"
 
-            snap_timeout_fallback = await cdp_bridge.cdp_snapshot()
-            assert snap_timeout_fallback["ok"] is True
-            assert snap_timeout_fallback["transport"] == "cdp"
+            snap_timeout = await cdp_bridge.cdp_snapshot()
+            assert snap_timeout["ok"] is False
+            assert snap_timeout["status"] == "timeout"
+            assert snap_timeout["transport"] == "mv3_extension"
 
-            state_timeout_fallback = await cdp_bridge.cdp_get_active_page_state()
-            assert state_timeout_fallback["ok"] is True
-            assert state_timeout_fallback["transport"] == "cdp"
+            state_timeout = await cdp_bridge.cdp_get_active_page_state()
+            assert state_timeout["ok"] is False
+            assert state_timeout["status"] == "timeout"
+            assert state_timeout["transport"] == "mv3_extension"
+
+            text_timeout = await cdp_bridge.read_page_text()
+            assert text_timeout["ok"] is False
+            assert text_timeout["status"] == "timeout"
+            assert text_timeout["transport"] == "mv3_extension"
 
             # Mutating ops return structured timeout with goal_verified=False (no double-mutate)
             ext_client.hang_methods.update({"tabs.navigate", "tabs.open"})

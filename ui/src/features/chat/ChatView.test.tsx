@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { useCleaStore } from "@/protocol/store";
+import { QuickAskWindow } from "@/features/quick-ask/QuickAskWindow";
+import { mapTranscriptMessages, useCleaStore } from "@/protocol/store";
 import { ChatView } from "./ChatView";
 
 describe("ChatView", () => {
@@ -321,5 +322,245 @@ describe("ChatView", () => {
         },
       );
     });
+  });
+
+  it("renders visible reversible and read_only tool-call risk badges for live and hydrated messages", () => {
+    // 1. Hydrated transcript messages (e.g. after HUD reload / conversation.resume)
+    const hydrated = mapTranscriptMessages("sess-hydrated", [
+      { role: "user", text: "Open Hacker News and check elements" },
+      {
+        role: "assistant",
+        text: "Opened Hacker News and inspected the page.",
+        tool_calls: [
+          {
+            name: "open_url",
+            arguments: { url: "https://news.ycombinator.com" },
+            risk_level: "reversible",
+          },
+          {
+            name: "ui_snapshot",
+            arguments: { app_name: "chrome" },
+            risk_level: "read_only",
+          },
+        ],
+      },
+    ]);
+
+    useCleaStore.setState({
+      sessionId: "sess-hydrated",
+      messages: [
+        ...hydrated,
+        {
+          id: "u-live",
+          role: "user",
+          content: "Type verification text",
+          streaming: false,
+          toolCalls: [],
+          approvals: [],
+        },
+        {
+          id: "req-live",
+          role: "assistant",
+          content: "",
+          streaming: true,
+          toolCalls: [],
+          approvals: [],
+        },
+      ],
+    });
+
+    render(<ChatView />);
+
+    // Hydrated badges visible immediately
+    expect(screen.getByText("open_url")).toBeInTheDocument();
+    expect(screen.getByText("ui_snapshot")).toBeInTheDocument();
+
+    // 2. Live streaming tool calls arrive via events
+    act(() => {
+      useCleaStore.getState().applyEvent({
+        frame_type: "event",
+        request_id: "req-live",
+        event: "tool_call_started",
+        data: {
+          call_id: "live-1",
+          name: "gui_action",
+          arguments: { action: "type", text: "Batch 1 verified" },
+          risk_level: "reversible",
+        },
+      });
+      useCleaStore.getState().applyEvent({
+        frame_type: "event",
+        request_id: "req-live",
+        event: "tool_call_finished",
+        data: {
+          call_id: "live-1",
+          name: "gui_action",
+          is_error: false,
+          output: '{"ok":true}',
+          duration_ms: 19,
+        },
+      });
+      useCleaStore.getState().applyEvent({
+        frame_type: "event",
+        request_id: "req-live",
+        event: "assistant_token",
+        data: { text: "Typed Batch 1 verified." },
+      });
+    });
+
+    expect(screen.getByText("gui_action")).toBeInTheDocument();
+    const badges = screen.getAllByTestId("tool-call-risk-badge");
+    expect(badges).toHaveLength(3);
+    expect(badges.map((b) => b.getAttribute("data-risk-level"))).toEqual([
+      "reversible",
+      "read_only",
+      "reversible",
+    ]);
+    expect(badges[0]).toHaveTextContent("reversible");
+    expect(badges[1]).toHaveTextContent("read_only");
+    expect(badges[2]).toHaveTextContent("reversible");
+  });
+
+  it("renders tool-call risk badges visibly in QuickAskWindow HUD", () => {
+    useCleaStore.setState({
+      connectionState: "connected",
+      sessionId: "sess-hud",
+      messages: [
+        {
+          id: "u-hud",
+          role: "user",
+          content: "Open Notepad and type hello",
+          streaming: false,
+          toolCalls: [],
+          approvals: [],
+        },
+        {
+          id: "req-hud",
+          role: "assistant",
+          content: "Typed hello in Notepad.",
+          streaming: false,
+          toolCalls: [
+            {
+              callId: "hud-c1",
+              name: "open_or_focus_app",
+              arguments: { app_name: "notepad" },
+              riskLevel: "reversible",
+              status: "done",
+            },
+            {
+              callId: "hud-c2",
+              name: "ui_snapshot",
+              arguments: { app_name: "notepad" },
+              riskLevel: "read_only",
+              status: "done",
+            },
+          ],
+          approvals: [],
+        },
+      ],
+    });
+
+    render(<QuickAskWindow />);
+
+    expect(screen.getByTestId("quick-ask-tool-calls")).toBeInTheDocument();
+    expect(screen.getByText("open_or_focus_app")).toBeInTheDocument();
+    expect(screen.getByText("ui_snapshot")).toBeInTheDocument();
+    const badges = screen.getAllByTestId("tool-call-risk-badge");
+    expect(badges.map((b) => b.textContent)).toEqual(["reversible", "read_only"]);
+  });
+
+  it("isolates cross-session tool events, finalizes running tool calls on completion, and stores sessionId on conversation_created", () => {
+    window.sessionStorage.clear();
+    useCleaStore.setState({
+      connectionState: "connected",
+      sessionId: "sess-active",
+      messages: [
+        {
+          id: "u-1",
+          role: "user",
+          content: "Do work",
+          streaming: false,
+          toolCalls: [],
+          approvals: [],
+        },
+        {
+          id: "req-1",
+          role: "assistant",
+          content: "",
+          streaming: true,
+          toolCalls: [],
+          approvals: [],
+        },
+      ],
+    });
+
+    act(() => {
+      // Event from another session must be ignored
+      useCleaStore.getState().applyEvent({
+        frame_type: "event",
+        session_id: "sess-other",
+        request_id: "req-other",
+        event: "tool_call_started",
+        data: {
+          call_id: "other-1",
+          name: "delete_file",
+          arguments: {},
+          risk_level: "destructive",
+        },
+      });
+      // Event for active session is accepted (stays running)
+      useCleaStore.getState().applyEvent({
+        frame_type: "event",
+        session_id: "sess-active",
+        request_id: "req-1",
+        event: "tool_call_started",
+        data: {
+          call_id: "c-1",
+          name: "open_url",
+          arguments: { url: "https://example.com" },
+          risk_level: "reversible",
+        },
+      });
+    });
+
+    let msg = useCleaStore.getState().messages[1];
+    expect(msg.toolCalls).toHaveLength(1);
+    expect(msg.toolCalls[0].name).toBe("open_url");
+    expect(msg.toolCalls[0].status).toBe("running");
+
+    // conversation_updated finalizes lingering running tool calls
+    act(() => {
+      useCleaStore.getState().applyEvent({
+        frame_type: "event",
+        session_id: "sess-active",
+        request_id: "req-1",
+        event: "conversation_updated",
+        data: {
+          session_id: "sess-active",
+          request_id: "req-1",
+          assistant_message: "Done.",
+        },
+      });
+    });
+
+    msg = useCleaStore.getState().messages[1];
+    expect(msg.streaming).toBe(false);
+    expect(msg.toolCalls[0].status).toBe("done");
+
+    // conversation_created with open_in_ui persists sessionId to sessionStorage
+    act(() => {
+      useCleaStore.getState().applyEvent({
+        frame_type: "event",
+        event: "conversation_created",
+        data: {
+          session_id: "sess-created-voice",
+          title: "Voice Created",
+          open_in_ui: true,
+        },
+      });
+    });
+
+    expect(useCleaStore.getState().sessionId).toBe("sess-created-voice");
+    expect(window.sessionStorage.getItem("clea:active_session_id")).toBe("sess-created-voice");
   });
 });

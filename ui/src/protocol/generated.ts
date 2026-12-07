@@ -777,6 +777,11 @@ export type Pinned1 = boolean | null;
 export type UpdatedAt = string | null;
 export type UserMessage = string | null;
 export type AssistantMessage = string | null;
+export type ToolCalls =
+  | {
+      [k: string]: unknown | undefined;
+    }[]
+  | null;
 export type Turns = number | null;
 export type RequestId14 = string | null;
 export type FrameType85 = "event";
@@ -833,6 +838,11 @@ export type FiredAt1 = string;
 export type Status2 = "ok";
 export type SessionId103 = string;
 export type Text6 = string;
+export type ToolCalls1 =
+  | {
+      [k: string]: unknown | undefined;
+    }[]
+  | null;
 export type ActiveConversationId = string | null;
 export type ApprovalId3 = string;
 export type Decision2 = "allow" | "deny";
@@ -896,7 +906,7 @@ export type Title8 = string;
 export type Role1 = string;
 export type Text9 = string;
 export type Timestamp1 = string;
-export type ToolCalls = {
+export type ToolCalls2 = {
   [k: string]: unknown | undefined;
 }[];
 export type Messages = TranscriptMessageItem[];
@@ -924,7 +934,7 @@ export type Pinned3 = boolean;
 export type Role2 = "user" | "assistant";
 export type Text10 = string;
 export type Timestamp2 = string;
-export type ToolCalls1 = {
+export type ToolCalls3 = {
   [k: string]: unknown | undefined;
 }[];
 export type Messages1 = ConversationResumeMessage[];
@@ -1202,6 +1212,7 @@ export type ReusedBrowserWindow = boolean;
 export type TargetId = string | null;
 export type IsPwa = boolean | null;
 export type CdpUsed = boolean;
+export type Transport = ("mv3_extension" | "cdp") | null;
 export type BeforeUrl = string | null;
 export type AfterUrl = string | null;
 export type ProtocolScheme = string | null;
@@ -1309,6 +1320,7 @@ export type ImageMimeType = string | null;
 export type Ok24 = boolean;
 export type Status20 = string | null;
 export type Source5 = string | null;
+export type Transport1 = ("mv3_extension" | "cdp") | null;
 export type CdpAvailable = boolean | null;
 export type AccessibilityCoverage = ("chrome_only" | "sparse" | "rich") | null;
 export type Hint = string | null;
@@ -1354,6 +1366,7 @@ export type Error9 = string | null;
 export type Ok26 = boolean;
 export type Status22 = string;
 export type Source6 = string | null;
+export type Transport2 = ("mv3_extension" | "cdp") | null;
 export type Action12 = string;
 export type Method71 = string | null;
 export type Direction = string | null;
@@ -1407,6 +1420,7 @@ export type Error10 = string | null;
 export type Ok27 = boolean;
 export type Status23 = string | null;
 export type Source7 = string | null;
+export type Transport3 = ("mv3_extension" | "cdp") | null;
 export type SnapshotId = string;
 export type Hwnd4 = number | null;
 export type WindowTitle6 = string;
@@ -1444,6 +1458,7 @@ export type Elements1 = UiSnapshotElement[];
 export type Ok28 = boolean;
 export type Status24 = string;
 export type Source8 = string | null;
+export type Transport4 = ("mv3_extension" | "cdp") | null;
 export type SnapshotId1 = string;
 export type Action13 = string;
 export type Ref5 = string;
@@ -1504,6 +1519,7 @@ export type HeadingBefore = string | null;
 export type HeadingAfter = string | null;
 export type ExpectedBounds = number[] | null;
 export type ActualBounds = number[] | null;
+export type Cancelled1 = boolean | null;
 export type Reason9 = string | null;
 export type Error12 = string | null;
 export type Ok29 = boolean;
@@ -1513,6 +1529,7 @@ export type StepsExecuted = number;
 export type StepResults = {
   [k: string]: unknown | undefined;
 }[];
+export type Transport5 = ("mv3_extension" | "cdp") | null;
 export type StateDiff7 = {
   [k: string]: unknown | undefined;
 } | null;
@@ -1528,7 +1545,7 @@ export type VerificationScope7 =
     )
   | null;
 export type GoalVerified7 = boolean | null;
-export type Cancelled1 = boolean | null;
+export type Cancelled2 = boolean | null;
 export type Reason10 = string | null;
 export type Error13 = string | null;
 export type Ok30 = boolean;
@@ -1587,9 +1604,9 @@ export type StaleRef1 = boolean | null;
 export type RefsStale1 = boolean | null;
 export type Error14 = string | null;
 export type Message18 = string | null;
-export type Cancelled2 = boolean | null;
+export type Cancelled3 = boolean | null;
 export type Ok31 = boolean;
-export type Cancelled3 = boolean;
+export type Cancelled4 = boolean;
 export type CancelledCount = number;
 export type Ok32 = boolean;
 export type RepoPath1 = string;
@@ -2794,6 +2811,7 @@ export interface ConversationUpdatedData {
   updated_at?: UpdatedAt;
   user_message?: UserMessage;
   assistant_message?: AssistantMessage;
+  tool_calls?: ToolCalls;
   turns?: Turns;
   request_id?: RequestId14;
 }
@@ -2958,6 +2976,7 @@ export interface SessionNewResult {
 }
 export interface ChatSendResult {
   text: Text6;
+  tool_calls?: ToolCalls1;
 }
 export interface ChatFocusResult {
   active_conversation_id?: ActiveConversationId;
@@ -3057,7 +3076,7 @@ export interface TranscriptMessageItem {
   role: Role1;
   text: Text9;
   timestamp: Timestamp1;
-  tool_calls?: ToolCalls;
+  tool_calls?: ToolCalls2;
 }
 export interface DevEmitSampleTaskResult {
   status?: Status5;
@@ -3097,7 +3116,7 @@ export interface ConversationResumeMessage {
   role: Role2;
   text: Text10;
   timestamp?: Timestamp2;
-  tool_calls?: ToolCalls1;
+  tool_calls?: ToolCalls3;
 }
 export interface ConversationRenameResult {
   session_id: SessionId112;
@@ -3438,6 +3457,7 @@ export interface OsOpenUrlResult {
   target_id?: TargetId;
   is_pwa?: IsPwa;
   cdp_used?: CdpUsed;
+  transport?: Transport;
   before_url?: BeforeUrl;
   after_url?: AfterUrl;
   protocol_scheme?: ProtocolScheme;
@@ -3537,6 +3557,7 @@ export interface OsInspectUiElementsResult {
   ok?: Ok24;
   status?: Status20;
   source?: Source5;
+  transport?: Transport1;
   cdp_available?: CdpAvailable;
   accessibility_coverage?: AccessibilityCoverage;
   hint?: Hint;
@@ -3577,6 +3598,7 @@ export interface OsGuiActionResult {
   ok?: Ok26;
   status?: Status22;
   source?: Source6;
+  transport?: Transport2;
   action?: Action12;
   method?: Method71;
   direction?: Direction;
@@ -3621,6 +3643,7 @@ export interface OsUiSnapshotResult {
   ok?: Ok27;
   status?: Status23;
   source?: Source7;
+  transport?: Transport3;
   snapshot_id?: SnapshotId;
   hwnd?: Hwnd4;
   window_title?: WindowTitle6;
@@ -3662,6 +3685,7 @@ export interface OsUiActResult {
   ok?: Ok28;
   status?: Status24;
   source?: Source8;
+  transport?: Transport4;
   snapshot_id?: SnapshotId1;
   action?: Action13;
   ref?: Ref5;
@@ -3700,6 +3724,7 @@ export interface OsUiActResult {
   heading_after?: HeadingAfter;
   expected_bounds?: ExpectedBounds;
   actual_bounds?: ActualBounds;
+  cancelled?: Cancelled1;
   reason?: Reason9;
   error?: Error12;
   aborted_precondition?: PreconditionAbortInfo | null;
@@ -3723,12 +3748,13 @@ export interface OsUiBatchResult {
   status?: Status25;
   steps_executed?: StepsExecuted;
   step_results?: StepResults;
+  transport?: Transport5;
   state_diff?: StateDiff7;
   verification_scope?: VerificationScope7;
   goal_verified?: GoalVerified7;
   diff?: UiDiff | null;
   snapshot?: OsUiSnapshotResult | null;
-  cancelled?: Cancelled1;
+  cancelled?: Cancelled2;
   reason?: Reason10;
   error?: Error13;
   aborted_precondition?: PreconditionAbortInfo | null;
@@ -3779,12 +3805,12 @@ export interface OsLocateVisualTargetResult {
   refs_stale?: RefsStale1;
   error?: Error14;
   message?: Message18;
-  cancelled?: Cancelled2;
+  cancelled?: Cancelled3;
   aborted_precondition?: PreconditionAbortInfo | null;
 }
 export interface OsCancelInflightResult {
   ok?: Ok31;
-  cancelled?: Cancelled3;
+  cancelled?: Cancelled4;
   cancelled_count?: CancelledCount;
 }
 export interface WorkspaceGitInspectResult {

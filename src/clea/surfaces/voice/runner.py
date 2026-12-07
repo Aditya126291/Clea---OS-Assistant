@@ -3371,14 +3371,19 @@ class VoiceRunner:
                 ]
             )
 
-        async def _execute_rpc_tool(req: BaseRequest, *, error_prefix: str) -> None:
+        async def _execute_rpc_tool(
+            req: BaseRequest,
+            *,
+            error_prefix: str,
+            timeout: float = 10.0,
+        ) -> None:
             call_epoch = _CURRENT_TURN_EPOCH.get()
             should_diff = is_state_diff_tool(event.name, event.arguments)
             before_state = await self._capture_desktop_state() if should_diff else None
             is_err = False
             res_payload: dict[str, Any] = {}
             try:
-                res = await self._rpc(req, timeout=10.0)
+                res = await self._rpc(req, timeout=timeout)
                 if call_epoch is not None and call_epoch < self._turn_epoch:
                     return
                 res_payload = dict(res) if isinstance(res, dict) else {"result": res}
@@ -4742,6 +4747,7 @@ class VoiceRunner:
                     "double_click",
                     "right_click",
                     "move",
+                    "type",
                     "type_text",
                     "press",
                     "press_keys",
@@ -4850,7 +4856,7 @@ class VoiceRunner:
             should_diff = is_state_diff_tool(event.name, event.arguments)
             before_state = await self._capture_desktop_state() if should_diff else None
             try:
-                res = await self._rpc(req, timeout=15.0)
+                res = await self._rpc(req, timeout=20.0)
                 if call_epoch is not None and call_epoch < self._turn_epoch:
                     return
                 raw_dict = dict(res) if isinstance(res, dict) else {"result": res}
@@ -5036,6 +5042,7 @@ class VoiceRunner:
                     )
                 ),
                 error_prefix="Failed to execute ui_batch",
+                timeout=20.0,
             )
             return
 

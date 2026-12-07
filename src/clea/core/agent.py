@@ -648,6 +648,10 @@ def _is_mutating_tool(call_name: str, arguments: dict[str, Any] | None) -> bool:
         return str(args.get("action") or "").strip().lower() != "list"
     if name == "manage_file":
         return str(args.get("action") or "").strip().lower() not in ("read", "info", "list")
+    if name in ("locate_visual_target", "os.locate_visual_target"):
+        return str(args.get("action") or "locate").strip().lower() != "locate"
+    if name in ("gui_action", "os.gui_action"):
+        return str(args.get("action") or "").strip().lower() != "wait"
     return True
 
 
@@ -686,6 +690,17 @@ def _is_verification_unavailable(ver: dict[str, Any]) -> bool:
     return False
 
 
+_UI_INTERACTION_TOOLS: frozenset[str] = frozenset(
+    {
+        "gui_action",
+        "ui_act",
+        "ui_batch",
+        "click_ui_element",
+        "locate_visual_target",
+    }
+)
+
+
 def _detect_tool_failure(
     call: ToolCall,
     raw_result: Any,
@@ -694,10 +709,12 @@ def _detect_tool_failure(
 ) -> dict[str, Any] | None:
     """Return failure details if a tool call failed (`ok=False`) or was unverified."""
     if is_error:
+        detail = serialized_output.strip()[:240]
         return {
             "tool": call.name,
             "reason": "tool_error",
-            "detail": serialized_output.strip()[:240],
+            "detail": detail,
+            "unknown_tool": "unknown tool:" in detail.lower(),
         }
 
     data = _coerce_result_dict(raw_result, serialized_output)
@@ -1144,6 +1161,7 @@ class AgentLoop:
         tools_executed = 0
         status = "error"
         executed_tool_calls: list[dict[str, Any]] = []
+        session._last_turn_tool_calls = []  # type: ignore[attr-defined]
         launched_targets_in_turn: dict[str, dict[str, Any]] = {}
         failed_app_targets_in_turn: set[str] = set()
         unrecovered_failures: dict[str, dict[str, Any]] = {}
@@ -1286,6 +1304,7 @@ class AgentLoop:
                         user_text=user_text,
                     )
                     memory_ms += (time.perf_counter() - mem_post_start) * 1000.0
+                    session._last_turn_tool_calls = list(executed_tool_calls)  # type: ignore[attr-defined]
                     status = "ok"
                     return turn_text
 
@@ -1548,6 +1567,8 @@ class AgentLoop:
 
                     if on_tool_end is not None:
                         await on_tool_end(call, output, is_error)
+                    if executed_tool_calls:
+                        executed_tool_calls[-1]["is_error"] = bool(is_error)
 
                     tool_msg = Message(
                         role="tool",
@@ -1591,6 +1612,7 @@ class AgentLoop:
                             user_text=user_text,
                         )
                         memory_ms += (time.perf_counter() - mem_post_start) * 1000.0
+                        session._last_turn_tool_calls = list(executed_tool_calls)  # type: ignore[attr-defined]
                         status = "interrupted"
                         return interrupted_reply
 
@@ -1608,9 +1630,17 @@ class AgentLoop:
                             unrecovered_failures[target_key] = failure_info
                         else:
                             unrecovered_failures.pop(target_key, None)
-                            for k in list(unrecovered_failures.keys()):
-                                if k.startswith(f"{tool_key}:") or (
-                                    launch_info is not None and k == f"launch:{launch_info[1]}"
+                            is_ui_tool = tool_key in _UI_INTERACTION_TOOLS
+                            for k, prev_fail in list(unrecovered_failures.items()):
+                                prev_tool = str(prev_fail.get("tool") or "").strip().lower()
+                                if (
+                                    k.startswith(f"{tool_key}:")
+                                    or (
+                                        launch_info is not None
+                                        and k == f"launch:{launch_info[1]}"
+                                    )
+                                    or prev_fail.get("unknown_tool") is True
+                                    or (is_ui_tool and prev_tool in _UI_INTERACTION_TOOLS)
                                 ):
                                     unrecovered_failures.pop(k, None)
 
@@ -1641,6 +1671,7 @@ class AgentLoop:
                 user_text=user_text,
             )
             memory_ms += (time.perf_counter() - mem_post_start) * 1000.0
+            session._last_turn_tool_calls = list(executed_tool_calls)  # type: ignore[attr-defined]
             status = "max_tool_rounds"
             return fallback
         except (Exception, asyncio.CancelledError):

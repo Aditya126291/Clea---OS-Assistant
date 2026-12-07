@@ -34,6 +34,9 @@ export function ToolCallCard({ call }: ToolCallCardProps) {
       }
       badge={
         <Badge
+          data-testid="tool-call-risk-badge"
+          data-risk-level={call.riskLevel}
+          className="shrink-0"
           variant={
             call.riskLevel === "destructive"
               ? "danger"

@@ -1370,11 +1370,13 @@ def default_voice_tools() -> list[VoiceToolDeclaration]:
         VoiceToolDeclaration(
             name="locate_visual_target",
             description=(
-                "Step 4 visual target grounding fallback for unlabeled icons, thumbnails, or "
-                "canvas controls not covered by Browser DOM ('b#'), COM UIA ('e#'), or WinRT OCR "
-                "text ('o#'). Captures one local window frame internally with Set-of-Mark hints "
-                "and returns compact JSON with a 'v#' ref, physical coordinates, confidence, and "
-                "optional verified click outcome (zero image frames injected into the call)."
+                "Step 4 visual target grounding fallback for icon-only controls, thumbnails, "
+                "promotional modal close ('×') buttons, or canvas controls not covered by Browser "
+                "DOM ('b#'), COM UIA ('e#'), or WinRT OCR text ('o#')—use this instead of "
+                "refusing icon-only targets (e.g. Shuffle, Play/Pause, gear/menu, or Close icons). "
+                "Captures one local window frame internally with Set-of-Mark hints and returns "
+                "compact JSON with a 'v#' ref, physical coordinates, confidence, and optional "
+                "verified click outcome (zero image frames injected into the call)."
             ),
             parameters_schema={
                 "type": "object",

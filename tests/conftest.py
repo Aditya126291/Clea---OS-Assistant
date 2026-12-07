@@ -29,10 +29,12 @@ def _sandbox_clea_environment(
     clea_data = tmp_path_factory.mktemp("clea_data")
     (clea_data / "logs").mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("CLEA_DATA_DIR", str(clea_data))
-    # Keep unit tests strictly offline and isolated from host wake-word/VAD env overrides.
+    # Keep unit tests strictly offline and isolated from host wake-word/VAD/model env overrides.
     monkeypatch.setenv("CLEA_WAKEWORD_AUTO_DOWNLOAD", "0")
     monkeypatch.delenv("CLEA_WAKEWORD_MODEL_PATH", raising=False)
     monkeypatch.delenv("CLEA_VAD_SILENCE_DURATION_MS", raising=False)
+    monkeypatch.delenv("CLEA_MODEL", raising=False)
+    monkeypatch.delenv("CLEA_VISION_GROUND_MODEL", raising=False)
     # Never auto-attach to the user's live Chrome during pytest runs.
     monkeypatch.setenv("CLEA_CDP_DISABLE_AUTO_DISCOVERY", "1")
     monkeypatch.delenv("CLEA_CDP_WS_URL", raising=False)

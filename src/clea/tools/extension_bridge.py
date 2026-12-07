@@ -958,6 +958,7 @@ class ExtensionBridge:
         *,
         prefer_pwa: bool | None = False,
         title_hint: str | None = None,
+        preferred_tab_id: int | None = None,
     ) -> ExtensionTabInfo | None:
         """Select the best matching tab strictly respecting PWA vs regular-tab boundaries."""
         if not tabs:
@@ -983,7 +984,7 @@ class ExtensionBridge:
         hint_raw_low = " ".join((title_hint or "").strip().lower().split())
         hint_clean = _strip_browser_title_suffix(hint_raw_low)
 
-        def _score(t: ExtensionTabInfo) -> tuple[int, int, int, int, int]:
+        def _score(t: ExtensionTabInfo) -> tuple[int, int, int, int, int, int]:
             t_url_clean = (t.url or "").strip().lower()
             t_origin = _extract_origin(t.url)
             t_host = _normalize_host(t.url)
@@ -1035,9 +1036,24 @@ class ExtensionBridge:
                     title_rank = 2
                     title_specificity = len(t_title_clean)
 
-            focus_rank = 2 if t.focused else (1 if t.active else 0)
+            apply_preferred = match_rank == 0 and title_rank == 0
+            is_preferred = (
+                1
+                if (apply_preferred and preferred_tab_id is not None and t.id == preferred_tab_id)
+                else 0
+            )
             non_blank = 0 if t.url.startswith(("about:blank", "chrome://newtab")) else 1
-            return (match_rank, title_rank, title_specificity, focus_rank, non_blank)
+            if t.focused and non_blank:
+                focus_rank = 4
+            elif t.active and is_preferred and non_blank:
+                focus_rank = 3
+            elif t.active or t.focused:
+                focus_rank = 2
+            elif is_preferred:
+                focus_rank = 1
+            else:
+                focus_rank = 0
+            return (match_rank, title_rank, title_specificity, focus_rank, is_preferred, non_blank)
 
         best = max(pool, key=_score)
         if prefer_pwa is True and (origin_or_host or title_hint):
@@ -1054,11 +1070,14 @@ class ExtensionBridge:
         title_hint: str | None = None,
     ) -> ExtensionTabInfo | None:
         tabs = await self.list_tabs()
+        with self._cache_lock:
+            pref_id = self._last_tab_id
         return self.select_tab(
             tabs,
             origin_or_host,
             prefer_pwa=prefer_pwa,
             title_hint=title_hint,
+            preferred_tab_id=pref_id,
         )
 
     async def _resolve_tab(
@@ -1079,11 +1098,14 @@ class ExtensionBridge:
                     return t
             return None
         tabs = await self.list_tabs()
+        with self._cache_lock:
+            pref_id = self._last_tab_id
         return self.select_tab(
             tabs,
             origin_or_host,
             prefer_pwa=prefer_pwa,
             title_hint=title_hint,
+            preferred_tab_id=pref_id,
         )
 
     # ------------------------------------------------------------------ High-level operations
@@ -1114,6 +1136,9 @@ class ExtensionBridge:
         ok = bool(res.get("ok"))
         tab_dict = res.get("tab") if isinstance(res.get("tab"), dict) else {}
         resolved_id = res.get("tab_id", tab_dict.get("id"))
+        if ok and isinstance(resolved_id, int) and not isinstance(resolved_id, bool):
+            with self._cache_lock:
+                self._last_tab_id = resolved_id
         return {
             "ok": ok,
             "transport": "mv3_extension",
@@ -1438,6 +1463,8 @@ class ExtensionBridge:
         before_title = str(res.get("before_title") or chosen.title)
         after_title = str(res.get("after_title") or res.get("title") or before_title)
         changed = (before_url != after_url) or (before_title != after_title)
+        with self._cache_lock:
+            self._last_tab_id = chosen.id
         state_diff = {
             "changed": changed,
             "window_changed": False,

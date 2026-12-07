@@ -977,6 +977,7 @@ class SessionNewResult(_Model):
 
 class ChatSendResult(_Model):
     text: str
+    tool_calls: list[dict[str, Any]] | None = None
 
 
 class ChatFocusResult(_Model):
@@ -1576,6 +1577,7 @@ class OsOpenUrlResult(_Model):
     target_id: str | None = None
     is_pwa: bool | None = None
     cdp_used: bool = False
+    transport: Literal["mv3_extension", "cdp"] | None = None
     before_url: str | None = None
     after_url: str | None = None
     protocol_scheme: str | None = None
@@ -1687,6 +1689,7 @@ class OsInspectUiElementsResult(_Model):
     ok: bool = True
     status: str | None = None
     source: str | None = None
+    transport: Literal["mv3_extension", "cdp"] | None = None
     cdp_available: bool | None = None
     accessibility_coverage: AccessibilityCoverage | None = None
     hint: str | None = None
@@ -1720,6 +1723,7 @@ class OsGuiActionResult(_Model):
     ok: bool = True
     status: str = "completed"
     source: str | None = None
+    transport: Literal["mv3_extension", "cdp"] | None = None
     action: str = ""
     method: str | None = None
     direction: str | None = None
@@ -1782,6 +1786,7 @@ class OsUiSnapshotResult(_Model):
     ok: bool = True
     status: str | None = None
     source: str | None = None
+    transport: Literal["mv3_extension", "cdp"] | None = None
     snapshot_id: str = ""
     hwnd: int | None = None
     window_title: str = ""
@@ -1824,6 +1829,7 @@ class OsUiActResult(_Model):
     ok: bool = True
     status: str = "completed"
     source: str | None = None
+    transport: Literal["mv3_extension", "cdp"] | None = None
     snapshot_id: str = ""
     action: str = ""
     ref: str = ""
@@ -1862,6 +1868,7 @@ class OsUiActResult(_Model):
     heading_after: str | None = None
     expected_bounds: list[int] | None = None
     actual_bounds: list[int] | None = None
+    cancelled: bool | None = None
     reason: str | None = None
     error: str | None = None
     aborted_precondition: PreconditionAbortInfo | None = None
@@ -1878,6 +1885,7 @@ class OsUiBatchResult(_Model):
     ] = "completed"
     steps_executed: int = 0
     step_results: list[dict[str, Any]] = Field(default_factory=list)
+    transport: Literal["mv3_extension", "cdp"] | None = None
     state_diff: dict[str, Any] | None = None
     verification_scope: VerificationScope | None = None
     goal_verified: bool | None = None
@@ -2219,6 +2227,7 @@ class ConversationUpdatedData(_Model):
     updated_at: str | None = None
     user_message: str | None = None
     assistant_message: str | None = None
+    tool_calls: list[dict[str, Any]] | None = None
     turns: int | None = None
     request_id: str | None = None
 

@@ -387,7 +387,7 @@ export function ChatView() {
                   ) : (
                     <div className="space-y-3">
                       {msg.toolCalls.length > 0 && (
-                        <div className="space-y-2">
+                        <div data-testid="message-tool-calls" className="space-y-2">
                           {msg.toolCalls.map((call) => (
                             <ToolCallCard key={call.callId} call={call} />
                           ))}

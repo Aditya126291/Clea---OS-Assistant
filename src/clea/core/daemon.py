@@ -79,6 +79,7 @@ from clea.core.protocol import (
     TranscriptSummaryItem,
     UiNavigateData,
     UiNavigateEvent,
+    UiSnapshotElement,
     VoiceConversationListItem,
     VoiceConversationTurnItem,
     VoiceHistoryMessageItem,
@@ -1436,11 +1437,36 @@ class CleaDaemon:
             except asyncio.CancelledError:
                 cancel_ev.set()
                 with contextlib.suppress(Exception):
-                    await self._respond(
-                        conn.ws,
-                        req,
-                        error="os_action_cancelled",
-                    )
+                    model_cls = METHOD_RESULTS.get(getattr(req, "method", ""))
+                    if model_cls is not None:
+                        fields = getattr(model_cls, "model_fields", {})
+                        payload: dict[str, Any] = {}
+                        if "ok" in fields:
+                            payload["ok"] = False
+                        if "status" in fields:
+                            payload["status"] = "cancelled"
+                        if "cancelled" in fields:
+                            payload["cancelled"] = True
+                        if "error" in fields:
+                            payload["error"] = "os_action_cancelled"
+                        if "verification_scope" in fields:
+                            payload["verification_scope"] = "dispatch_only"
+                        if "goal_verified" in fields:
+                            payload["goal_verified"] = False
+                        p_obj = getattr(req, "params", None)
+                        if (
+                            "action" in fields
+                            and hasattr(p_obj, "action")
+                            and p_obj.action is not None
+                        ):
+                            payload["action"] = p_obj.action
+                        await self._respond(conn.ws, req, model_cls(**payload))
+                    else:
+                        await self._respond(
+                            conn.ws,
+                            req,
+                            error="os_action_cancelled",
+                        )
             except ConnectionClosed:
                 cancel_ev.set()
             except Exception as exc:
@@ -1471,7 +1497,20 @@ class CleaDaemon:
     async def _handle_os_cancel_inflight(self, conn: _Connection, req: Any) -> None:
         ws = conn.ws
         reason = getattr(req.params, "reason", "user_cancelled")
-        count = cancel_inflight_os_actions()
+        ev_count = cancel_inflight_os_actions()
+        tasks_to_cancel: list[asyncio.Task[Any]] = []
+        for task in list(self._os_inflight_tasks):
+            if task.done():
+                self._os_inflight_tasks.discard(task)
+                continue
+            ev = getattr(task, "_clea_cancel_ev", None)
+            if isinstance(ev, threading.Event):
+                ev.set()
+            self._os_inflight_tasks.discard(task)
+            tasks_to_cancel.append(task)
+        for task in tasks_to_cancel:
+            task.cancel()
+        count = max(ev_count, len(tasks_to_cancel))
         self._audit_log("os_cancel_inflight", reason=reason, cancelled_count=count)
         model_cls = METHOD_RESULTS["os.cancel_inflight"]
         await self._respond(
@@ -3789,6 +3828,9 @@ class CleaDaemon:
         }
         if browser_transport:
             audit_open_url["transport"] = browser_transport
+            if isinstance(res, dict) and not res.get("transport"):
+                res = dict(res)
+                res["transport"] = browser_transport
         self._audit_log("os_open_url", **audit_open_url)
         model_cls = METHOD_RESULTS["os.open_url"]
         valid_fields = set(model_cls.model_fields.keys())
@@ -4175,11 +4217,17 @@ class CleaDaemon:
         ) as exc:
             await self._respond(ws, req, error=str(exc).strip() or type(exc).__name__)
             return
-        self._audit_log(
-            "os_inspect_ui_elements",
-            app_name=req.params.app_name,
-            count=res.get("count"),
-        )
+        insp_transport = self._resolve_browser_transport(res)
+        audit_insp: dict[str, Any] = {
+            "app_name": req.params.app_name,
+            "count": res.get("count"),
+        }
+        if insp_transport:
+            audit_insp["transport"] = insp_transport
+            if isinstance(res, dict) and not res.get("transport"):
+                res = dict(res)
+                res["transport"] = insp_transport
+        self._audit_log("os_inspect_ui_elements", **audit_insp)
         model_cls = METHOD_RESULTS["os.inspect_ui_elements"]
         valid_fields = set(model_cls.model_fields.keys())
         filtered = {k: v for k, v in res.items() if k in valid_fields}
@@ -4357,8 +4405,8 @@ class CleaDaemon:
                 if not is_wait_action
                 else None
             )
-            try:
-                res = await asyncio.to_thread(
+            gui_future = asyncio.ensure_future(
+                asyncio.to_thread(
                     gui_action,
                     p.action,
                     p.x,
@@ -4372,6 +4420,37 @@ class CleaDaemon:
                     **extra_gui_kwargs,
                     **guard_kwargs,
                 )
+            )
+            try:
+                res = await asyncio.shield(gui_future)
+            except ActionCancelledError:
+                res = {
+                    "ok": False,
+                    "status": "cancelled",
+                    "action": p.action,
+                    "cancelled": True,
+                    "error": "os_action_cancelled",
+                    "verification_scope": "dispatch_only",
+                    "goal_verified": False,
+                }
+            except asyncio.CancelledError:
+                if cancel_ev is not None:
+                    cancel_ev.set()
+                try:
+                    res = await asyncio.wait_for(asyncio.shield(gui_future), timeout=0.05)
+                except Exception:
+                    gui_future.add_done_callback(
+                        lambda f: f.exception() if not f.cancelled() else None
+                    )
+                    res = {
+                        "ok": False,
+                        "status": "cancelled",
+                        "action": p.action,
+                        "cancelled": True,
+                        "error": "os_action_cancelled",
+                        "verification_scope": "dispatch_only",
+                        "goal_verified": False,
+                    }
             except PreconditionFailedError as exc:
                 res = exc.to_abort_payload()
                 res["action"] = p.action
@@ -4397,13 +4476,18 @@ class CleaDaemon:
                 )
                 await self._respond(ws, req, error=err_msg)
                 return
-        res = await self._attach_state_diff(
-            res,
-            before_state,
-            include_view_fingerprint=not is_wait_action,
-            cancel_event=cancel_ev,
-            target_hwnd=p.expected_hwnd,
+        is_cancelled_gui = isinstance(res, dict) and (
+            res.get("cancelled") is True
+            or str(res.get("status") or "").strip().lower() == "cancelled"
         )
+        if not is_cancelled_gui:
+            res = await self._attach_state_diff(
+                res,
+                before_state,
+                include_view_fingerprint=not is_wait_action,
+                cancel_event=cancel_ev,
+                target_hwnd=p.expected_hwnd,
+            )
         res = apply_verification_metadata("gui_action", res, action=p.action)
         sd_changed, view_changed, after_hwnd = self._state_diff_telemetry(res)
         gui_transport = self._resolve_browser_transport(res)
@@ -4439,6 +4523,9 @@ class CleaDaemon:
         }
         if gui_transport:
             audit_gui["transport"] = gui_transport
+            if isinstance(res, dict) and not res.get("transport"):
+                res = dict(res)
+                res["transport"] = gui_transport
         self._audit_log("os_gui_action", **audit_gui)
         model_cls = METHOD_RESULTS["os.gui_action"]
         valid_fields = set(model_cls.model_fields.keys())
@@ -4490,11 +4577,32 @@ class CleaDaemon:
         }
         if snap_transport:
             audit_snap["transport"] = snap_transport
+            if isinstance(res, dict) and not res.get("transport"):
+                res = dict(res)
+                res["transport"] = snap_transport
         self._audit_log("os_ui_snapshot", **audit_snap)
         model_cls = METHOD_RESULTS["os.ui_snapshot"]
-        valid_fields = set(model_cls.model_fields.keys())
-        filtered = {k: v for k, v in res.items() if k in valid_fields}
+        filtered = self._sanitize_ui_snapshot_payload(res)
         await self._respond(ws, req, model_cls.model_validate(filtered))
+
+    @staticmethod
+    def _sanitize_ui_snapshot_payload(snap: Any) -> Any:
+        """Filter a UI snapshot dict (and its elements) to OsUiSnapshotResult fields."""
+        if not isinstance(snap, dict):
+            return snap
+        snap_cls = METHOD_RESULTS["os.ui_snapshot"]
+        valid_snap_fields = set(snap_cls.model_fields.keys())
+        filtered_snap = {k: v for k, v in snap.items() if k in valid_snap_fields}
+        raw_elements = filtered_snap.get("elements")
+        if isinstance(raw_elements, list):
+            elem_fields = set(UiSnapshotElement.model_fields.keys())
+            filtered_snap["elements"] = [
+                {ek: ev for ek, ev in item.items() if ek in elem_fields}
+                if isinstance(item, dict)
+                else item
+                for item in raw_elements
+            ]
+        return filtered_snap
 
     @staticmethod
     def _strip_view_fingerprint_fields(state: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -4535,7 +4643,21 @@ class CleaDaemon:
         p = req.params
         cancel_ev = self._current_task_cancel_event()
         if cancel_ev is not None and cancel_ev.is_set():
-            await self._respond(ws, req, error="os_action_cancelled")
+            model_cls = METHOD_RESULTS["os.ui_act"]
+            await self._respond(
+                ws,
+                req,
+                model_cls(
+                    ok=False,
+                    status="cancelled",
+                    action=p.action,
+                    ref=p.ref,
+                    cancelled=True,
+                    error="os_action_cancelled",
+                    verification_scope="dispatch_only",
+                    goal_verified=False,
+                ),
+            )
             return
         ref_norm = str(p.ref or "").strip().lstrip("@").lower()
         is_pixel_ref = (
@@ -4570,7 +4692,21 @@ class CleaDaemon:
         capture_before_view = not (is_pixel_ref and "view_fingerprint_fn" in sig_params)
         async with self._os_input_exec_lock:
             if cancel_ev is not None and cancel_ev.is_set():
-                await self._respond(ws, req, error="os_action_cancelled")
+                model_cls = METHOD_RESULTS["os.ui_act"]
+                await self._respond(
+                    ws,
+                    req,
+                    model_cls(
+                        ok=False,
+                        status="cancelled",
+                        action=p.action,
+                        ref=p.ref,
+                        cancelled=True,
+                        error="os_action_cancelled",
+                        verification_scope="dispatch_only",
+                        goal_verified=False,
+                    ),
+                )
                 return
             before_state = await self._capture_desktop_state(
                 include_view_fingerprint=capture_before_view,
@@ -4584,6 +4720,17 @@ class CleaDaemon:
                     p.value,
                     **act_kwargs,
                 )
+            except ActionCancelledError:
+                res = {
+                    "ok": False,
+                    "status": "cancelled",
+                    "action": p.action,
+                    "ref": p.ref,
+                    "cancelled": True,
+                    "error": "os_action_cancelled",
+                    "verification_scope": "dispatch_only",
+                    "goal_verified": False,
+                }
             except PreconditionFailedError as exc:
                 res = exc.to_abort_payload()
                 res["ref"] = p.ref
@@ -4641,10 +4788,15 @@ class CleaDaemon:
         }
         if act_transport:
             audit_act["transport"] = act_transport
+            if isinstance(res, dict) and not res.get("transport"):
+                res = dict(res)
+                res["transport"] = act_transport
         self._audit_log("os_ui_act", **audit_act)
         model_cls = METHOD_RESULTS["os.ui_act"]
         valid_fields = set(model_cls.model_fields.keys())
         filtered = {k: v for k, v in res.items() if k in valid_fields}
+        if isinstance(filtered.get("snapshot"), dict):
+            filtered["snapshot"] = self._sanitize_ui_snapshot_payload(filtered["snapshot"])
         await self._respond(ws, req, model_cls.model_validate(filtered))
 
     async def _handle_os_ui_batch(self, conn: _Connection, req: Any) -> None:
@@ -4690,6 +4842,17 @@ class CleaDaemon:
                     **cancel_kwargs,
                     **guard_kwargs,
                 )
+            except ActionCancelledError:
+                res = {
+                    "ok": False,
+                    "status": "cancelled",
+                    "cancelled": True,
+                    "steps_executed": 0,
+                    "step_results": [],
+                    "error": "os_action_cancelled",
+                    "verification_scope": "dispatch_only",
+                    "goal_verified": False,
+                }
             except PreconditionFailedError as exc:
                 res = exc.to_abort_payload()
                 res["steps_executed"] = 0
@@ -4704,22 +4867,48 @@ class CleaDaemon:
             ) as exc:
                 await self._respond(ws, req, error=str(exc).strip() or type(exc).__name__)
                 return
-        res = await self._attach_state_diff(res, before_state)
-        res = apply_verification_metadata("ui_batch", res)
-        self._audit_log(
-            "os_ui_batch",
-            steps_executed=res.get("steps_executed"),
-            status=res.get("status"),
-            reason=res.get("reason"),
-            goal_verified=res.get("goal_verified"),
+        is_cancelled_batch = isinstance(res, dict) and (
+            res.get("cancelled") is True
+            or str(res.get("status") or "").strip().lower() == "cancelled"
         )
+        if not is_cancelled_batch:
+            res = await self._attach_state_diff(res, before_state)
+        res = apply_verification_metadata("ui_batch", res)
+        batch_transport = self._resolve_browser_transport(res)
+        if not batch_transport and isinstance(res, dict):
+            for step_r in res.get("step_results") or []:
+                if isinstance(step_r, dict):
+                    t = self._resolve_browser_transport(step_r)
+                    if t:
+                        batch_transport = t
+                        break
+        if not batch_transport and isinstance(res, dict) and isinstance(res.get("snapshot"), dict):
+            batch_transport = self._resolve_browser_transport(res["snapshot"])
+        if batch_transport and isinstance(res, dict) and not res.get("transport"):
+            res = dict(res)
+            res["transport"] = batch_transport
+        audit_batch: dict[str, Any] = {
+            "steps_executed": res.get("steps_executed"),
+            "status": res.get("status"),
+            "reason": res.get("reason"),
+            "goal_verified": res.get("goal_verified"),
+        }
+        if batch_transport:
+            audit_batch["transport"] = batch_transport
+        self._audit_log("os_ui_batch", **audit_batch)
         model_cls = METHOD_RESULTS["os.ui_batch"]
         valid_fields = set(model_cls.model_fields.keys())
         filtered = {k: v for k, v in res.items() if k in valid_fields}
+        if isinstance(filtered.get("snapshot"), dict):
+            filtered["snapshot"] = self._sanitize_ui_snapshot_payload(filtered["snapshot"])
         await self._respond(ws, req, model_cls.model_validate(filtered))
 
     async def _handle_os_locate_visual_target(self, conn: _Connection, req: Any) -> None:
-        from clea.tools.visual_grounding import locate_visual_target
+        from clea.tools.visual_grounding import (
+            _REAL_LOCATE_VISUAL_TARGET,
+            locate_visual_target,
+            locate_visual_target_async,
+        )
 
         ws = conn.ws
         p = req.params
@@ -4806,19 +4995,32 @@ class CleaDaemon:
         before_state: dict[str, Any] | None = None
         capture_before_view = "view_fingerprint_fn" not in sig_params
         try:
-            if is_mutating:
-                async with self._os_input_exec_lock:
-                    if cancel_ev is not None and cancel_ev.is_set():
-                        await self._respond(ws, req, _cancelled_response())
-                        return
+            if locate_visual_target is _REAL_LOCATE_VISUAL_TARGET:
+                # Never hold _os_input_exec_lock across DWM capture or the remote Gemini call;
+                # locate_visual_target_async acquires action_lock ONLY briefly for Phase 3 click.
+                async def _capture_before() -> dict[str, Any] | None:
+                    return await self._capture_desktop_state(
+                        include_view_fingerprint=capture_before_view,
+                        allow_live_cdp=False,
+                    )
+
+                res, before_state = await locate_visual_target_async(
+                    p.target_description,
+                    p.app_name,
+                    action_norm,  # type: ignore[arg-type]
+                    include_som,
+                    action_lock=self._os_input_exec_lock if is_mutating else None,
+                    before_state_capture=_capture_before if is_mutating else None,
+                    **extra_kwargs,
+                )
+            else:
+                if is_mutating:
                     before_state = await self._capture_desktop_state(
                         include_view_fingerprint=capture_before_view,
                         allow_live_cdp=False,
                     )
-                    res = await _invoke_locate()
-            else:
                 res = await _invoke_locate()
-        except ActionCancelledError:
+        except (ActionCancelledError, asyncio.CancelledError):
             self._audit_log(
                 "os_locate_visual_target",
                 action=action_norm,
@@ -5311,6 +5513,7 @@ class CleaDaemon:
             # doesn't collide with post-turn status persistence or broadcasts.
             self._release_busy_session(session.id, request_id)
             await task_status("succeeded")
+            turn_tool_calls = getattr(session, "_last_turn_tool_calls", None) or None
             for c in list(self._connections):
                 if (ws is None or c.ws != ws) and (not c.is_voice or not broadcast_all_ui):
                     with contextlib.suppress(ConnectionClosed):
@@ -5322,6 +5525,7 @@ class CleaDaemon:
                                 data=ConversationUpdatedData(
                                     session_id=session.id,
                                     assistant_message=reply,
+                                    tool_calls=turn_tool_calls,
                                     turns=(len(session.messages) + 1) // 2,
                                     request_id=request_id,
                                 ),
@@ -5329,7 +5533,10 @@ class CleaDaemon:
                         )
             if ws is not None and req is not None:
                 await self._respond(
-                    ws, req, METHOD_RESULTS["chat.send"](text=reply), session_id=session.id
+                    ws,
+                    req,
+                    METHOD_RESULTS["chat.send"](text=reply, tool_calls=turn_tool_calls),
+                    session_id=session.id,
                 )
         finally:
             if self._active_task_handles.get(request_id) is asyncio.current_task():

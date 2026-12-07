@@ -193,6 +193,40 @@ function isRiskTier(value: unknown): value is RiskTier {
   return value === "read_only" || value === "reversible" || value === "destructive";
 }
 
+const ACTIVE_SESSION_STORAGE_KEY = "clea:active_session_id";
+
+function isQuickAskWindow(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    return new URLSearchParams(window.location.search).get("window") === "quick-ask";
+  } catch {
+    return false;
+  }
+}
+
+function readStoredSessionId(): string | null {
+  if (typeof window === "undefined" || isQuickAskWindow()) return null;
+  try {
+    const raw = window.sessionStorage.getItem(ACTIVE_SESSION_STORAGE_KEY);
+    return raw && raw.trim() ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredSessionId(sessionId: string | null): void {
+  if (typeof window === "undefined" || isQuickAskWindow()) return;
+  try {
+    if (sessionId && sessionId.trim()) {
+      window.sessionStorage.setItem(ACTIVE_SESSION_STORAGE_KEY, sessionId.trim());
+    } else {
+      window.sessionStorage.removeItem(ACTIVE_SESSION_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors in restricted contexts
+  }
+}
+
 const FALLBACK_REVERSIBLE_OS_TOOLS = new Set([
   "gui_action",
   "open_url",
@@ -201,6 +235,14 @@ const FALLBACK_REVERSIBLE_OS_TOOLS = new Set([
   "open_or_focus_app",
   "click_ui_element",
   "locate_visual_target",
+  "control_system",
+  "control_media_volume",
+  "write_clipboard",
+  "transform_clipboard",
+  "save_clipboard_to_file",
+  "open_path_or_url",
+  "manage_window",
+  "manage_file",
 ]);
 
 export function resolveToolRiskLevel(
@@ -235,7 +277,23 @@ export function resolveToolRiskLevel(
   return "read_only";
 }
 
-function mapTranscriptMessages(
+function mapToolCallRecord(
+  tc: Record<string, unknown>,
+  callId: string,
+  tools?: SettingsGetResult["tools"],
+) {
+  return {
+    callId,
+    name: (tc.name as string) || "tool",
+    arguments: (tc.arguments as Record<string, unknown>) || {},
+    riskLevel: resolveToolRiskLevel(tc, tools),
+    status: (tc.is_error === true ? "error" : "done") as "error" | "done",
+    output: typeof tc.output === "string" ? tc.output : undefined,
+    durationMs: typeof tc.duration_ms === "number" ? tc.duration_ms : undefined,
+  };
+}
+
+export function mapTranscriptMessages(
   sessionId: string,
   rawMessages: ReadonlyArray<{
     role: string;
@@ -249,14 +307,9 @@ function mapTranscriptMessages(
     role: (m.role === "user" ? "user" : "assistant") as "user" | "assistant",
     content: m.text,
     streaming: false,
-    toolCalls: (m.tool_calls || []).map((tc, tcIdx) => ({
-      callId: `tc-${idx}-${tcIdx}`,
-      name: (tc.name as string) || "tool",
-      arguments: (tc.arguments as Record<string, unknown>) || {},
-      riskLevel: resolveToolRiskLevel(tc, tools),
-      status: "done" as const,
-      output: typeof tc.output === "string" ? tc.output : undefined,
-    })),
+    toolCalls: (m.tool_calls || []).map((tc, tcIdx) =>
+      mapToolCallRecord(tc, `tc-${idx}-${tcIdx}`, tools),
+    ),
     approvals: [],
   }));
 }
@@ -352,8 +405,11 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
               : t,
           ),
         }));
-        const currentSid = get().sessionId;
+        const currentSid = get().sessionId || readStoredSessionId();
         if (currentSid) {
+          if (get().sessionId !== currentSid) {
+            set({ sessionId: currentSid, resumedSessionId: currentSid });
+          }
           if (get().activeView === "chat") {
             notifyChatFocus(currentSid);
           } else {
@@ -364,25 +420,18 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
             .then((res) => {
               if (get().messages.length === 0 && res.messages) {
                 set({
-                  messages: res.messages.map((m, idx) => ({
-                    id: `resumed-${res.session_id}-${idx}`,
-                    role: m.role as "user" | "assistant",
-                    content: m.text,
-                    streaming: false,
-                    toolCalls: (m.tool_calls || []).map((tc, tcIdx) => ({
-                      callId: `tc-${idx}-${tcIdx}`,
-                      name: (tc.name as string) || "tool",
-                      arguments: (tc.arguments as Record<string, unknown>) || {},
-                      riskLevel: resolveToolRiskLevel(tc, get().settings?.tools),
-                      status: "done" as const,
-                      output: typeof tc.output === "string" ? tc.output : undefined,
-                    })),
-                    approvals: [],
-                  })),
+                  sessionId: res.session_id,
+                  resumedSessionId: res.session_id,
+                  messages: mapTranscriptMessages(
+                    res.session_id,
+                    res.messages,
+                    get().settings?.tools,
+                  ),
                 });
               }
             })
             .catch(() => {
+              writeStoredSessionId(null);
               void get().newSession();
             });
         } else {
@@ -640,6 +689,7 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
 
   newSession: async () => {
     notifyChatFocus(null);
+    writeStoredSessionId(null);
     const epoch = ++sessionEpoch;
     set({
       sessionId: null,
@@ -656,6 +706,7 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
     try {
       const res = await activeClient.request("session.new", {});
       if (epoch !== sessionEpoch || get().sessionId !== null) return;
+      writeStoredSessionId(res.session_id);
       set({ sessionId: res.session_id });
     } catch (err) {
       if (epoch === sessionEpoch) {
@@ -674,6 +725,7 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
       try {
         const res = await activeClient.request("session.new", {});
         sessionId = res.session_id;
+        writeStoredSessionId(sessionId);
         set({ sessionId });
         notifyChatFocus(sessionId);
       } catch (err) {
@@ -681,6 +733,7 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
         return;
       }
     } else {
+      writeStoredSessionId(sessionId);
       notifyChatFocus(sessionId);
     }
 
@@ -732,6 +785,20 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
                 ...m,
                 streaming: false,
                 content: res.text || m.content || "",
+                toolCalls:
+                  m.toolCalls.length > 0
+                    ? m.toolCalls.map((tc) =>
+                        tc.status === "running" ? { ...tc, status: "done" as const } : tc,
+                      )
+                    : Array.isArray(res.tool_calls) && res.tool_calls.length > 0
+                      ? res.tool_calls.map((tc, tcIdx) =>
+                          mapToolCallRecord(
+                            tc,
+                            `tc-${requestId}-${tcIdx}`,
+                            state.settings?.tools,
+                          ),
+                        )
+                      : m.toolCalls,
               }
             : m,
         ),
@@ -810,21 +877,12 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
       const res = await activeClient.request("conversation.resume", {
         session_id: summary.session_id,
       });
-      const msgs: ChatMessage[] = res.messages.map((m, idx) => ({
-        id: `resumed-${res.session_id}-${idx}`,
-        role: m.role as "user" | "assistant",
-        content: m.text,
-        streaming: false,
-        toolCalls: (m.tool_calls || []).map((tc, tcIdx) => ({
-          callId: `tc-${idx}-${tcIdx}`,
-          name: (tc.name as string) || "tool",
-          arguments: (tc.arguments as Record<string, unknown>) || {},
-          riskLevel: resolveToolRiskLevel(tc, get().settings?.tools),
-          status: "done" as const,
-          output: typeof tc.output === "string" ? tc.output : undefined,
-        })),
-        approvals: [],
-      }));
+      const msgs: ChatMessage[] = mapTranscriptMessages(
+        res.session_id,
+        res.messages,
+        get().settings?.tools,
+      );
+      writeStoredSessionId(res.session_id);
       set({
         sessionId: res.session_id,
         resumedSessionId: res.session_id,
@@ -853,21 +911,12 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
       const res = await activeClient.request("conversation.resume", {
         session_id: sid,
       });
-      const msgs: ChatMessage[] = res.messages.map((m, idx) => ({
-        id: `resumed-${res.session_id}-${idx}`,
-        role: m.role as "user" | "assistant",
-        content: m.text,
-        streaming: false,
-        toolCalls: (m.tool_calls || []).map((tc, tcIdx) => ({
-          callId: `tc-${idx}-${tcIdx}`,
-          name: (tc.name as string) || "tool",
-          arguments: (tc.arguments as Record<string, unknown>) || {},
-          riskLevel: resolveToolRiskLevel(tc, get().settings?.tools),
-          status: "done" as const,
-          output: typeof tc.output === "string" ? tc.output : undefined,
-        })),
-        approvals: [],
-      }));
+      const msgs: ChatMessage[] = mapTranscriptMessages(
+        res.session_id,
+        res.messages,
+        get().settings?.tools,
+      );
+      writeStoredSessionId(res.session_id);
       set({
         sessionId: res.session_id,
         resumedSessionId: res.session_id,
@@ -1215,40 +1264,87 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
       }
       case "tool_call_started": {
         const d = event.data;
-        set((state) => ({
-          messages: updateAssistantByRequest(state.messages, event.request_id, (m) => ({
-            ...m,
-            toolCalls: [
-              ...m.toolCalls,
-              {
-                callId: d.call_id,
-                name: d.name,
-                arguments: d.arguments ?? {},
-                riskLevel: d.risk_level,
-                status: "running",
-              },
-            ],
-          })),
-        }));
+        set((state) => {
+          if (event.session_id && state.sessionId && event.session_id !== state.sessionId) {
+            return state;
+          }
+          return {
+            messages: updateAssistantByRequest(state.messages, event.request_id, (m) => {
+              const resolvedRisk = resolveToolRiskLevel(
+                { name: d.name, arguments: d.arguments, risk_level: d.risk_level },
+                state.settings?.tools,
+              );
+              const exists = m.toolCalls.some((tc) => tc.callId === d.call_id);
+              if (exists) {
+                return {
+                  ...m,
+                  toolCalls: m.toolCalls.map((tc) =>
+                    tc.callId === d.call_id
+                      ? { ...tc, riskLevel: resolvedRisk, arguments: d.arguments ?? tc.arguments }
+                      : tc,
+                  ),
+                };
+              }
+              return {
+                ...m,
+                toolCalls: [
+                  ...m.toolCalls,
+                  {
+                    callId: d.call_id,
+                    name: d.name,
+                    arguments: d.arguments ?? {},
+                    riskLevel: resolvedRisk,
+                    status: "running",
+                  },
+                ],
+              };
+            }),
+          };
+        });
         break;
       }
       case "tool_call_finished": {
         const d = event.data;
-        set((state) => ({
-          messages: updateAssistantByRequest(state.messages, event.request_id, (m) => ({
-            ...m,
-            toolCalls: m.toolCalls.map((tc) =>
-              tc.callId === d.call_id
-                ? {
-                    ...tc,
-                    status: d.is_error ? "error" : "done",
-                    output: d.output,
-                    durationMs: d.duration_ms,
-                  }
-                : tc,
-            ),
-          })),
-        }));
+        set((state) => {
+          if (event.session_id && state.sessionId && event.session_id !== state.sessionId) {
+            return state;
+          }
+          return {
+            messages: updateAssistantByRequest(state.messages, event.request_id, (m) => {
+              const exists = m.toolCalls.some((tc) => tc.callId === d.call_id);
+              if (!exists) {
+                return {
+                  ...m,
+                  toolCalls: [
+                    ...m.toolCalls,
+                    {
+                      callId: d.call_id,
+                      name: d.name,
+                      arguments: {},
+                      riskLevel: resolveToolRiskLevel({ name: d.name }, state.settings?.tools),
+                      status: d.is_error ? "error" : "done",
+                      output: d.output,
+                      durationMs: d.duration_ms,
+                    },
+                  ],
+                };
+              }
+              return {
+                ...m,
+                toolCalls: m.toolCalls.map((tc) =>
+                  tc.callId === d.call_id
+                    ? {
+                        ...tc,
+                        status: d.is_error ? "error" : "done",
+                        output: d.output,
+                        durationMs: d.duration_ms,
+                      }
+                    : tc,
+                ),
+              };
+            }),
+          };
+        });
         break;
       }
       case "approval_requested": {
@@ -1467,6 +1563,16 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
             }
             if (d.assistant_message) {
               const reqId = d.request_id || event.request_id || undefined;
+              const eventToolCalls =
+                Array.isArray(d.tool_calls) && d.tool_calls.length > 0
+                  ? d.tool_calls.map((tc, tcIdx) =>
+                      mapToolCallRecord(
+                        tc,
+                        `tc-${reqId || "upd"}-${tcIdx}`,
+                        state.settings?.tools,
+                      ),
+                    )
+                  : [];
               const matched = reqId
                 ? nextMessages.some((m) => m.id === reqId)
                 : false;
@@ -1484,6 +1590,12 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
                   ...m,
                   content: d.assistant_message || m.content,
                   streaming: false,
+                  toolCalls:
+                    m.toolCalls.length > 0
+                      ? m.toolCalls.map((tc) =>
+                          tc.status === "running" ? { ...tc, status: "done" as const } : tc,
+                        )
+                      : eventToolCalls,
                 }));
               } else if (isDuplicateLastAssistant) {
                 nextMessages = nextMessages.map((m, idx) =>
@@ -1492,6 +1604,12 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
                         ...m,
                         content: d.assistant_message || m.content,
                         streaming: false,
+                        toolCalls:
+                          m.toolCalls.length > 0
+                            ? m.toolCalls.map((tc) =>
+                                tc.status === "running" ? { ...tc, status: "done" as const } : tc,
+                              )
+                            : eventToolCalls,
                       }
                     : m,
                 );
@@ -1503,7 +1621,7 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
                     role: "assistant",
                     content: d.assistant_message,
                     streaming: false,
-                    toolCalls: [],
+                    toolCalls: eventToolCalls,
                     approvals: [],
                   },
                 ];
@@ -1659,6 +1777,7 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
                 },
               ]
             : [];
+          writeStoredSessionId(d.session_id);
           set({
             activeView: "chat",
             sessionId: d.session_id,
