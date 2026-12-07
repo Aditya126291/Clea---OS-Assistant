@@ -248,6 +248,8 @@ const FALLBACK_REVERSIBLE_OS_TOOLS = new Set([
   "steer_desktop_task",
   "cancel_desktop_task",
   "task.run",
+  "task.steer",
+  "task.cancel",
 ]);
 
 export function resolveToolRiskLevel(
@@ -256,6 +258,9 @@ export function resolveToolRiskLevel(
 ): RiskTier {
   if (isRiskTier(tc.risk_level)) {
     return tc.risk_level;
+  }
+  if (tc.risk_level === "mutating") {
+    return "reversible";
   }
   const toolName = typeof tc.name === "string" ? tc.name.trim() : "";
   const normalizedName = toolName.toLowerCase().replace(/^os\./, "");

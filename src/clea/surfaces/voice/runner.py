@@ -546,6 +546,7 @@ class VoiceRunner:
         self._last_assistant_final_norm: str = ""
         self._last_assistant_final_epoch: int = -1
         self._suppress_duplicate_audio_epoch: int = -1
+        self._current_assistant_turn_parts: list[str] = []
         self._audio_health_task: asyncio.Task[None] | None = None
         self._audio_health_poll_interval: float = 3.0
         self._input_warmup_timeout: float = 1.5
@@ -1512,6 +1513,7 @@ class VoiceRunner:
             self._last_assistant_final_norm = ""
             self._last_assistant_final_epoch = -1
             self._suppress_duplicate_audio_epoch = -1
+            self._current_assistant_turn_parts.clear()
             session_cfg = VoiceSessionConfig(
                 system_instruction=system_instruction,
                 tools=live_voice_tools(),
@@ -2068,6 +2070,7 @@ class VoiceRunner:
                     self._suppress_duplicate_audio_epoch = -1
                     self._last_assistant_final_norm = ""
                     self._last_assistant_final_epoch = -1
+                    self._current_assistant_turn_parts.clear()
                     if self._audio_manager is not None:
                         self._audio_manager.stop_output()
                     await self._cancel_inflight_tools_on_barge_in(backend)
@@ -2077,13 +2080,25 @@ class VoiceRunner:
                     await self._handle_turn_complete()
                     if self._transcript_history:
                         self._transcript_history[-1]["final"] = True
-                        if self._transcript_history[-1].get("role") == "assistant":
-                            final_norm = self._normalize_confirmation_text(
-                                str(self._transcript_history[-1].get("text") or "")
-                            )
-                            if final_norm:
-                                self._last_assistant_final_norm = final_norm
-                                self._last_assistant_final_epoch = self._turn_epoch
+                    accum_turn_text = self._join_assistant_turn_parts(
+                        self._current_assistant_turn_parts
+                    )
+                    if accum_turn_text:
+                        final_norm = self._normalize_confirmation_text(accum_turn_text)
+                        if final_norm:
+                            self._last_assistant_final_norm = final_norm
+                            self._last_assistant_final_epoch = self._turn_epoch
+                    elif (
+                        self._transcript_history
+                        and self._transcript_history[-1].get("role") == "assistant"
+                    ):
+                        final_norm = self._normalize_confirmation_text(
+                            str(self._transcript_history[-1].get("text") or "")
+                        )
+                        if final_norm:
+                            self._last_assistant_final_norm = final_norm
+                            self._last_assistant_final_epoch = self._turn_epoch
+                    self._current_assistant_turn_parts.clear()
                     self._suppress_duplicate_audio_epoch = -1
                     self._set_voice_state("listening")
                 elif isinstance(event, TranscriptOutputEvent):
@@ -2093,6 +2108,7 @@ class VoiceRunner:
                             self._last_assistant_final_norm = ""
                             self._last_assistant_final_epoch = -1
                             self._suppress_duplicate_audio_epoch = -1
+                            self._current_assistant_turn_parts.clear()
                         # Never wipe circuit breaker or target HWND mid-utterance on streaming
                         # user transcript chunks; only reset per-turn launch dedup on final text.
                         if event.final:
@@ -2101,14 +2117,14 @@ class VoiceRunner:
                     norm_evt_text = event.text.strip()
                     norm_conf = self._normalize_confirmation_text(norm_evt_text)
                     # Suppress duplicate consecutive assistant confirmation utterances /
-                    # self-echo re-triggers on the same turn epoch or without an intervening
-                    # user utterance.
-                    if (
-                        event.role == "assistant"
-                        and norm_conf
-                        and self._last_assistant_final_norm
-                        and norm_conf == self._last_assistant_final_norm
-                        and (
+                    # self-echo re-triggers (including multi-chunk streaming replays) on the
+                    # same turn epoch or without an intervening user utterance.
+                    if event.role == "assistant" and norm_conf:
+                        candidate_parts = [*self._current_assistant_turn_parts, event.text]
+                        candidate_full_norm = self._normalize_confirmation_text(
+                            self._join_assistant_turn_parts(candidate_parts)
+                        )
+                        has_prior_final = bool(self._last_assistant_final_norm) and (
                             self._last_assistant_final_epoch == self._turn_epoch
                             or (
                                 self._transcript_history
@@ -2116,15 +2132,27 @@ class VoiceRunner:
                                 and bool(self._transcript_history[-1].get("final"))
                             )
                         )
-                    ):
-                        logger.debug(
-                            "Suppressing duplicate assistant confirmation utterance on epoch=%d.",
-                            self._turn_epoch,
+                        is_dup_confirmation = has_prior_final and (
+                            norm_conf == self._last_assistant_final_norm
+                            or candidate_full_norm == self._last_assistant_final_norm
+                            or (
+                                not event.final
+                                and len(candidate_full_norm) >= 12
+                                and len(candidate_full_norm.split()) >= 2
+                                and self._last_assistant_final_norm.startswith(candidate_full_norm)
+                            )
                         )
-                        self._suppress_duplicate_audio_epoch = self._turn_epoch
-                        if self._audio_manager is not None:
-                            self._audio_manager.stop_output()
-                        continue
+                        if is_dup_confirmation:
+                            logger.debug(
+                                "Suppressing duplicate assistant confirmation (epoch=%d).",
+                                self._turn_epoch,
+                            )
+                            self._current_assistant_turn_parts.append(event.text)
+                            self._suppress_duplicate_audio_epoch = self._turn_epoch
+                            if self._audio_manager is not None:
+                                self._audio_manager.stop_output()
+                            continue
+                        self._current_assistant_turn_parts.append(event.text)
                     if (
                         event.role == "assistant"
                         and norm_evt_text
@@ -2138,9 +2166,6 @@ class VoiceRunner:
                             continue
                         prev_entry["final"] = bool(event.final)
                         prev_entry["timestamp"] = ts_iso
-                        if event.final and norm_conf:
-                            self._last_assistant_final_norm = norm_conf
-                            self._last_assistant_final_epoch = self._turn_epoch
                     else:
                         self._transcript_history.append(
                             {
@@ -2150,9 +2175,13 @@ class VoiceRunner:
                                 "timestamp": ts_iso,
                             }
                         )
-                        if event.role == "assistant" and event.final and norm_conf:
-                            self._last_assistant_final_norm = norm_conf
-                            self._last_assistant_final_epoch = self._turn_epoch
+                    if event.role == "assistant" and event.final and norm_conf:
+                        full_final = self._normalize_confirmation_text(
+                            self._join_assistant_turn_parts(self._current_assistant_turn_parts)
+                        )
+                        self._last_assistant_final_norm = full_final or norm_conf
+                        self._last_assistant_final_epoch = self._turn_epoch
+                        self._current_assistant_turn_parts.clear()
                     self._emit_event(
                         TranscriptEvent(
                             data=TranscriptData(
@@ -2179,6 +2208,7 @@ class VoiceRunner:
                         and not self._transcript_history[-1].get("final")
                     ):
                         self._transcript_history.pop()
+                    self._current_assistant_turn_parts.clear()
                     self._set_voice_state("thinking")
                     tool_batch = self._drain_contiguous_tool_calls(backend, event)
                     self._spawn_tool_batch_task(tool_batch, backend)
@@ -2319,6 +2349,21 @@ class VoiceRunner:
             current_hwnd=cur_hwnd,
             current_dhash=cur_dhash,
         )
+
+    @staticmethod
+    def _join_assistant_turn_parts(parts: list[str]) -> str:
+        """Join streaming assistant chunks cleanly, handling cumulative or delta chunks."""
+        if not parts:
+            return ""
+        acc = ""
+        for part in parts:
+            if not part:
+                continue
+            if acc and part.startswith(acc):
+                acc = part
+            else:
+                acc += part
+        return acc
 
     @staticmethod
     def _normalize_confirmation_text(text: str) -> str:
@@ -3013,7 +3058,12 @@ class VoiceRunner:
                     scheduling="when_idle",
                 )
             except asyncio.CancelledError:
-                self._fire_cancel_desktop_task(task_id, reason="user_barge_in")
+                already_cancelled = (
+                    (event.call_id and event.call_id not in self._call_id_to_desktop_task_id)
+                    and self._active_desktop_task_id != task_id
+                )
+                if not already_cancelled:
+                    self._fire_cancel_desktop_task(task_id, reason="user_barge_in")
                 raise
             except Exception as exc:
                 tool_resp = VoiceToolResponse(

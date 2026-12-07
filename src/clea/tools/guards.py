@@ -1233,6 +1233,19 @@ class PreconditionGuard:
         """Locked target ``WindowContext`` resolved upon ``__enter__``."""
         return self._target
 
+    def retarget(self, hwnd: int) -> WindowContext | None:
+        """Retarget the guard to ``hwnd`` (e.g., after an explicit ``focus`` batch step)."""
+        self._expected_hwnd = hwnd
+        ctx = self._backend.get_window_context(hwnd)
+        if ctx is not None and ctx.hwnd > 0:
+            self._target = ctx
+            return ctx
+        fg = self._backend.get_foreground_context()
+        if fg is not None and fg.hwnd == hwnd:
+            self._target = fg
+            return fg
+        return self._target
+
     def __enter__(self) -> PreconditionGuard:
         if self._expected_hwnd is not None:
             ctx = self._backend.get_window_context(self._expected_hwnd)

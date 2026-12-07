@@ -13,6 +13,7 @@ import asyncio
 import contextlib
 import inspect
 import logging
+import re
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack
@@ -32,6 +33,21 @@ logger = logging.getLogger(__name__)
 
 _MAX_PAGINATION_PAGES = 20
 _DEFAULT_STOP_TIMEOUT_S = 5.0
+_MAX_AUDIT_ERROR_LEN = 200
+_SECRET_VALUE_RE = re.compile(
+    r"(?i)(bearer\s+[a-z0-9._\-+/=]+|(?:api[_-]?key|token|secret|password|authorization)\s*[:=]\s*\S+)"
+)
+
+
+def _sanitize_audit_error(error: str | None) -> str | None:
+    """Strip potential secrets/tokens and cap length before writing to audit.jsonl."""
+    if not error:
+        return None
+    collapsed = " ".join(str(error).split())
+    redacted = _SECRET_VALUE_RE.sub("[REDACTED]", collapsed)
+    if len(redacted) > _MAX_AUDIT_ERROR_LEN:
+        return redacted[: _MAX_AUDIT_ERROR_LEN - 3] + "..."
+    return redacted
 
 
 def _risk_tier_to_level(tier: McpRiskTier) -> RiskLevel:
@@ -103,7 +119,8 @@ class _ServerRuntime:
     config: McpServerConfig
     status: McpServerStatus
     client: Any = None
-    exit_stack: AsyncExitStack | None = None
+    session_task: asyncio.Task[None] | None = None
+    stop_event: asyncio.Event | None = None
     connect_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -190,7 +207,7 @@ class McpClientHost:
                     "tool": tool,
                     "duration_ms": duration_ms,
                     "ok": ok,
-                    "error": error,
+                    "error": _sanitize_audit_error(error),
                 },
             )
         except Exception as exc:
@@ -305,32 +322,79 @@ class McpClientHost:
         return discovered
 
     async def _connect_runtime(self, runtime: _ServerRuntime) -> bool:
-        """Connect a single server runtime with bounded timeout and fault isolation."""
+        """Connect a single server runtime inside a dedicated owner task for AnyIO task affinity.
+
+        MCP Python SDK v2 enters anyio task groups / cancel scopes inside ``Client.__aenter__``.
+        Entering and exiting the ``AsyncExitStack`` inside the SAME long-lived asyncio Task
+        guarantees clean shutdown without ``RuntimeError: Attempted to exit cancel scope in a
+        different task than it was entered in``.
+        """
         cfg = runtime.config
         if not cfg.enabled:
             return False
 
         async with runtime.connect_lock:
-            if runtime.status.connected and runtime.client is not None:
+            if (
+                runtime.status.connected
+                and runtime.client is not None
+                and runtime.session_task is not None
+                and not runtime.session_task.done()
+            ):
                 return True
 
             timeout_s = cfg.connect_timeout_seconds or self._default_connect_timeout
-            exit_stack = AsyncExitStack()
+            loop = asyncio.get_running_loop()
+            ready_future: asyncio.Future[tuple[Any, list[McpToolInfo]]] = loop.create_future()
+            stop_event = asyncio.Event()
+
+            async def _session_owner() -> None:
+                exit_stack = AsyncExitStack()
+                try:
+                    client = await self._open_sdk_client(cfg, exit_stack)
+                    tools = await self._discover_server_tools(cfg, client)
+                    if not ready_future.done():
+                        ready_future.set_result((client, tools))
+                    await stop_event.wait()
+                except asyncio.CancelledError:
+                    if not ready_future.done():
+                        ready_future.cancel()
+                except Exception as exc:
+                    if not ready_future.done():
+                        ready_future.set_exception(exc)
+                finally:
+                    try:
+                        await exit_stack.aclose()
+                    except BaseException as close_exc:
+                        logger.debug(
+                            "MCP server '%s' transport close raised %s: %s",
+                            cfg.name,
+                            type(close_exc).__name__,
+                            close_exc,
+                        )
+
+            owner_task = asyncio.create_task(
+                _session_owner(),
+                name=f"mcp-session-{cfg.name}",
+            )
+
             try:
-                client = await asyncio.wait_for(
-                    self._open_sdk_client(cfg, exit_stack),
-                    timeout=timeout_s,
-                )
-                tools = await asyncio.wait_for(
-                    self._discover_server_tools(cfg, client),
+                client, tools = await asyncio.wait_for(
+                    asyncio.shield(ready_future),
                     timeout=timeout_s,
                 )
             except Exception as exc:
-                with contextlib.suppress(Exception):
-                    await exit_stack.aclose()
+                stop_event.set()
+                if not owner_task.done():
+                    owner_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await asyncio.wait_for(
+                        owner_task,
+                        timeout=min(timeout_s, _DEFAULT_STOP_TIMEOUT_S),
+                    )
                 err_msg = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
                 runtime.client = None
-                runtime.exit_stack = None
+                runtime.session_task = None
+                runtime.stop_event = None
                 runtime.status.connected = False
                 runtime.status.tool_count = 0
                 runtime.status.error = err_msg
@@ -338,7 +402,8 @@ class McpClientHost:
                 return False
 
             runtime.client = client
-            runtime.exit_stack = exit_stack
+            runtime.session_task = owner_task
+            runtime.stop_event = stop_event
             runtime.status.connected = True
             runtime.status.tool_count = len(tools)
             runtime.status.error = None
@@ -389,18 +454,32 @@ class McpClientHost:
             )
 
     async def stop(self) -> None:
-        """Cleanly close all connected MCP clients/subprocesses and clear caches."""
+        """Cleanly close all connected MCP clients/subprocesses in their owner tasks."""
         runtimes = list(self._runtimes.values())
 
         async def _close_one(rt: _ServerRuntime) -> None:
-            stack = rt.exit_stack
-            rt.exit_stack = None
+            owner_task = rt.session_task
+            stop_ev = rt.stop_event
+            rt.session_task = None
+            rt.stop_event = None
             rt.client = None
             rt.status.connected = False
             rt.status.tool_count = 0
-            if stack is not None:
-                with contextlib.suppress(Exception):
-                    await asyncio.wait_for(stack.aclose(), timeout=_DEFAULT_STOP_TIMEOUT_S)
+            if stop_ev is not None:
+                stop_ev.set()
+            if owner_task is not None and not owner_task.done():
+                try:
+                    await asyncio.wait_for(owner_task, timeout=_DEFAULT_STOP_TIMEOUT_S)
+                except TimeoutError:
+                    owner_task.cancel()
+                    with contextlib.suppress(BaseException):
+                        await asyncio.wait_for(owner_task, timeout=1.0)
+                except BaseException as exc:
+                    logger.debug(
+                        "MCP server '%s' shutdown error: %s",
+                        rt.config.name,
+                        exc,
+                    )
 
         if runtimes:
             await asyncio.gather(*(_close_one(rt) for rt in runtimes), return_exceptions=True)

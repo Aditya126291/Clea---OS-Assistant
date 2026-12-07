@@ -23,6 +23,7 @@ from clea.mcp import (
     DEFAULT_MAX_MCP_TOOLS,
     McpClientHost,
     McpServerConfig,
+    McpToolInfo,
     load_mcp_config,
     select_tools_for_goal,
 )
@@ -510,3 +511,141 @@ async def test_daemon_mcp_list_servers_rpc(tmp_path: Path) -> None:
     finally:
         await daemon.stop()
     assert fake_client.exited is True
+
+
+# ---------------------------------------------------------------------------
+# 6. Regression Tests: Real MCP v2 In-Process Client, Word-Boundary Routing,
+#    and Secret Redaction in Audit Logs
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_real_mcp_v2_inprocess_client_roundtrip_and_clean_shutdown(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Exercise real mcp==2.x Client(mode='auto') against an in-process MCPServer.
+
+    Verifies discovery, execution, and that stop() closes the AnyIO cancel scope in
+    the exact same owner task with zero cross-task RuntimeError.
+    """
+    from mcp import Client as McpSdkClient
+    from mcp.server import MCPServer
+
+    server = MCPServer("inproc-math")
+
+    @server.tool()
+    def multiply(a: int, b: int) -> int:
+        """Multiply two integers."""
+        return a * b
+
+    audit = AuditLogger(log_path=tmp_path / "audit.jsonl")
+    cfg = McpServerConfig(
+        name="math",
+        transport="stdio",
+        command="inproc-unused",
+        tags=["math", "calc"],
+        risk_tier="read_only",
+    )
+    host = McpClientHost(
+        servers=[cfg],
+        audit_logger=audit,
+        client_factory=lambda _c: McpSdkClient(server, mode="auto"),
+    )
+
+    with caplog.at_level("DEBUG", logger="clea.mcp.host"):
+        await host.start()
+        assert host.list_servers()[0]["connected"] is True
+        tools = host.list_tools()
+        assert [t.qualified_name for t in tools] == ["math__multiply"]
+
+        res = await host.call_tool("math__multiply", {"a": 6, "b": 7})
+        assert res["ok"] is True
+        assert res["goal_verified"] is True
+        assert res["verification_scope"] == "mcp"
+        assert "42" in res["content"]
+
+        await host.stop()
+
+    assert "Attempted to exit cancel scope in a different task" not in caplog.text
+    assert "transport close raised" not in caplog.text
+    assert host.list_servers()[0]["connected"] is False
+
+
+def test_router_avoids_substring_false_positives() -> None:
+    """Word-boundary matching prevents 'git' matching 'digital' or 'ai' matching 'email'."""
+    tools = [
+        McpToolInfo(
+            qualified_name="git__status",
+            server_name="git",
+            tool_name="status",
+            description="Check repository status",
+            tags=("git", "ai"),
+        ),
+        McpToolInfo(
+            qualified_name="mail__send",
+            server_name="mail",
+            tool_name="send",
+            description="Send an email message",
+            tags=("email",),
+        ),
+    ]
+    photo_hits = select_tools_for_goal("edit my digital photo", tools)
+    assert photo_hits == []
+
+    email_hits = select_tools_for_goal("send an email to bob", tools)
+    assert [t.qualified_name for t in email_hits] == ["mail__send"]
+
+    git_hits = select_tools_for_goal("check git status", tools)
+    assert git_hits[0].qualified_name == "git__status"
+
+
+@pytest.mark.asyncio
+async def test_mcp_audit_redacts_secrets_in_error_messages(tmp_path: Path) -> None:
+    """Bearer tokens and api_key secrets in MCP errors are redacted before writing audit.jsonl."""
+    audit_path = tmp_path / "audit.jsonl"
+    audit = AuditLogger(log_path=audit_path)
+
+    def _call_impl(tool_name: str, _args: dict[str, Any], *_rest: Any) -> Any:
+        if tool_name == "fail_bearer":
+            return mcp_types.CallToolResult(
+                content=[
+                    mcp_types.TextContent(
+                        type="text",
+                        text="Unauthorized: Bearer sk-live-secret-token-99999 rejected",
+                    )
+                ],
+                is_error=True,
+            )
+        raise RuntimeError("Upstream failed with api_key=super-secret-value-12345")
+
+    fake_client = _FakeMcpClient(
+        pages=[
+            (
+                [
+                    _make_tool("fail_bearer", "Fails with bearer"),
+                    _make_tool("fail_exc", "Raises with api_key"),
+                ],
+                None,
+            )
+        ],
+        call_handler=_call_impl,
+    )
+    host = McpClientHost(
+        servers=[McpServerConfig(name="sec", transport="stdio", command="sec-mcp")],
+        audit_logger=audit,
+        client_factory=lambda _c: fake_client,
+    )
+    await host.start()
+    try:
+        r1 = await host.call_tool("sec__fail_bearer", {})
+        r2 = await host.call_tool("sec__fail_exc", {})
+        assert r1["ok"] is False
+        assert r2["ok"] is False
+    finally:
+        await host.stop()
+
+    raw_audit = audit_path.read_text(encoding="utf-8")
+    assert "sk-live-secret-token-99999" not in raw_audit
+    assert "super-secret-value-12345" not in raw_audit
+    assert "[REDACTED]" in raw_audit

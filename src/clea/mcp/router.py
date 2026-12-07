@@ -73,13 +73,20 @@ def _tokenize(text: str) -> set[str]:
     return {tok for tok in raw if len(tok) >= 2 and tok not in _STOP_WORDS}
 
 
+def _phrase_matches(term: str, goal_lower: str) -> bool:
+    """Return True if ``term`` matches on word boundaries inside ``goal_lower``."""
+    if not term or not goal_lower:
+        return False
+    return bool(re.search(rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])", goal_lower))
+
+
 def _score_tool(goal_lower: str, goal_tokens: set[str], tool: McpToolInfo) -> float:
     """Compute a deterministic relevance score for ``tool`` against ``goal``."""
     score = 0.0
 
     server_lower = tool.server_name.lower()
     server_tokens = _tokenize(server_lower.replace("_", " ").replace("-", " "))
-    if server_lower and server_lower in goal_lower:
+    if server_lower and _phrase_matches(server_lower, goal_lower):
         score += 6.0
     elif server_tokens:
         score += 3.5 * len(goal_tokens & server_tokens)
@@ -90,7 +97,7 @@ def _score_tool(goal_lower: str, goal_tokens: set[str], tool: McpToolInfo) -> fl
         t_low = tag.lower().strip()
         if not t_low:
             continue
-        if t_low in goal_lower:
+        if _phrase_matches(t_low, goal_lower):
             score += 4.5
         tag_tokens.update(_tokenize(t_low.replace("_", " ").replace("-", " ")))
     if tag_tokens:

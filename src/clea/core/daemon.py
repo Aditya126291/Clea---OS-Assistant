@@ -1615,11 +1615,21 @@ class CleaDaemon:
     async def _handle_task_run(self, conn: _Connection, req: Any) -> None:
         ws = conn.ws
         p = req.params
-        result = await self.task_planner.run_task(
-            p.goal,
-            task_id=p.task_id,
-            max_steps=p.max_steps,
-        )
+        try:
+            result = await self.task_planner.run_task(
+                p.goal,
+                task_id=p.task_id,
+                max_steps=p.max_steps,
+            )
+        except Exception as exc:
+            self._audit_log(
+                "task_run",
+                task_id=p.task_id or "unknown",
+                status="error",
+                goal_verified=False,
+                error=f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__,
+            )
+            raise
         self._audit_log(
             "task_run",
             task_id=result.task_id,

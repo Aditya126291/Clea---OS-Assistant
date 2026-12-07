@@ -41,7 +41,7 @@ DEFAULT_MAX_PLANNER_STEPS = 12
 DEFAULT_MAX_CONSECUTIVE_NOOPS = 2
 
 _UNGROUNDED_GUI_ACTIONS: frozenset[str] = frozenset(
-    {"click_at", "double_click", "right_click", "move"}
+    {"click_at", "double_click", "double_click_at", "right_click", "right_click_at", "move"}
 )
 _GROUNDED_REF_RE = re.compile(r"^[beov]\d+$", re.IGNORECASE)
 
@@ -68,6 +68,19 @@ _PLANNER_REGISTRY_ALLOWLIST: tuple[str, ...] = (
     "inspect_git_workspace",
     "set_timer",
     "set_reminder",
+)
+_PLANNER_REGISTRY_ALLOWLIST_SET: frozenset[str] = frozenset(_PLANNER_REGISTRY_ALLOWLIST)
+
+_DETERMINISTIC_LOCAL_MUTATING_TOOLS: frozenset[str] = frozenset(
+    {
+        "write_clipboard",
+        "transform_clipboard",
+        "save_clipboard_to_file",
+        "open_path_or_url",
+        "manage_file",
+        "set_timer",
+        "set_reminder",
+    }
 )
 
 _MUTATING_DESKTOP_TOOLS: frozenset[str] = frozenset(
@@ -181,7 +194,9 @@ def _sanitize_tool_definition_for_planner(defn: ToolDefinition) -> ToolDefinitio
                     op_prop = item_props.get("op")
                     if isinstance(op_prop, dict) and isinstance(op_prop.get("enum"), list):
                         op_prop["enum"] = [
-                            op for op in op_prop["enum"] if str(op).lower() != "click_at"
+                            op
+                            for op in op_prop["enum"]
+                            if str(op).lower() not in _UNGROUNDED_GUI_ACTIONS
                         ]
                     ga_prop = item_props.get("gui_action")
                     if isinstance(ga_prop, dict) and isinstance(ga_prop.get("enum"), list):
@@ -255,14 +270,14 @@ def _validate_grounded_tool_call(
                 if not isinstance(step, dict):
                     continue
                 op = str(step.get("op") or "").strip().lower()
-                if op == "click_at":
+                if op in _UNGROUNDED_GUI_ACTIONS:
                     return {
                         "ok": False,
                         "error": "ungrounded_coordinate_click_forbidden",
                         "goal_verified": False,
                         "verification_scope": "dispatch_only",
                         "hint": (
-                            f"ui_batch step {idx} op='click_at' is forbidden in TaskPlanner. "
+                            f"ui_batch step {idx} op={op!r} is forbidden in TaskPlanner. "
                             "Use op='ui_act' with a grounded ref (b#, e#, o#, or v#)."
                         ),
                     }
@@ -279,6 +294,19 @@ def _validate_grounded_tool_call(
                                 "in TaskPlanner."
                             ),
                         }
+                    if ga == "click":
+                        ref = str(step.get("ref") or "").strip()
+                        if not _GROUNDED_REF_RE.match(ref):
+                            return {
+                                "ok": False,
+                                "error": "ungrounded_coordinate_click_forbidden",
+                                "goal_verified": False,
+                                "verification_scope": "dispatch_only",
+                                "hint": (
+                                    f"ui_batch step {idx} gui_action='click' requires a grounded "
+                                    "ref (b#, e#, o#, or v#)."
+                                ),
+                            }
                 if op in {"act", "ui_act"}:
                     ref = str(step.get("ref") or "").strip()
                     if not _GROUNDED_REF_RE.match(ref):
@@ -424,6 +452,8 @@ class _RunningTask:
     steer_queue: asyncio.Queue[str] = field(default_factory=asyncio.Queue)
     asyncio_task: asyncio.Task[TaskRunResult] | None = None
     cancel_reason: str = "user_cancelled"
+    steps_taken: int = 0
+    used_tiers: list[str] = field(default_factory=list)
 
 
 class TaskPlanner:
@@ -541,7 +571,7 @@ class TaskPlanner:
             TaskProgressData(
                 task_id=task_id,
                 status="running",
-                step=0,
+                step=running.steps_taken,
                 max_steps=running.max_steps,
                 summary=f"Steering applied: {cleaned[:120]}",
             )
@@ -608,28 +638,7 @@ class TaskPlanner:
             return await inner_task
         except asyncio.CancelledError:
             if running.cancel_event.is_set():
-                result = TaskRunResult(
-                    ok=False,
-                    task_id=tid,
-                    status="cancelled",
-                    goal_verified=False,
-                    verification_scope="dispatch_only",
-                    summary=f"Task cancelled ({running.cancel_reason}).",
-                    steps_taken=0,
-                    used_tiers=[],
-                    abort_reason=running.cancel_reason,
-                )
-                await self._emit_progress(
-                    TaskProgressData(
-                        task_id=tid,
-                        status="cancelled",
-                        step=0,
-                        max_steps=step_budget,
-                        summary=result.summary,
-                        goal_verified=False,
-                    )
-                )
-                return result
+                return await self._finish_cancelled(running)
             raise
         finally:
             self._active_tasks.pop(tid, None)
@@ -644,13 +653,12 @@ class TaskPlanner:
         combined_goal_for_routing = goal_text
         tools = self.build_tool_definitions(combined_goal_for_routing)
 
-        steps_taken = 0
-        used_tiers: list[str] = []
         consecutive_noops = 0
         noop_target_counts: dict[tuple[str, str], int] = {}
         any_tool_called = False
         any_mutating_called = False
         last_mutating_verified = False
+        last_readonly_ok = False
         last_verification_scope: VerificationScope = "dispatch_only"
         last_noop_hint = ""
 
@@ -665,8 +673,8 @@ class TaskPlanner:
         )
 
         def _record_tier(tier: str) -> None:
-            if tier and tier not in used_tiers:
-                used_tiers.append(tier)
+            if tier and tier not in running.used_tiers:
+                running.used_tiers.append(tier)
 
         def _drain_steering() -> bool:
             nonlocal combined_goal_for_routing, tools
@@ -687,7 +695,7 @@ class TaskPlanner:
 
         for _hop in range(step_budget + 1):
             if running.cancel_event.is_set():
-                return self._make_cancelled(running, steps_taken, used_tiers)
+                return await self._finish_cancelled(running)
 
             _drain_steering()
 
@@ -702,7 +710,7 @@ class TaskPlanner:
                     system_prompt=_PLANNER_SYSTEM_PROMPT,
                 ):
                     if running.cancel_event.is_set():
-                        return self._make_cancelled(running, steps_taken, used_tiers)
+                        return await self._finish_cancelled(running)
                     if chunk.type == "text_delta" and chunk.text:
                         text_parts.append(chunk.text)
                     elif chunk.type == "tool_call" and chunk.tool_call is not None:
@@ -711,7 +719,7 @@ class TaskPlanner:
                         thought_sig = chunk.thought_signature
             except asyncio.CancelledError:
                 if running.cancel_event.is_set():
-                    return self._make_cancelled(running, steps_taken, used_tiers)
+                    return await self._finish_cancelled(running)
                 raise
             except Exception as exc:
                 err_msg = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
@@ -723,8 +731,8 @@ class TaskPlanner:
                     goal_verified=False,
                     verification_scope=last_verification_scope,
                     summary=f"Planner failed: {err_msg}",
-                    steps_taken=steps_taken,
-                    used_tiers=used_tiers,
+                    steps_taken=running.steps_taken,
+                    used_tiers=list(running.used_tiers),
                     abort_reason="planner_llm_error",
                     error=err_msg,
                 )
@@ -732,7 +740,7 @@ class TaskPlanner:
                     TaskProgressData(
                         task_id=tid,
                         status="failed",
-                        step=steps_taken,
+                        step=running.steps_taken,
                         max_steps=step_budget,
                         summary=res.summary,
                         goal_verified=False,
@@ -744,8 +752,9 @@ class TaskPlanner:
 
             # No tool calls -> planner is concluding
             if not tool_calls:
-                # Re-check if steering arrived during LLM call
-                if _drain_steering() and steps_taken < step_budget:
+                # Re-check if steering arrived during LLM call: append assistant turn FIRST
+                # so the drained user steering message is strictly last in turn order.
+                if not running.steer_queue.empty() and running.steps_taken < step_budget:
                     messages.append(
                         Message(
                             role="assistant",
@@ -753,12 +762,13 @@ class TaskPlanner:
                             thought_signature=thought_sig,
                         )
                     )
-                    continue
+                    if _drain_steering():
+                        continue
 
                 if any_mutating_called:
                     final_verified = last_mutating_verified
                 elif any_tool_called:
-                    final_verified = True
+                    final_verified = last_readonly_ok
                 else:
                     final_verified = False
 
@@ -778,15 +788,15 @@ class TaskPlanner:
                     goal_verified=final_verified,
                     verification_scope=last_verification_scope,
                     summary=final_summary,
-                    steps_taken=steps_taken,
-                    used_tiers=used_tiers,
+                    steps_taken=running.steps_taken,
+                    used_tiers=list(running.used_tiers),
                     abort_reason=None if final_verified else "unverified_outcome",
                 )
                 await self._emit_progress(
                     TaskProgressData(
                         task_id=tid,
                         status=final_status,
-                        step=steps_taken,
+                        step=running.steps_taken,
                         max_steps=step_budget,
                         summary=res.summary[:160],
                         goal_verified=final_verified,
@@ -805,9 +815,9 @@ class TaskPlanner:
 
             for call in tool_calls:
                 if running.cancel_event.is_set():
-                    return self._make_cancelled(running, steps_taken, used_tiers)
+                    return await self._finish_cancelled(running)
 
-                if steps_taken >= step_budget:
+                if running.steps_taken >= step_budget:
                     res = TaskRunResult(
                         ok=False,
                         task_id=tid,
@@ -818,15 +828,15 @@ class TaskPlanner:
                             f"Stopped after reaching the {step_budget}-step task budget "
                             "without verified completion."
                         ),
-                        steps_taken=steps_taken,
-                        used_tiers=used_tiers,
+                        steps_taken=running.steps_taken,
+                        used_tiers=list(running.used_tiers),
                         abort_reason="step_budget_exceeded",
                     )
                     await self._emit_progress(
                         TaskProgressData(
                             task_id=tid,
                             status="failed",
-                            step=steps_taken,
+                            step=running.steps_taken,
                             max_steps=step_budget,
                             summary=res.summary,
                             goal_verified=False,
@@ -834,7 +844,7 @@ class TaskPlanner:
                     )
                     return res
 
-                steps_taken += 1
+                running.steps_taken += 1
                 any_tool_called = True
                 call_args = dict(call.arguments or {})
                 target_key = _target_fingerprint(call.name, call_args)
@@ -863,15 +873,15 @@ class TaskPlanner:
                         goal_verified=False,
                         verification_scope=last_verification_scope,
                         summary=abort_summary,
-                        steps_taken=steps_taken,
-                        used_tiers=used_tiers,
+                        steps_taken=running.steps_taken,
+                        used_tiers=list(running.used_tiers),
                         abort_reason="consecutive_noop_loop",
                     )
                     await self._emit_progress(
                         TaskProgressData(
                             task_id=tid,
                             status="failed",
-                            step=steps_taken,
+                            step=running.steps_taken,
                             max_steps=step_budget,
                             tool=call.name,
                             summary=abort_summary,
@@ -880,9 +890,14 @@ class TaskPlanner:
                     )
                     return res
                 else:
-                    result_dict, is_error = await self._execute_tool_call(
-                        call.name, call_args, is_mcp=is_mcp
-                    )
+                    try:
+                        result_dict, is_error = await self._execute_tool_call(
+                            call.name, call_args, is_mcp=is_mcp
+                        )
+                    except asyncio.CancelledError:
+                        if running.cancel_event.is_set():
+                            return await self._finish_cancelled(running)
+                        raise
                     tier = _classify_tier(call.name, call_args, result_dict, is_mcp=is_mcp)
                     _record_tier(tier)
 
@@ -916,18 +931,33 @@ class TaskPlanner:
                         step_verified = bool(result_dict["goal_verified"])
                     elif result_dict.get("view_changed") is True:
                         step_verified = True
-                    elif result_dict.get("ok") is True and str(result_dict.get("status") or "") in {
-                        "opened",
-                        "saved",
-                        "focused",
-                        "launched",
-                        "completed",
-                    }:
+                    elif result_dict.get("ok") is True and (
+                        str(result_dict.get("status") or "")
+                        in {
+                            "opened",
+                            "saved",
+                            "focused",
+                            "launched",
+                            "completed",
+                            "navigated",
+                            "clicked",
+                        }
+                        or (
+                            call.name in _DETERMINISTIC_LOCAL_MUTATING_TOOLS
+                            and result_dict.get("view_changed") is not False
+                        )
+                    ):
                         step_verified = True
                     else:
                         step_verified = False
 
                     last_mutating_verified = step_verified
+                else:
+                    last_readonly_ok = (
+                        not is_error
+                        and result_dict.get("ok") is not False
+                        and result_dict.get("found") is not False
+                    )
 
                 step_is_noop = (
                     rejection is not None
@@ -977,15 +1007,15 @@ class TaskPlanner:
                             goal_verified=False,
                             verification_scope=last_verification_scope,
                             summary=abort_summary,
-                            steps_taken=steps_taken,
-                            used_tiers=used_tiers,
+                            steps_taken=running.steps_taken,
+                            used_tiers=list(running.used_tiers),
                             abort_reason="consecutive_noop_loop",
                         )
                         await self._emit_progress(
                             TaskProgressData(
                                 task_id=tid,
                                 status="failed",
-                                step=steps_taken,
+                                step=running.steps_taken,
                                 max_steps=step_budget,
                                 tier=tier,
                                 tool=call.name,
@@ -1001,11 +1031,11 @@ class TaskPlanner:
                     TaskProgressData(
                         task_id=tid,
                         status="running",
-                        step=steps_taken,
+                        step=running.steps_taken,
                         max_steps=step_budget,
                         tier=tier,
                         tool=call.name,
-                        summary=f"Step {steps_taken}/{step_budget}: {call.name} ({tier})",
+                        summary=f"Step {running.steps_taken}/{step_budget}: {call.name} ({tier})",
                         goal_verified=result_dict.get("goal_verified")
                         if isinstance(result_dict.get("goal_verified"), bool)
                         else None,
@@ -1023,8 +1053,11 @@ class TaskPlanner:
                 )
 
                 if running.cancel_event.is_set():
-                    return self._make_cancelled(running, steps_taken, used_tiers)
-                _drain_steering()
+                    return await self._finish_cancelled(running)
+
+            # Drain any steering strictly AFTER all tool responses in this turn are appended
+            # so tool_call / tool_response turn ordering stays valid for Gemini API.
+            _drain_steering()
 
         # Exhausted loop hops
         res = TaskRunResult(
@@ -1033,16 +1066,16 @@ class TaskPlanner:
             status="failed",
             goal_verified=False,
             verification_scope=last_verification_scope,
-            summary=f"Stopped after {steps_taken} steps without verified completion.",
-            steps_taken=steps_taken,
-            used_tiers=used_tiers,
+            summary=f"Stopped after {running.steps_taken} steps without verified completion.",
+            steps_taken=running.steps_taken,
+            used_tiers=list(running.used_tiers),
             abort_reason="step_budget_exceeded",
         )
         await self._emit_progress(
             TaskProgressData(
                 task_id=tid,
                 status="failed",
-                step=steps_taken,
+                step=running.steps_taken,
                 max_steps=step_budget,
                 summary=res.summary,
                 goal_verified=False,
@@ -1060,6 +1093,17 @@ class TaskPlanner:
         if is_mcp and self._mcp_host is not None:
             res = await self._mcp_host.call_tool(tool_name, arguments)
             return res, not bool(res.get("ok"))
+
+        if tool_name not in _PLANNER_REGISTRY_ALLOWLIST_SET:
+            return (
+                {
+                    "ok": False,
+                    "error": f"Tool '{tool_name}' is not allowed in TaskPlanner.",
+                    "goal_verified": False,
+                    "verification_scope": "dispatch_only",
+                },
+                True,
+            )
 
         try:
             raw = await self._registry.execute(
@@ -1082,20 +1126,26 @@ class TaskPlanner:
                 True,
             )
 
-    def _make_cancelled(
-        self,
-        running: _RunningTask,
-        steps_taken: int,
-        used_tiers: list[str],
-    ) -> TaskRunResult:
-        return TaskRunResult(
+    async def _finish_cancelled(self, running: _RunningTask) -> TaskRunResult:
+        result = TaskRunResult(
             ok=False,
             task_id=running.task_id,
             status="cancelled",
             goal_verified=False,
             verification_scope="dispatch_only",
             summary=f"Task cancelled ({running.cancel_reason}).",
-            steps_taken=steps_taken,
-            used_tiers=used_tiers,
+            steps_taken=running.steps_taken,
+            used_tiers=list(running.used_tiers),
             abort_reason=running.cancel_reason,
         )
+        await self._emit_progress(
+            TaskProgressData(
+                task_id=running.task_id,
+                status="cancelled",
+                step=running.steps_taken,
+                max_steps=running.max_steps,
+                summary=result.summary,
+                goal_verified=False,
+            )
+        )
+        return result

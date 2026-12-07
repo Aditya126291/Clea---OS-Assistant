@@ -7484,13 +7484,18 @@ def _augment_snapshot_with_ocr(
     (auto mode) and UIA returned fewer than ``SPARSE_UI_AUTO_OCR_THRESHOLD`` (5) interactive
     controls, OR whenever ``include_ocr is True``.
     """
-    interactive_count = _count_interactive_uia_controls(
-        list(elements_by_ref.values()) or llm_elements
+    uia_elements = list(elements_by_ref.values()) or llm_elements
+    interactive_count = _count_interactive_uia_controls(uia_elements)
+    total_uia_count = sum(
+        1
+        for el in uia_elements
+        if isinstance(el, dict)
+        and not str(el.get("ref") or "").strip().lower().startswith(("o", "v"))
     )
     auto_sparse_trigger = (
         include_ocr is None
-        and coverage != "rich"
         and interactive_count < SPARSE_UI_AUTO_OCR_THRESHOLD
+        and (coverage != "rich" or total_uia_count >= SPARSE_UI_AUTO_OCR_THRESHOLD)
     )
     should_run_ocr = (
         coverage == "chrome_only"
@@ -7979,15 +7984,20 @@ def ui_snapshot(
     return snap_result
 
 
-def _action_runner_accepts_guard(runner: Any) -> bool:
-    """Return True if a gui_action runner explicitly accepts the internal _guard kwarg."""
+def _action_runner_accepts_kwarg(runner: Any, kwarg: str) -> bool:
+    """Return True if a gui_action runner explicitly accepts ``kwarg``."""
     if runner is gui_action:
         return True
     try:
         params = inspect.signature(runner).parameters
     except (TypeError, ValueError):
         return False
-    return "_guard" in params
+    return kwarg in params
+
+
+def _action_runner_accepts_guard(runner: Any) -> bool:
+    """Return True if a gui_action runner explicitly accepts the internal _guard kwarg."""
+    return _action_runner_accepts_kwarg(runner, "_guard")
 
 
 def ui_act(
@@ -10613,11 +10623,13 @@ def ui_batch(
 
     try:
         with guard_cm as guard:
-            runner_guard_kw: dict[str, Any] = (
-                {"_guard": guard}
-                if (guard is not None and _action_runner_accepts_guard(action_runner))
-                else {}
-            )
+            runner_guard_kw: dict[str, Any] = {}
+            if guard is not None and _action_runner_accepts_guard(action_runner):
+                runner_guard_kw["_guard"] = guard
+            if cancel_event is not None and _action_runner_accepts_kwarg(
+                action_runner, "cancel_event"
+            ):
+                runner_guard_kw["cancel_event"] = cancel_event
             def _extract_batch_transport(
                 *,
                 after_snap: Any = None,
@@ -10665,6 +10677,7 @@ def ui_batch(
                             "user32": user32,
                             "_guard": guard,
                             "_capture_snapshot": False,
+                            "cancel_event": cancel_event,
                         }
                         if cdp_bridge is not None:
                             act_kwargs["cdp_bridge"] = cdp_bridge
@@ -10755,9 +10768,16 @@ def ui_batch(
                             and not isinstance(new_hwnd, bool)
                             and new_hwnd > 0
                         ):
+                            prev_hwnd = target_guard_hwnd
                             target_guard_hwnd = new_hwnd
-                            if guard is not None and hasattr(guard, "expected_hwnd"):
-                                guard.expected_hwnd = new_hwnd
+                            if guard is not None and hasattr(guard, "retarget"):
+                                guard.retarget(new_hwnd)
+                            if idx == 0 and should_capture_fp and new_hwnd != prev_hwnd:
+                                before_fp = _capture_view_fp_safe(
+                                    target_guard_hwnd,
+                                    view_fingerprint_fn=view_fingerprint_fn,
+                                    include_heading=True,
+                                )
                         step_results.append(
                             {
                                 "step": idx,
@@ -10880,9 +10900,16 @@ def ui_batch(
                         capped_ms = min(raw_ms, float(MAX_UI_BATCH_WAIT_MS))
                         sec = capped_ms / 1000.0
                         if sec > 0:
-                            action_runner(
-                                action="wait", seconds=sec, user32=user32, **runner_guard_kw
-                            )
+                            if cancel_event is not None and action_runner is gui_action:
+                                if not _cancellable_settle_wait_safe(
+                                    sec, cancel_event=cancel_event
+                                ):
+                                    raise ActionCancelledError("os_action_cancelled")
+                            else:
+                                action_runner(
+                                    action="wait", seconds=sec, user32=user32, **runner_guard_kw
+                                )
+                                _check_cancelled(cancel_event)
                         step_results.append(
                             {
                                 "step": idx,
@@ -10964,7 +10991,14 @@ def ui_batch(
 
                     elif op == "wait":
                         sec = min(float(s_dict.get("seconds", 0.5)), MAX_UI_BATCH_WAIT_MS / 1000.0)
-                        action_runner(action="wait", seconds=sec, user32=user32, **runner_guard_kw)
+                        if cancel_event is not None and action_runner is gui_action:
+                            if not _cancellable_settle_wait_safe(sec, cancel_event=cancel_event):
+                                raise ActionCancelledError("os_action_cancelled")
+                        else:
+                            action_runner(
+                                action="wait", seconds=sec, user32=user32, **runner_guard_kw
+                            )
+                            _check_cancelled(cancel_event)
                         step_results.append(
                             {
                                 "step": idx,
@@ -11272,32 +11306,36 @@ def register_windows_os_tools(
         interval_ms: int | None = 12,
         refresh_snapshot: bool | None = False,
     ) -> dict[str, Any]:
-        return ui_act(
-            ref,
-            "click" if action is None else action,
-            value,
-            interval_ms=12 if interval_ms is None else interval_ms,
-            refresh_snapshot=False if refresh_snapshot is None else refresh_snapshot,
-            user32=user32,
-            focus_backend=focus_backend,
-            cdp_bridge=cdp_bridge,
-        )
+        with track_cancellable_os_action() as cancel_ev:
+            return ui_act(
+                ref,
+                "click" if action is None else action,
+                value,
+                interval_ms=12 if interval_ms is None else interval_ms,
+                refresh_snapshot=False if refresh_snapshot is None else refresh_snapshot,
+                user32=user32,
+                focus_backend=focus_backend,
+                cdp_bridge=cdp_bridge,
+                cancel_event=cancel_ev,
+            )
 
     def _ui_batch_handler(
         steps: list[dict[str, Any]],
         stop_on_error: bool | None = True,
         stop_on_window_change: bool | None = True,
     ) -> dict[str, Any]:
-        return ui_batch(
-            steps,
-            stop_on_error=True if stop_on_error is None else stop_on_error,
-            stop_on_window_change=(
-                True if stop_on_window_change is None else stop_on_window_change
-            ),
-            user32=user32,
-            focus_backend=focus_backend,
-            cdp_bridge=cdp_bridge,
-        )
+        with track_cancellable_os_action() as cancel_ev:
+            return ui_batch(
+                steps,
+                stop_on_error=True if stop_on_error is None else stop_on_error,
+                stop_on_window_change=(
+                    True if stop_on_window_change is None else stop_on_window_change
+                ),
+                user32=user32,
+                focus_backend=focus_backend,
+                cdp_bridge=cdp_bridge,
+                cancel_event=cancel_ev,
+            )
 
     def _click_ui_element_handler(
         name: str,
@@ -11346,31 +11384,33 @@ def register_windows_os_tools(
         app_name: str | None = None,
         expected_hwnd: int | None = None,
     ) -> dict[str, Any]:
-        return gui_action(
-            action,
-            x=x,
-            y=y,
-            text=text,
-            keys=keys,
-            clicks=1 if clicks is None else clicks,
-            button="left" if button is None else button,
-            delta=0 if delta is None else delta,
-            seconds=1.0 if seconds is None else seconds,
-            interval_ms=12 if interval_ms is None else interval_ms,
-            coord_space=coord_space,
-            image_width=image_width,
-            image_height=image_height,
-            capture_id=capture_id,
-            capture_bounds=capture_bounds,
-            ref=ref,
-            key=key,
-            cdp_bridge=cdp_bridge,
-            app_name=app_name,
-            expected_hwnd=expected_hwnd,
-            user32=user32,
-            kernel32=kernel32,
-            focus_backend=focus_backend,
-        )
+        with track_cancellable_os_action() as cancel_ev:
+            return gui_action(
+                action,
+                x=x,
+                y=y,
+                text=text,
+                keys=keys,
+                clicks=1 if clicks is None else clicks,
+                button="left" if button is None else button,
+                delta=0 if delta is None else delta,
+                seconds=1.0 if seconds is None else seconds,
+                interval_ms=12 if interval_ms is None else interval_ms,
+                coord_space=coord_space,
+                image_width=image_width,
+                image_height=image_height,
+                capture_id=capture_id,
+                capture_bounds=capture_bounds,
+                ref=ref,
+                key=key,
+                cdp_bridge=cdp_bridge,
+                app_name=app_name,
+                expected_hwnd=expected_hwnd,
+                user32=user32,
+                kernel32=kernel32,
+                focus_backend=focus_backend,
+                cancel_event=cancel_ev,
+            )
 
     def _inspect_ui_elements_handler(
         app_name: str | None = None,

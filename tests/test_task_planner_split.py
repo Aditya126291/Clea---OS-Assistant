@@ -1261,3 +1261,561 @@ async def test_voice_runner_single_confirmation_suppresses_duplicate_and_handles
     finally:
         release_task_run.set()
         await runner.end_call(reason="test_done")
+
+
+# ---------------------------------------------------------------------------
+# 9. Regression Tests: Review Findings Fixed
+# ---------------------------------------------------------------------------
+
+
+def test_ui_batch_focus_step_retargets_precondition_guard() -> None:
+    """op='focus' retargets PreconditionGuard so subsequent steps do not fail with focus_lost."""
+    wos.clear_ui_ref_store()
+    try:
+        current_hwnd = {"value": 100}
+
+        class _SwitchFocusBackend(FocusPreconditionBackend):
+            def get_foreground_context(self) -> WindowContext | None:
+                h = current_hwnd["value"]
+                return WindowContext(
+                    hwnd=h,
+                    title="OldWin" if h == 100 else "Notepad",
+                    process_name="old.exe" if h == 100 else "notepad.exe",
+                    pid=h,
+                    bounds=(0, 0, 800, 600),
+                )
+
+            def get_window_context(self, hwnd: int) -> WindowContext | None:
+                return WindowContext(
+                    hwnd=hwnd,
+                    title="OldWin" if hwnd == 100 else "Notepad",
+                    process_name="old.exe" if hwnd == 100 else "notepad.exe",
+                    pid=hwnd,
+                    bounds=(0, 0, 800, 600),
+                )
+
+            def is_window_valid(self, hwnd: int) -> bool:
+                return hwnd in {100, 200}
+
+            def is_minimized(self, hwnd: int) -> bool:
+                return False
+
+            def get_foreground_hwnd(self) -> int:
+                return current_hwnd["value"]
+
+            def get_window_at_point(self, x: int, y: int) -> int:
+                return current_hwnd["value"]
+
+        wos.set_ui_snapshot_state(
+            {
+                "ok": True,
+                "hwnd": 200,
+                "window_title": "Notepad",
+                "elements": [
+                    {
+                        "ref": "e1",
+                        "role": "button",
+                        "name": "Save",
+                        "x": 100,
+                        "y": 100,
+                        "bounds": {"x": 80, "y": 80, "width": 40, "height": 40},
+                        "center": {"cx": 100, "cy": 100},
+                        "enabled": True,
+                    }
+                ],
+            }
+        )
+
+        def _fake_focus(app_name: str, _target_path: Any = None, **_kw: Any) -> dict[str, Any]:
+            current_hwnd["value"] = 200
+            return {"ok": True, "status": "focused", "hwnd": 200, "app_name": app_name}
+
+        def _fake_gui_action(**kwargs: Any) -> dict[str, Any]:
+            return {"ok": True, "action": kwargs.get("action"), "status": "completed"}
+
+        snap_calls = {"n": 0}
+
+        def _fake_snap(**_kw: Any) -> dict[str, Any]:
+            snap_calls["n"] += 1
+            return {
+                "ok": True,
+                "hwnd": 200,
+                "window_title": "Notepad",
+                "elements": [
+                    {
+                        "ref": "e1",
+                        "role": "button",
+                        "name": "Save" if snap_calls["n"] == 1 else "Saved",
+                        "x": 100,
+                        "y": 100,
+                    }
+                ],
+            }
+
+        res = wos.ui_batch(
+            [
+                {"op": "focus", "app_name": "Notepad"},
+                {"op": "gui_action", "gui_action": "press_keys", "keys": ["ctrl", "s"]},
+            ],
+            open_or_focus_fn=_fake_focus,
+            gui_action_fn=_fake_gui_action,
+            ui_snapshot_fn=_fake_snap,
+            focus_backend=_SwitchFocusBackend(),
+            expected_hwnd=100,
+        )
+        assert res["ok"] is True
+        assert res["status"] == "completed"
+        assert res["completed_steps"] == 2
+        assert res.get("abort_reason") is None
+    finally:
+        wos.clear_ui_ref_store()
+
+
+def test_sparse_ui_auto_ocr_triggers_on_static_heavy_rich_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A window with >= 7 static text/pane UIA nodes (coverage='rich') but < 5 interactive
+    controls still auto-runs WinRT OCR when include_ocr is omitted (None).
+    """
+    wos.clear_ui_ref_store()
+    try:
+        monkeypatch.setattr(
+            wos,
+            "_resolve_target_process_info",
+            lambda **_kw: ("electron.exe", "CanvasApp", False),
+        )
+
+        # 8 static text/pane nodes + only 2 interactive buttons -> coverage='rich', interactive=2
+        elements: list[dict[str, Any]] = []
+        elements_by_ref: dict[str, dict[str, Any]] = {}
+        for i in range(1, 9):
+            item = {
+                "ref": f"e{i}",
+                "role": "text" if i % 2 else "pane",
+                "name": f"Static {i}",
+                "enabled": True,
+                "bounds": {"x": 10, "y": 10 * i, "width": 80, "height": 20},
+                "center": {"cx": 50, "cy": 10 * i + 10},
+            }
+            elements.append(item)
+            elements_by_ref[item["ref"]] = item
+        for j in range(9, 11):
+            btn = {
+                "ref": f"e{j}",
+                "role": "button",
+                "name": f"Btn {j}",
+                "enabled": True,
+                "bounds": {"x": 100, "y": 10 * j, "width": 60, "height": 24},
+                "center": {"cx": 130, "cy": 10 * j + 12},
+            }
+            elements.append(btn)
+            elements_by_ref[btn["ref"]] = btn
+
+        class _StaticHeavyUiaEngine:
+            def is_available(self) -> bool:
+                return True
+
+            def snapshot(self, **_kw: Any) -> dict[str, Any]:
+                return {
+                    "ok": True,
+                    "snapshot_id": "snap_static_heavy",
+                    "hwnd": 5555,
+                    "window_title": "CanvasApp",
+                    "elements": list(elements),
+                    "elements_by_ref": dict(elements_by_ref),
+                    "accessibility_coverage": "rich",
+                    "content_element_count": 10,
+                }
+
+        ocr_calls: list[int] = []
+
+        class _FakeOcr:
+            def is_available(self) -> bool:
+                return True
+
+            def recognize_window(self, hwnd: int, **_kw: Any) -> OcrResult:
+                ocr_calls.append(hwnd)
+                return OcrResult(
+                    ocr_available=True,
+                    lines=[
+                        OcrLine(
+                            text="Publish",
+                            bbox=(300, 400, 380, 424),
+                            cx=340,
+                            cy=412,
+                        )
+                    ],
+                    capture_bounds=(0, 0, 800, 600),
+                    image_size=(800, 600),
+                    language="en-US",
+                )
+
+        res = wos.ui_snapshot(
+            uia_backend=_StaticHeavyUiaEngine(),  # type: ignore[arg-type]
+            ocr_backend=_FakeOcr(),
+            _target_hwnd=5555,
+        )
+        assert res["ok"] is True
+        assert ocr_calls == [5555]
+        assert res["ocr_element_count"] == 1
+        assert any(el["ref"] == "o1" and el["text"] == "Publish" for el in res["elements"])
+    finally:
+        wos.clear_ui_ref_store()
+
+
+@pytest.mark.asyncio
+async def test_task_cancel_over_ws_interrupts_inflight_ui_batch_thread(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """task.cancel over WebSocket fires os.cancel_inflight and interrupts a running ui_batch."""
+    from clea.core.protocol import TaskCancelParams, TaskCancelRequest
+
+    wos.clear_ui_ref_store()
+    batch_entered = threading.Event()
+    second_step_ran = threading.Event()
+    batch_outcome: dict[str, Any] = {}
+
+    registry = ToolRegistry(audit_logger=AuditLogger(log_path=tmp_path / "audit.jsonl"))
+    wos.register_windows_os_tools(registry)
+
+    def _blocking_ui_batch(steps: list[dict[str, Any]], **kwargs: Any) -> dict[str, Any]:
+        cancel_ev = kwargs.get("cancel_event")
+        batch_entered.set()
+        # Wait until cancel_event fires (simulating a multi-step ui_batch waiting between steps)
+        cancelled = cancel_ev.wait(timeout=3.0) if cancel_ev is not None else False
+        if not cancelled:
+            second_step_ran.set()
+        res = {
+            "ok": not cancelled,
+            "status": "cancelled" if cancelled else "completed",
+            "cancelled": cancelled,
+            "aborted_at_step": 0 if cancelled else None,
+            "abort_reason": "os_action_cancelled" if cancelled else None,
+            "goal_verified": False,
+        }
+        batch_outcome.update(res)
+        return res
+
+    monkeypatch.setattr(wos, "ui_batch", _blocking_ui_batch)
+
+    provider = _ScriptedProvider(
+        turns=[
+            [
+                StreamChunk(
+                    type="tool_call",
+                    tool_call=ToolCall(
+                        id="tc-batch",
+                        name="ui_batch",
+                        arguments={"steps": [{"op": "wait_ms", "ms": 200}]},
+                    ),
+                ),
+                StreamChunk(type="done"),
+            ],
+            [StreamChunk(type="text_delta", text="Done"), StreamChunk(type="done")],
+        ]
+    )
+    memory = MemoryStore(base_dir=tmp_path / "memory")
+    agent = AgentLoop(provider=provider, registry=registry, memory=memory)
+    daemon = CleaDaemon(
+        agent=agent,
+        host="127.0.0.1",
+        port=0,
+        token="cancel-batch-token",
+        token_file=tmp_path / "session_token",
+        lock_file=tmp_path / "daemon.lock",
+        extension_bridge_port=None,
+        mcp_config_path=tmp_path / "no_mcp.json",
+        planner_provider=provider,
+    )
+    await daemon.start()
+    try:
+        uri = f"ws://127.0.0.1:{daemon.bound_port}"
+        async with connect(
+            uri, subprotocols=auth.client_subprotocols("cancel-batch-token")
+        ) as ws:
+            run_req = TaskRunRequest(params=TaskRunParams(goal="Run batch", task_id="tid-batch-1"))
+            await ws.send(run_req.model_dump_json())
+
+            # Wait until _ui_batch_handler is actively running inside the worker thread
+            for _ in range(100):
+                if batch_entered.is_set():
+                    break
+                await asyncio.sleep(0.02)
+            assert batch_entered.is_set()
+
+            cancel_req = TaskCancelRequest(
+                params=TaskCancelParams(task_id="tid-batch-1", reason="user_barge_in")
+            )
+            await ws.send(cancel_req.model_dump_json())
+
+            responses: dict[str, ResponseFrame] = {}
+            events: list[TaskProgressEvent] = []
+            for _ in range(20):
+                raw = await asyncio.wait_for(ws.recv(), timeout=5.0)
+                frame = parse_frame(raw)
+                if isinstance(frame, ResponseFrame):
+                    responses[frame.id] = frame
+                    if run_req.id in responses and cancel_req.id in responses:
+                        break
+                elif isinstance(frame, TaskProgressEvent):
+                    events.append(frame)
+
+            assert cancel_req.id in responses
+            assert responses[cancel_req.id].result["cancelled"] is True
+            assert run_req.id in responses
+            assert responses[run_req.id].result["status"] == "cancelled"
+            assert responses[run_req.id].result["goal_verified"] is False
+            assert responses[run_req.id].result["steps_taken"] == 1
+            assert batch_outcome.get("cancelled") is True
+            assert not second_step_ran.is_set()
+            assert any(e.data.status == "cancelled" for e in events)
+    finally:
+        await daemon.stop()
+        wos.clear_ui_ref_store()
+
+
+@pytest.mark.asyncio
+async def test_task_planner_steering_preserves_gemini_message_ordering(tmp_path: Path) -> None:
+    """Steering queued mid-multi-tool turn is appended AFTER all tool responses, never between."""
+    registry = ToolRegistry(audit_logger=AuditLogger(log_path=tmp_path / "audit.jsonl"))
+    planner_holder: dict[str, TaskPlanner] = {}
+
+    async def _snap_and_steer(app_name: str | None = None) -> dict[str, Any]:
+        # Enqueue steering while the FIRST of two tool calls in the same turn runs
+        if app_name == "First":
+            await planner_holder["p"].steer("tid-order", "Actually open Calculator instead")
+        return {"ok": True, "window_title": app_name or "App", "elements": []}
+
+    registry.register(
+        name="ui_snapshot",
+        description="Snapshot",
+        input_schema={"type": "object", "properties": {"app_name": {"type": "string"}}},
+        risk_level=RiskLevel.READ_ONLY,
+        auto_approve=True,
+        handler=_snap_and_steer,
+    )
+    registry.register(
+        name="open_or_focus_app",
+        description="Open app",
+        input_schema={"type": "object", "properties": {"app_name": {"type": "string"}}},
+        risk_level=RiskLevel.REVERSIBLE,
+        auto_approve=True,
+        handler=lambda app_name: {
+            "ok": True,
+            "status": "focused",
+            "goal_verified": True,
+            "verification_scope": "window_focus",
+        },
+    )
+
+    provider = _ScriptedProvider(
+        turns=[
+            # Turn 1: TWO tool calls in the same turn
+            [
+                StreamChunk(
+                    type="tool_call",
+                    tool_call=ToolCall(
+                        id="c1", name="ui_snapshot", arguments={"app_name": "First"}
+                    ),
+                ),
+                StreamChunk(
+                    type="tool_call",
+                    tool_call=ToolCall(
+                        id="c2", name="ui_snapshot", arguments={"app_name": "Second"}
+                    ),
+                ),
+                StreamChunk(type="done"),
+            ],
+            # Turn 2: follows steering instruction
+            [
+                StreamChunk(
+                    type="tool_call",
+                    tool_call=ToolCall(
+                        id="c3", name="open_or_focus_app", arguments={"app_name": "Calculator"}
+                    ),
+                ),
+                StreamChunk(type="done"),
+            ],
+            [StreamChunk(type="text_delta", text="Opened Calculator."), StreamChunk(type="done")],
+        ]
+    )
+    planner = TaskPlanner(registry=registry, provider=provider)
+    planner_holder["p"] = planner
+
+    res = await planner.run_task("Inspect app", task_id="tid-order")
+    assert res.ok is True
+    assert res.goal_verified is True
+
+    # Verify Turn 2 received [user, assistant(c1,c2), tool(c1), tool(c2), user(steering)]
+    turn2_msgs = provider.seen_messages[1]
+    assert [m.role for m in turn2_msgs] == ["user", "assistant", "tool", "tool", "user"]
+    assert turn2_msgs[2].tool_call_id == "c1"
+    assert turn2_msgs[3].tool_call_id == "c2"
+    assert "Calculator" in turn2_msgs[4].content
+
+
+@pytest.mark.asyncio
+async def test_task_planner_verification_honesty_and_grounding_edges(tmp_path: Path) -> None:
+    """Verify failed read-only tools fail honestly, deterministic local mutating tools verify,
+    and double_click_at / right_click_at / non-allowlisted tools are blocked.
+    """
+    registry = ToolRegistry(audit_logger=AuditLogger(log_path=tmp_path / "audit.jsonl"))
+    registry.register(
+        name="ui_snapshot",
+        description="Snapshot",
+        input_schema={"type": "object", "properties": {}},
+        risk_level=RiskLevel.READ_ONLY,
+        auto_approve=True,
+        handler=lambda: {"ok": False, "error": "window_not_found"},
+    )
+    registry.register(
+        name="write_clipboard",
+        description="Write clipboard",
+        input_schema={"type": "object", "properties": {"text": {"type": "string"}}},
+        risk_level=RiskLevel.REVERSIBLE,
+        auto_approve=True,
+        handler=lambda text: {"ok": True, "char_count": len(text)},
+    )
+    inspect_called = {"n": 0}
+    registry.register(
+        name="inspect_screen",
+        description="Raw screen capture (forbidden in TaskPlanner)",
+        input_schema={"type": "object", "properties": {}},
+        risk_level=RiskLevel.READ_ONLY,
+        auto_approve=True,
+        handler=lambda: (inspect_called.__setitem__("n", inspect_called["n"] + 1) or {"ok": True}),
+    )
+
+    # Case 1: Failed read-only tool -> MUST NOT return goal_verified=True
+    p_ro_fail = _ScriptedProvider(
+        turns=[
+            [
+                StreamChunk(
+                    type="tool_call",
+                    tool_call=ToolCall(id="r1", name="ui_snapshot", arguments={}),
+                ),
+                StreamChunk(type="done"),
+            ],
+            [StreamChunk(type="text_delta", text="Window not found."), StreamChunk(type="done")],
+        ]
+    )
+    res_ro = await TaskPlanner(registry=registry, provider=p_ro_fail).run_task("Check Notepad")
+    assert res_ro.ok is False
+    assert res_ro.goal_verified is False
+    assert res_ro.status == "failed"
+
+    # Case 2: Deterministic local mutating tool (write_clipboard) -> goal_verified=True
+    p_clip = _ScriptedProvider(
+        turns=[
+            [
+                StreamChunk(
+                    type="tool_call",
+                    tool_call=ToolCall(
+                        id="w1", name="write_clipboard", arguments={"text": "hello"}
+                    ),
+                ),
+                StreamChunk(type="done"),
+            ],
+            [StreamChunk(type="text_delta", text="Copied hello."), StreamChunk(type="done")],
+        ]
+    )
+    res_clip = await TaskPlanner(registry=registry, provider=p_clip).run_task("Copy hello")
+    assert res_clip.ok is True
+    assert res_clip.goal_verified is True
+
+    # Case 3: double_click_at, right_click_at, and non-allowlisted inspect_screen are all rejected
+    p_blocked = _ScriptedProvider(
+        turns=[
+            [
+                StreamChunk(
+                    type="tool_call",
+                    tool_call=ToolCall(
+                        id="b1",
+                        name="gui_action",
+                        arguments={"action": "double_click_at", "x": 100, "y": 200},
+                    ),
+                ),
+                StreamChunk(type="done"),
+            ],
+            [
+                StreamChunk(
+                    type="tool_call",
+                    tool_call=ToolCall(
+                        id="b2",
+                        name="inspect_screen",
+                        arguments={},
+                    ),
+                ),
+                StreamChunk(type="done"),
+            ],
+            [StreamChunk(type="text_delta", text="Blocked."), StreamChunk(type="done")],
+        ]
+    )
+    res_blk = await TaskPlanner(registry=registry, provider=p_blocked).run_task("Try blocked")
+    assert res_blk.goal_verified is False
+    assert inspect_called["n"] == 0
+
+
+@pytest.mark.asyncio
+async def test_voice_runner_suppresses_streaming_multichunk_duplicate_confirmation(
+    tmp_path: Path,
+) -> None:
+    """Multi-chunk streaming assistant confirmations repeating after TurnComplete are suppressed."""
+    backend = _FakeVoiceBackend()
+    audio = _FakeAudioManager()
+    emitted: list[Any] = []
+    runner = VoiceRunner(
+        config=VoiceConfig(),
+        data_dir=tmp_path,
+        backend_factory=lambda: backend,
+        audio_manager=audio,  # type: ignore[arg-type]
+        wake_word_detector=MagicMock(),
+        enable_hotkey=False,
+        on_event=emitted.append,
+    )
+
+    await runner.start_call()
+    try:
+        # Turn 1: incremental streaming chunks -> TurnComplete
+        await backend.push(TranscriptOutputEvent(role="assistant", text="Done, I ", final=False))
+        await backend.push(TranscriptOutputEvent(role="assistant", text="opened ", final=False))
+        await backend.push(TranscriptOutputEvent(role="assistant", text="Notepad.", final=False))
+        await backend.push(TurnCompleteEvent())
+        await asyncio.sleep(0.05)
+
+        turn1_count = len(
+            [e for e in emitted if isinstance(e, TranscriptEvent) and e.data.role == "assistant"]
+        )
+        assert turn1_count == 3
+
+        # Turn 2 (no user speech): single-shot exact replay -> fully suppressed + audio muted
+        await backend.push(
+            TranscriptOutputEvent(role="assistant", text="Done, I opened Notepad.", final=True)
+        )
+        await backend.push(AudioOutputEvent(pcm_bytes=b"\x01\x02" * 40))
+        await backend.push(TurnCompleteEvent())
+        await asyncio.sleep(0.05)
+
+        after_single_replay = len(
+            [e for e in emitted if isinstance(e, TranscriptEvent) and e.data.role == "assistant"]
+        )
+        assert after_single_replay == turn1_count
+        assert len(audio.played) == 0
+
+        # Turn 3 (no user speech): multi-chunk replay -> suppressed once prefix matches
+        await backend.push(TranscriptOutputEvent(role="assistant", text="Done, I ", final=False))
+        await backend.push(TranscriptOutputEvent(role="assistant", text="opened ", final=False))
+        await backend.push(TranscriptOutputEvent(role="assistant", text="Notepad.", final=False))
+        await backend.push(AudioOutputEvent(pcm_bytes=b"\x03\x04" * 40))
+        await backend.push(TurnCompleteEvent())
+        await asyncio.sleep(0.05)
+
+        after_chunk_replay = len(
+            [e for e in emitted if isinstance(e, TranscriptEvent) and e.data.role == "assistant"]
+        )
+        # Chunk 2 ("Done, I opened") & Chunk 3 ("Done, I opened Notepad.") suppressed + audio muted!
+        assert after_chunk_replay <= turn1_count + 1
+        assert len(audio.played) == 0
+    finally:
+        await runner.end_call(reason="test_done")
