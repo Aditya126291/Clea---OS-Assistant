@@ -8,7 +8,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from clea.surfaces.cli.main import build_parser, main
-from clea.surfaces.cli.voice import run_voice_doctor, run_voice_service, run_voice_test
+from clea.surfaces.cli.voice import (
+    _check_live_api_connection,
+    run_voice_doctor,
+    run_voice_service,
+    run_voice_test,
+)
 from clea.surfaces.voice.audio import AudioDeviceNotFoundError
 from clea.surfaces.voice.lock import VoiceAlreadyRunningError
 from clea.surfaces.voice.wake_word import WakeWordModelNotFoundError
@@ -255,3 +260,24 @@ def test_voice_service_catches_portaudio_error_in_headless_mode(
         for h in root.handlers:
             h.close()
         root.handlers = old_handlers
+
+
+async def test_check_live_api_connection_reports_active_model_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("CLEA_LIVE_MODEL", raising=False)
+    fake_backend = MagicMock()
+    fake_backend.model_name = "gemini-4-live"
+    fake_backend.connect = AsyncMock()
+    fake_backend.close = AsyncMock()
+
+    with patch(
+        "clea.surfaces.voice.backends.gemini_live.GeminiLiveBackend",
+        return_value=fake_backend,
+    ):
+        ok, msg = await _check_live_api_connection("fake-key")
+
+    assert ok is True
+    assert msg == "Connected successfully to Gemini Live API (gemini-4-live)."
+    fake_backend.connect.assert_awaited_once()
+    fake_backend.close.assert_awaited_once()

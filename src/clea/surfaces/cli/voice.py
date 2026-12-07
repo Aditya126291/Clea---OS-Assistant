@@ -128,7 +128,7 @@ async def _check_live_api_connection(api_key: str) -> tuple[bool, str]:
     try:
         await backend.connect(VoiceSessionConfig(system_instruction="Diagnostic connection check."))
         await asyncio.sleep(0.5)
-        return True, "Connected successfully to Gemini Live API (gemini-3.8-live)."
+        return True, f"Connected successfully to Gemini Live API ({backend.model_name})."
     except Exception as exc:
         return False, f"Gemini Live connection failed: {exc}"
     finally:

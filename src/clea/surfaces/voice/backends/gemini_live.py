@@ -33,7 +33,7 @@ from clea.surfaces.voice.backends.base import (
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_LIVE_MODEL = "gemini-3.8-live"
+DEFAULT_LIVE_MODEL = "gemini-4-live"
 
 
 class GeminiLiveBackend(VoiceBackend):

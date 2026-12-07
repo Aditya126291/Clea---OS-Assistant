@@ -26,7 +26,7 @@ from clea.surfaces.voice.backends.base import (
     VoiceToolMediaPart,
     VoiceToolResponse,
 )
-from clea.surfaces.voice.backends.gemini_live import GeminiLiveBackend
+from clea.surfaces.voice.backends.gemini_live import DEFAULT_LIVE_MODEL, GeminiLiveBackend
 
 
 def test_gemini_backend_requires_api_key_when_no_client() -> None:
@@ -809,3 +809,33 @@ async def test_gemini_backend_send_video_and_tool_responses_ignore_close_race() 
         [VoiceToolResponse(call_id="c1", name="look_at_screen", response={"status": "ok"})]
     )
     await backend.close()
+
+
+async def test_gemini_backend_defaults_to_gemini_4_live_and_honors_env_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert DEFAULT_LIVE_MODEL == "gemini-4-live"
+    monkeypatch.delenv("CLEA_LIVE_MODEL", raising=False)
+
+    mock_session = MagicMock()
+
+    async def empty_recv() -> Any:
+        if False:
+            yield None
+
+    mock_session.receive.side_effect = empty_recv
+    mock_ctx = AsyncMock()
+    mock_ctx.__aenter__.return_value = mock_session
+    mock_ctx.__aexit__.return_value = None
+    mock_client = MagicMock()
+    mock_client.aio.live.connect.return_value = mock_ctx
+
+    backend = GeminiLiveBackend(api_key="fake-key", client=mock_client)
+    assert backend.model_name == "gemini-4-live"
+    await backend.connect(VoiceSessionConfig(system_instruction="sys"))
+    assert mock_client.aio.live.connect.call_args.kwargs["model"] == "gemini-4-live"
+    await backend.close()
+
+    monkeypatch.setenv("CLEA_LIVE_MODEL", "gemini-4-live-custom")
+    env_backend = GeminiLiveBackend(api_key="fake-key", client=mock_client)
+    assert env_backend.model_name == "gemini-4-live-custom"
