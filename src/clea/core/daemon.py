@@ -27,6 +27,11 @@ from websockets.datastructures import Headers
 from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Request, Response
 
+from clea.config import (
+    build_planner_provider,
+    load_planner_config,
+    resolve_consolidation_provider,
+)
 from clea.core import auth
 from clea.core.agent import AgentLoop
 from clea.core.protocol import (
@@ -93,7 +98,7 @@ from clea.core.protocol import (
     parse_frame,
 )
 from clea.core.sessions import Session, SessionManager
-from clea.core.task_planner import TaskPlanner, resolve_planner_model
+from clea.core.task_planner import TaskPlanner
 from clea.mcp.host import McpClientHost
 from clea.memory.consolidation import ConsolidationManager
 from clea.memory.database import is_synthetic_episodic_session, normalize_fact_category
@@ -321,6 +326,7 @@ class CleaDaemon:
         mcp_config_path: Path | None = None,
         task_planner: TaskPlanner | None = None,
         planner_provider: LLMProvider | None = None,
+        consolidation_provider: LLMProvider | None = None,
     ) -> None:
         self.host = _validate_localhost(host)
         self.port = port
@@ -364,9 +370,25 @@ class CleaDaemon:
             )
         except ValueError:
             consolidation_timeout = 60.0
+        resolved_planner_provider: LLMProvider | None = planner_provider
+        if resolved_planner_provider is None:
+            planner_cfg = load_planner_config()
+            if planner_cfg.provider == "openai_compat":
+                resolved_planner_provider = build_planner_provider()
+            elif type(self.agent.provider) is not GeminiProvider:
+                # Reuse injected/mocked provider or subclass in tests/custom deployments
+                resolved_planner_provider = self.agent.provider
+            else:
+                agent_model = getattr(self.agent.provider, "model", None)
+                if agent_model is None or planner_cfg.model == agent_model:
+                    resolved_planner_provider = self.agent.provider
+        resolved_consolidation_provider = consolidation_provider or resolve_consolidation_provider(
+            default_provider=agent.provider,
+            planner_provider=resolved_planner_provider,
+        )
         self.consolidation = ConsolidationManager(
             memory=agent.memory,
-            provider=agent.provider,
+            provider=resolved_consolidation_provider,
             min_user_turns=min_turns,
             llm_timeout_seconds=consolidation_timeout,
         )
@@ -422,10 +444,9 @@ class CleaDaemon:
         )
         if screen_vision_service is not None:
             self.screen_vision_service = screen_vision_service
-            self.artifact_store = (
-                getattr(screen_vision_service, "artifact_store", None)
-                or ArtifactStore(data_dir=data_base_dir)
-            )
+            self.artifact_store = getattr(
+                screen_vision_service, "artifact_store", None
+            ) or ArtifactStore(data_dir=data_base_dir)
         else:
             self.artifact_store = ArtifactStore(data_dir=data_base_dir)
             self.screen_vision_service = ScreenVisionService(
@@ -471,16 +492,6 @@ class CleaDaemon:
             data_dir=data_base_dir,
             audit_logger=self.agent.registry._audit,
         )
-        resolved_planner_provider: LLMProvider | None = planner_provider
-        if resolved_planner_provider is None:
-            if type(self.agent.provider) is not GeminiProvider:
-                # Reuse injected/mocked provider or subclass in tests/custom deployments
-                resolved_planner_provider = self.agent.provider
-            else:
-                planner_model = resolve_planner_model()
-                agent_model = getattr(self.agent.provider, "model", None)
-                if agent_model is None or planner_model == agent_model:
-                    resolved_planner_provider = self.agent.provider
         self.task_planner: TaskPlanner = task_planner or TaskPlanner(
             registry=self.agent.registry,
             mcp_host=self.mcp_host,
@@ -1748,15 +1759,11 @@ class CleaDaemon:
                         _downscale_png, raw_img_bytes, MAX_VISION_DIMENSION
                     )
                 except Exception as exc:
-                    await self._respond(
-                        ws, req, error=f"Failed to decode pasted image: {exc}"
-                    )
+                    await self._respond(ws, req, error=f"Failed to decode pasted image: {exc}")
                     return
                 image_mime_type = "image/png"
                 with contextlib.suppress(Exception):
-                    await asyncio.to_thread(
-                        self.artifact_store.save_png, image_bytes, "chat_paste"
-                    )
+                    await asyncio.to_thread(self.artifact_store.save_png, image_bytes, "chat_paste")
                 if not text:
                     img_name = image_att.name or "clipboard_image.png"
                     text = (
@@ -2518,9 +2525,7 @@ class CleaDaemon:
         elif method == "voice.list_conversations":
             limit = getattr(req.params, "limit", 10) or 10
             limit = max(1, min(int(limit), 100))
-            convs_raw = await asyncio.to_thread(
-                self.agent.memory.list_conversations, limit=limit
-            )
+            convs_raw = await asyncio.to_thread(self.agent.memory.list_conversations, limit=limit)
             items = [VoiceConversationListItem(**c) for c in convs_raw]
             await self._respond(
                 ws,
@@ -3196,12 +3201,8 @@ class CleaDaemon:
                 def _mirror_delete() -> list[str]:
                     deleted: list[str] = []
                     for entry in removed:
-                        deleted.extend(
-                            self.agent.memory.memory_db.delete_fact(query=entry.text)
-                        )
-                    deleted.extend(
-                        self.agent.memory.memory_db.delete_fact(query=query_or_id)
-                    )
+                        deleted.extend(self.agent.memory.memory_db.delete_fact(query=entry.text))
+                    deleted.extend(self.agent.memory.memory_db.delete_fact(query=query_or_id))
                     return list(dict.fromkeys(deleted))
 
                 db_deleted = await asyncio.to_thread(_mirror_delete)
@@ -3529,6 +3530,7 @@ class CleaDaemon:
     ) -> WindowViewFingerprint | None:
         """Capture an in-app WindowViewFingerprint via injected hook or live Win32 backend."""
         if self._view_fingerprint_fn is not None:
+
             def _invoke_hook() -> WindowViewFingerprint | None:
                 assert self._view_fingerprint_fn is not None
                 try:
@@ -3558,6 +3560,7 @@ class CleaDaemon:
     ) -> bool:
         wait_s = self._view_settle_seconds if seconds is None else max(0.0, float(seconds))
         if self._view_settle_fn is not None:
+
             def _invoke_settle() -> bool:
                 assert self._view_settle_fn is not None
                 try:
@@ -3606,11 +3609,15 @@ class CleaDaemon:
                     fp_hwnd = raw_h
             fp = await self._capture_view_fingerprint(fp_hwnd)
             if fp is not None:
-                state = dict(state) if isinstance(state, dict) else {
-                    "hwnd": fp.hwnd,
-                    "title": "",
-                    "process_name": "",
-                }
+                state = (
+                    dict(state)
+                    if isinstance(state, dict)
+                    else {
+                        "hwnd": fp.hwnd,
+                        "title": "",
+                        "process_name": "",
+                    }
+                )
                 if state.get("hwnd") is None and fp.hwnd is not None:
                     state["hwnd"] = fp.hwnd
                 if fp.dhash_hex:
@@ -3953,14 +3960,10 @@ class CleaDaemon:
             await self._respond(ws, req, error=err_msg)
             return
         explicit_res_scheme = (
-            str(res.get("protocol_scheme") or "").strip().lower()
-            if isinstance(res, dict)
-            else ""
+            str(res.get("protocol_scheme") or "").strip().lower() if isinstance(res, dict) else ""
         )
         res_scheme = explicit_res_scheme or (
-            parsed_scheme
-            if (is_custom_input_scheme or parsed_scheme in {"http", "https"})
-            else ""
+            parsed_scheme if (is_custom_input_scheme or parsed_scheme in {"http", "https"}) else ""
         )
         is_custom_scheme = (
             (bool(explicit_res_scheme) and explicit_res_scheme not in {"http", "https"})
@@ -4539,8 +4542,7 @@ class CleaDaemon:
                 sig = inspect.signature(gui_action)
                 param_names = set(sig.parameters.keys())
                 accepts_kwargs = any(
-                    param.kind == inspect.Parameter.VAR_KEYWORD
-                    for param in sig.parameters.values()
+                    param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
                 )
             except (ValueError, TypeError):
                 param_names = set()
@@ -4669,14 +4671,10 @@ class CleaDaemon:
             "x": p.x if p.x is not None else res.get("x"),
             "y": p.y if p.y is not None else res.get("y"),
             "physical_x": (
-                res.get("physical_x")
-                if res.get("physical_x") is not None
-                else res.get("x")
+                res.get("physical_x") if res.get("physical_x") is not None else res.get("x")
             ),
             "physical_y": (
-                res.get("physical_y")
-                if res.get("physical_y") is not None
-                else res.get("y")
+                res.get("physical_y") if res.get("physical_y") is not None else res.get("y")
             ),
             "expected_hwnd": (
                 res.get("expected_hwnd")
@@ -4684,9 +4682,7 @@ class CleaDaemon:
                 else p.expected_hwnd
             ),
             "actual_hwnd": (
-                res.get("actual_hwnd")
-                if res.get("actual_hwnd") is not None
-                else after_hwnd
+                res.get("actual_hwnd") if res.get("actual_hwnd") is not None else after_hwnd
             ),
             "state_diff_changed": sd_changed,
             "view_changed": view_changed,
@@ -4712,8 +4708,7 @@ class CleaDaemon:
             try:
                 sig = inspect.signature(ui_snapshot)
                 accepts_var_kw = any(
-                    param.kind == inspect.Parameter.VAR_KEYWORD
-                    for param in sig.parameters.values()
+                    param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
                 )
                 accepted_params = set(sig.parameters.keys())
             except (TypeError, ValueError):
@@ -4832,17 +4827,14 @@ class CleaDaemon:
             )
             return
         ref_norm = str(p.ref or "").strip().lstrip("@").lower()
-        is_pixel_ref = (
-            len(ref_norm) >= 2 and ref_norm[0] in {"o", "v"} and ref_norm[1:].isdigit()
-        )
+        is_pixel_ref = len(ref_norm) >= 2 and ref_norm[0] in {"o", "v"} and ref_norm[1:].isdigit()
         allow_live_cdp = not is_pixel_ref
         guard_kwargs = self._os_guard_kwargs(ui_act)
         cancel_kwargs = self._cancel_kwarg_for(ui_act, cancel_ev)
         try:
             sig = inspect.signature(ui_act)
             accepts_var_kw = any(
-                param.kind == inspect.Parameter.VAR_KEYWORD
-                for param in sig.parameters.values()
+                param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
             )
             sig_params = set(sig.parameters.keys())
         except (ValueError, TypeError):
@@ -5111,13 +5103,11 @@ class CleaDaemon:
         try:
             sig = inspect.signature(locate_visual_target)
             accepts_var_kw = any(
-                param.kind == inspect.Parameter.VAR_KEYWORD
-                for param in sig.parameters.values()
+                param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
             )
             sig_params = set(sig.parameters.keys())
             has_positional_only = any(
-                param.kind == inspect.Parameter.POSITIONAL_ONLY
-                for param in sig.parameters.values()
+                param.kind == inspect.Parameter.POSITIONAL_ONLY for param in sig.parameters.values()
             )
         except (ValueError, TypeError):
             accepts_var_kw = False
@@ -5979,6 +5969,7 @@ def build_daemon(
     mcp_config_path: Path | None = None,
     task_planner: TaskPlanner | None = None,
     planner_provider: LLMProvider | None = None,
+    consolidation_provider: LLMProvider | None = None,
 ) -> CleaDaemon:
     """Assemble a CleaDaemon wired with default memory, tools, and Gemini provider."""
     resolved_memory = memory or MemoryStore()
@@ -6029,10 +6020,17 @@ def build_daemon(
             verifier=action_verifier,
         )
     resolved_provider = provider or GeminiProvider()
-    working_memory = WorkingMemoryManager(provider=resolved_provider)
+    resolved_planner_provider = planner_provider
+    if resolved_planner_provider is None and load_planner_config().provider == "openai_compat":
+        resolved_planner_provider = build_planner_provider()
+    resolved_consolidation_provider = consolidation_provider or resolve_consolidation_provider(
+        default_provider=resolved_provider,
+        planner_provider=resolved_planner_provider,
+    )
+    working_memory = WorkingMemoryManager(provider=resolved_consolidation_provider)
     fact_reconciler = FactBankReconciler(
         db=resolved_memory.memory_db,
-        provider=resolved_provider,
+        provider=resolved_consolidation_provider,
     )
     agent = AgentLoop(
         provider=resolved_provider,
@@ -6061,7 +6059,8 @@ def build_daemon(
         mcp_host=mcp_host,
         mcp_config_path=mcp_config_path,
         task_planner=task_planner,
-        planner_provider=planner_provider,
+        planner_provider=resolved_planner_provider,
+        consolidation_provider=resolved_consolidation_provider,
     )
 
 

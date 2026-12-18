@@ -17,12 +17,12 @@ import copy
 import inspect
 import json
 import logging
-import os
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from clea.config import build_planner_provider, load_planner_config
 from clea.core.protocol import (
     TaskProgressData,
     TaskRunResult,
@@ -69,7 +69,114 @@ _PLANNER_REGISTRY_ALLOWLIST: tuple[str, ...] = (
     "set_timer",
     "set_reminder",
 )
+_PLANNER_CORE_DESKTOP_TOOLS: frozenset[str] = frozenset(
+    {
+        "open_url",
+        "open_or_focus_app",
+        "control_media_volume",
+        "manage_window",
+        "control_system",
+        "ui_snapshot",
+        "ui_act",
+        "ui_batch",
+        "gui_action",
+        "locate_visual_target",
+    }
+)
+
+# Generic local capability tool groups dynamically attached when the goal mentions them
+# (keeps small-context local models comfortably inside 4096-token default Ollama windows).
+_PLANNER_OPTIONAL_TOOL_GROUPS: tuple[tuple[frozenset[str], frozenset[str]], ...] = (
+    (
+        frozenset(
+            {
+                "read_clipboard",
+                "write_clipboard",
+                "transform_clipboard",
+                "save_clipboard_to_file",
+            }
+        ),
+        frozenset({"clipboard", "copy", "copied", "paste", "pasted", "clip", "snippet"}),
+    ),
+    (
+        frozenset(
+            {
+                "open_path_or_url",
+                "search_files",
+                "manage_file",
+                "inspect_git_workspace",
+            }
+        ),
+        frozenset(
+            {
+                "file",
+                "files",
+                "folder",
+                "folders",
+                "directory",
+                "dir",
+                "path",
+                "git",
+                "repo",
+                "repository",
+                "branch",
+                "commit",
+                "diff",
+                "rename",
+                "move",
+                "delete",
+                "pdf",
+                "document",
+                "downloads",
+                "desktop",
+                "save",
+            }
+        ),
+    ),
+    (
+        frozenset({"set_timer", "set_reminder"}),
+        frozenset(
+            {
+                "timer",
+                "timers",
+                "alarm",
+                "remind",
+                "reminder",
+                "reminders",
+                "countdown",
+                "minute",
+                "minutes",
+                "second",
+                "seconds",
+                "hour",
+                "hours",
+            }
+        ),
+    ),
+)
+
+_GOAL_TOKEN_RE = re.compile(r"[a-z0-9]+", re.IGNORECASE)
+
 _PLANNER_REGISTRY_ALLOWLIST_SET: frozenset[str] = frozenset(_PLANNER_REGISTRY_ALLOWLIST)
+
+
+def _select_registry_allowlist_for_goal(
+    goal: str,
+    registry_by_name: dict[str, ToolDefinition],
+) -> set[str]:
+    """Select core desktop tools plus goal-relevant generic local utility tool groups."""
+    available_allowlisted = [n for n in _PLANNER_REGISTRY_ALLOWLIST if n in registry_by_name]
+    # Small registries (e.g., unit tests or minimal setups) expose all allowlisted tools.
+    if len(available_allowlisted) <= 10:
+        return set(available_allowlisted)
+
+    selected = set(_PLANNER_CORE_DESKTOP_TOOLS)
+    tokens = set(_GOAL_TOKEN_RE.findall(goal.lower()))
+    for tool_group, keywords in _PLANNER_OPTIONAL_TOOL_GROUPS:
+        if tokens & keywords:
+            selected.update(tool_group)
+    return selected
+
 
 _DETERMINISTIC_LOCAL_MUTATING_TOOLS: frozenset[str] = frozenset(
     {
@@ -110,19 +217,23 @@ _PLANNER_SYSTEM_PROMPT = (
     "1. **Tier 0 — MCP Tools (`<server>__<tool>`):** Whenever a matching MCP tool is available "
     "in your tool list, ALWAYS prefer calling it directly first (~200 ms deterministic execution "
     "with zero fragile GUI clicks).\n"
-    "2. **Tier 1 — Browser DOM (`b#`):** For web apps, browsers, or installed PWAs, use "
-    "`open_url` or `ui_snapshot` -> `ui_act` / `ui_batch` on `b#` refs.\n"
-    "3. **Tier 2 — COM UIA (`e#`):** For native Windows apps, use `open_or_focus_app` / "
+    "2. **Tier 1 — Browser DOM (`b#`):** For websites or web services, call `open_url` directly "
+    "first (do not try `open_or_focus_app` for websites), then `ui_snapshot` -> `ui_act` / "
+    "`ui_batch` on `b#` refs.\n"
+    "3. **Tier 2 — COM UIA (`e#`):** For native Windows desktop apps, use `open_or_focus_app` / "
     "`manage_window` / `control_system` / `ui_snapshot` -> `ui_act` / `ui_batch` on `e#` refs.\n"
     "4. **Tier 3a — WinRT OCR (`o#`):** `ui_snapshot` automatically returns clickable OCR text "
     "refs (`o1..oN`) on `chrome_only` or sparse (<5 interactive controls) windows; act on them "
     "via `ui_act(ref='o#', ...)` or `ui_batch`.\n"
     "5. **Tier 3b — Cloud Flash Visual Grounding (`v#`):** Whenever a UI click returns "
-    "`view_changed: false`, or you need an icon-only / unlabeled target, call "
+    "`view_changed: false`, OR your target (such as an icon-only / unlabeled button) is missing "
+    "from `ui_snapshot` elements, IMMEDIATELY call "
     "`locate_visual_target(target_description, app_name?, action='click' | 'locate')` (`v#`).\n"
     "## Hard Safety & Grounding Rules\n"
     "- NEVER guess raw pixel coordinates. `click_at` / `double_click` / `right_click` are "
     "forbidden; every click MUST target a grounded ref (`b#`, `e#`, `o#`, or `v#`).\n"
+    "- NEVER call `ui_snapshot` twice in a row without an intervening action; if the target is "
+    "not listed in the snapshot elements, escalate immediately to `locate_visual_target`.\n"
     "- Batch short deterministic micro-sequences (<= 6 steps) with `ui_batch` when appropriate.\n"
     "- NEVER repeat the same failing or `view_changed: false` action twice in a row—escalate "
     "to `locate_visual_target` (`v#`), try a different grounded strategy, or stop and explain "
@@ -133,13 +244,8 @@ _PLANNER_SYSTEM_PROMPT = (
 
 
 def resolve_planner_model(model: str | None = None) -> str:
-    """Resolve the TaskPlanner model from explicit arg, CLEA_PLANNER_MODEL, or default."""
-    if isinstance(model, str) and model.strip():
-        return model.strip()
-    env_model = os.environ.get("CLEA_PLANNER_MODEL", "").strip()
-    if env_model:
-        return env_model
-    return DEFAULT_PLANNER_MODEL
+    """Resolve the TaskPlanner model from explicit arg, CLEA_PLANNER_MODEL, or provider default."""
+    return load_planner_config(model=model).model
 
 
 def _sanitize_tool_definition_for_planner(defn: ToolDefinition) -> ToolDefinition:
@@ -258,9 +364,7 @@ def _validate_grounded_tool_call(
                 "error": "ungrounded_ref_forbidden",
                 "goal_verified": False,
                 "verification_scope": "dispatch_only",
-                "hint": (
-                    f"ui_act ref {ref!r} is not a grounded ref (expected b#, e#, o#, or v#)."
-                ),
+                "hint": (f"ui_act ref {ref!r} is not a grounded ref (expected b#, e#, o#, or v#)."),
             }
 
     if tool_name == "ui_batch":
@@ -476,6 +580,7 @@ class TaskPlanner:
         self._registry = registry
         self._mcp_host = mcp_host
         self._provider = provider
+        self._explicit_model = model
         self._model = resolve_planner_model(model)
         self._on_progress = on_progress
         self._on_cancel_inflight = on_cancel_inflight
@@ -494,9 +599,7 @@ class TaskPlanner:
     def _resolve_provider(self) -> LLMProvider:
         if self._provider is not None:
             return self._provider
-        from clea.providers.gemini import GeminiProvider
-
-        self._provider = GeminiProvider(model=self._model)
+        self._provider = build_planner_provider(model=self._explicit_model)
         return self._provider
 
     def build_tool_definitions(self, goal: str) -> list[ToolDefinition]:
@@ -506,9 +609,7 @@ class TaskPlanner:
 
         # Tier 0: Dynamically routed MCP tools (<= max_mcp_tools)
         if self._mcp_host is not None:
-            selected_mcp = self._mcp_host.select_tools_for_goal(
-                goal, max_tools=self._max_mcp_tools
-            )
+            selected_mcp = self._mcp_host.select_tools_for_goal(goal, max_tools=self._max_mcp_tools)
             for info in selected_mcp:
                 td = info.to_tool_definition()
                 if td.name not in seen:
@@ -517,7 +618,10 @@ class TaskPlanner:
 
         # Tier 1..3b: Grounded desktop/browser/local tools from ToolRegistry
         registry_by_name = {d.name: d for d in self._registry.list_definitions()}
+        selected_local = _select_registry_allowlist_for_goal(goal, registry_by_name)
         for allowed_name in _PLANNER_REGISTRY_ALLOWLIST:
+            if allowed_name not in selected_local:
+                continue
             defn = registry_by_name.get(allowed_name)
             if defn is not None and defn.name not in seen:
                 tools.append(_sanitize_tool_definition_for_planner(defn))
@@ -654,6 +758,7 @@ class TaskPlanner:
         tools = self.build_tool_definitions(combined_goal_for_routing)
 
         consecutive_noops = 0
+        consecutive_snapshots = 0
         noop_target_counts: dict[tuple[str, str], int] = {}
         any_tool_called = False
         any_mutating_called = False
@@ -686,9 +791,7 @@ class TaskPlanner:
                     break
                 steered = True
                 combined_goal_for_routing = f"{combined_goal_for_routing} {inst}"
-                messages.append(
-                    Message(role="user", content=f"[Mid-flight user steering]: {inst}")
-                )
+                messages.append(Message(role="user", content=f"[Mid-flight user steering]: {inst}"))
             if steered:
                 tools = self.build_tool_definitions(combined_goal_for_routing)
             return steered
@@ -850,8 +953,25 @@ class TaskPlanner:
                 target_key = _target_fingerprint(call.name, call_args)
                 is_mcp = self._mcp_host is not None and self._mcp_host.is_mcp_tool(call.name)
 
-                # Guard 1: Strictly block ungrounded raw coordinate clicks
-                rejection = _validate_grounded_tool_call(call.name, call_args)
+                # Guard 0: Reject malformed tool-call JSON arguments before invoking handler
+                rejection: dict[str, Any] | None = None
+                if "_argument_parse_error" in call_args:
+                    rejection = {
+                        "ok": False,
+                        "error": "malformed_tool_call_arguments",
+                        "details": str(
+                            call_args.get("_argument_parse_error") or "Invalid JSON arguments"
+                        ),
+                        "goal_verified": False,
+                        "verification_scope": "dispatch_only",
+                        "hint": (
+                            f"Tool call '{call.name}' contained invalid JSON arguments. "
+                            "Retry with strictly valid JSON matching the tool's parameter schema."
+                        ),
+                    }
+                else:
+                    # Guard 1: Strictly block ungrounded raw coordinate clicks
+                    rejection = _validate_grounded_tool_call(call.name, call_args)
                 if rejection is not None:
                     result_dict = rejection
                     is_error = True
@@ -902,9 +1022,13 @@ class TaskPlanner:
                     _record_tier(tier)
 
                 # Determine verification and no-op / escalation status
-                is_mutating = is_mcp or (call.name in _MUTATING_DESKTOP_TOOLS) or (
-                    call.name == "locate_visual_target"
-                    and str(call_args.get("action") or "locate").strip().lower() != "locate"
+                is_mutating = (
+                    is_mcp
+                    or (call.name in _MUTATING_DESKTOP_TOOLS)
+                    or (
+                        call.name == "locate_visual_target"
+                        and str(call_args.get("action") or "locate").strip().lower() != "locate"
+                    )
                 )
                 if is_mutating:
                     any_mutating_called = True
@@ -959,8 +1083,29 @@ class TaskPlanner:
                         and result_dict.get("found") is not False
                     )
 
+                # Track back-to-back ui_snapshot calls with no intervening action:
+                # if the target is missing from UIA/OCR elements, guide immediate
+                # escalation to locate_visual_target instead of spinning on snapshots.
+                repeated_snapshot_noop = False
+                if call.name == "ui_snapshot" and not is_error:
+                    consecutive_snapshots += 1
+                    if consecutive_snapshots >= 2:
+                        repeated_snapshot_noop = True
+                        result_dict = dict(result_dict)
+                        result_dict["escalation_required"] = "locate_visual_target"
+                        result_dict["hint"] = (
+                            "Repeated ui_snapshot with no intervening UI action returned the "
+                            "same window. Do NOT call ui_snapshot again—if your target is an "
+                            "icon-only or unlabeled control missing from elements, call "
+                            "locate_visual_target(target_description, action='click') now, "
+                            "or act on an existing grounded ref."
+                        )
+                else:
+                    consecutive_snapshots = 0
+
                 step_is_noop = (
                     rejection is not None
+                    or repeated_snapshot_noop
                     or (is_mutating and _is_noop_result(call.name, call_args, result_dict))
                 )
 
@@ -1041,6 +1186,17 @@ class TaskPlanner:
                         else None,
                     )
                 )
+
+                # Supersede earlier ui_snapshot payloads once a fresh snapshot succeeds
+                # so stale element trees do not bloat small local contexts or cause stale refs.
+                if call.name == "ui_snapshot" and not is_error and result_dict.get("ok") is True:
+                    for prev_msg in messages:
+                        if prev_msg.role == "tool" and prev_msg.tool_name == "ui_snapshot":
+                            prev_msg.content = (
+                                '{"ok": true, "superseded": true, '
+                                '"note": "Replaced by newer ui_snapshot; '
+                                'use refs from the latest snapshot only."}'
+                            )
 
                 messages.append(
                     Message(

@@ -19,6 +19,7 @@ from uuid import uuid4
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
+from clea.config import resolve_consolidation_provider
 from clea.memory.database import is_synthetic_episodic_session, normalize_fact_category
 from clea.memory.store import (
     FIXED_SECTIONS,
@@ -303,9 +304,18 @@ class ConsolidationManager:
         idle_seconds: float = 900.0,
         min_user_turns: int | None = None,
         llm_timeout_seconds: float | None = None,
+        planner_provider: LLMProvider | None = None,
+        use_env_provider: bool = False,
     ) -> None:
         self.memory = memory
-        self.provider = provider
+        self.provider = (
+            resolve_consolidation_provider(
+                default_provider=provider,
+                planner_provider=planner_provider,
+            )
+            if use_env_provider
+            else provider
+        )
         self.idle_seconds = idle_seconds
         if llm_timeout_seconds is not None:
             resolved_timeout = float(llm_timeout_seconds)
@@ -1092,6 +1102,7 @@ class ConsolidationManager:
             return True
         except asyncio.CancelledError:
             try:
+
                 def _save_cancelled() -> None:
                     now_iso_c = datetime.now().astimezone().isoformat()
                     st = self.load_state()
@@ -1122,6 +1133,7 @@ class ConsolidationManager:
             sanitized_err = sanitize_error(str(exc) or type(exc).__name__)
             logger.exception("Unexpected error consolidating session %s", session_id)
             try:
+
                 def _save_unexpected_err() -> None:
                     now_iso_e = datetime.now().astimezone().isoformat()
                     st = self.load_state()
