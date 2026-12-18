@@ -27,7 +27,10 @@ DEFAULT_OPENAI_COMPAT_TIMEOUT_S = 45.0
 
 _LOCALHOST_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", flags=re.IGNORECASE | re.DOTALL)
+_ORPHAN_CLOSE_THINK_RE = re.compile(r"^.*?</think>", flags=re.IGNORECASE | re.DOTALL)
+_UNCLOSED_THINK_RE = re.compile(r"<think>.*$", flags=re.IGNORECASE | re.DOTALL)
 _TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
+_SENTENCE_SPLIT_RE = re.compile(r"(?<!\be\.g)(?<!\bi\.e)(?<!\betc)(?<!\bvs)\.\s+")
 
 
 class OpenAICompatError(RuntimeError):
@@ -57,38 +60,63 @@ def _normalize_completions_url(base_url: str) -> str:
 
 
 def _strip_inline_think_blocks(text: str) -> str:
-    if "<think>" not in text.lower():
+    lower = text.lower()
+    if "<think>" not in lower and "</think>" not in lower:
         return text
-    return _THINK_BLOCK_RE.sub("", text).strip()
+    cleaned = _THINK_BLOCK_RE.sub("", text)
+    if "</think>" in cleaned.lower():
+        cleaned = _ORPHAN_CLOSE_THINK_RE.sub("", cleaned)
+    if "<think>" in cleaned.lower():
+        cleaned = _UNCLOSED_THINK_RE.sub("", cleaned)
+    return cleaned.strip()
 
 
-def _compact_schema_descriptions(obj: Any, *, max_desc: int = 70) -> Any:
+def _shorten_prose(text: str, *, max_len: int) -> str:
+    """Compact prose to ``max_len`` without chopping mid-abbreviation (e.g., i.e., etc.)."""
+    cleaned = " ".join(text.split())
+    if len(cleaned) <= max_len:
+        return cleaned
+    first_sentence = _SENTENCE_SPLIT_RE.split(cleaned, maxsplit=1)[0].strip()
+    if first_sentence and len(first_sentence) <= max_len:
+        return first_sentence
+    if max_len <= 3:
+        return cleaned[:max_len]
+    cut = cleaned[: max_len - 3].rsplit(" ", 1)[0].rstrip(" ,;:-(")
+    if len(cut) < max_len // 2:
+        cut = cleaned[: max_len - 3].rstrip()
+    return cut + "..."
+
+
+def _compact_schema_descriptions(obj: Any, *, max_desc: int = 55, _depth: int = 0) -> Any:
     """Shorten overly verbose JSON Schema prose descriptions without altering structure."""
     if isinstance(obj, dict):
         compacted: dict[str, Any] = {}
         for key, val in obj.items():
-            if key == "description" and isinstance(val, str) and len(val) > max_desc:
-                first_sentence = val.split(". ")[0].strip()
-                if len(first_sentence) > max_desc:
-                    compacted[key] = first_sentence[: max_desc - 3].rstrip() + "..."
-                else:
-                    compacted[key] = first_sentence
+            if key in {"additionalProperties", "title"}:
+                continue
+            if key == "description" and isinstance(val, str):
+                # Drop deeply nested parameter prose (e.g. inside array item schemas) where
+                # key name, type, and enum are already self-descriptive for small contexts.
+                if _depth >= 3:
+                    continue
+                compacted[key] = _shorten_prose(val, max_len=max_desc)
             else:
-                compacted[key] = _compact_schema_descriptions(val, max_desc=max_desc)
+                next_depth = _depth + 1 if key in {"properties", "items"} else _depth
+                compacted[key] = _compact_schema_descriptions(
+                    val,
+                    max_desc=max_desc,
+                    _depth=next_depth,
+                )
         return compacted
     if isinstance(obj, list):
-        return [_compact_schema_descriptions(item, max_desc=max_desc) for item in obj]
+        return [
+            _compact_schema_descriptions(item, max_desc=max_desc, _depth=_depth) for item in obj
+        ]
     return obj
 
 
-def _compact_tool_description(desc: str, *, max_len: int = 140) -> str:
-    cleaned = " ".join(desc.split())
-    if len(cleaned) <= max_len:
-        return cleaned
-    first_sentence = cleaned.split(". ")[0].strip()
-    if len(first_sentence) <= max_len:
-        return first_sentence
-    return first_sentence[: max_len - 3].rstrip() + "..."
+def _compact_tool_description(desc: str, *, max_len: int = 120) -> str:
+    return _shorten_prose(desc, max_len=max_len)
 
 
 def _to_openai_tools(
@@ -177,7 +205,11 @@ def _to_openai_messages(
                         "type": "function",
                         "function": {
                             "name": call.name,
-                            "arguments": json.dumps(call.arguments or {}, ensure_ascii=False),
+                            "arguments": json.dumps(
+                                call.arguments or {},
+                                ensure_ascii=False,
+                                default=str,
+                            ),
                         },
                     }
                     for call in msg.tool_calls
@@ -224,6 +256,11 @@ def _parse_tool_call_arguments(raw_args: Any, *, tool_name: str) -> dict[str, An
         parsed = json.loads(candidate)
         if isinstance(parsed, dict):
             return parsed
+        if isinstance(parsed, str):
+            # Recover double-encoded JSON strings (e.g. '"{\"ref\": \"b1\"}"').
+            inner = json.loads(parsed)
+            if isinstance(inner, dict):
+                return inner
         return None
 
     # 1. Direct JSON parse
@@ -481,6 +518,20 @@ class OpenAICompatProvider(LLMProvider):
             )
 
         first_choice = choices[0] if isinstance(choices[0], dict) else {}
+        finish_reason = str(first_choice.get("finish_reason") or "").strip().lower()
+        if finish_reason == "length":
+            hint = (
+                " Consider raising Ollama's Context Length (OLLAMA_CONTEXT_LENGTH=16384)."
+                if is_localhost_url(self.base_url)
+                else ""
+            )
+            logger.warning(
+                "OpenAICompatProvider response from %s (model=%s) truncated with "
+                "finish_reason='length'.%s",
+                self.base_url,
+                self.model,
+                hint,
+            )
         message = first_choice.get("message")
         if not isinstance(message, dict):
             message = {}

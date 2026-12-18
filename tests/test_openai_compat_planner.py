@@ -28,10 +28,10 @@ from clea.config import (
     resolve_consolidation_provider,
 )
 from clea.core.agent import AgentLoop
-from clea.core.daemon import CleaDaemon
+from clea.core.daemon import CleaDaemon, build_daemon
 from clea.core.task_planner import TaskPlanner
 from clea.memory.store import MemoryStore
-from clea.providers.base import LLMProvider, Message, StreamChunk
+from clea.providers.base import LLMProvider, Message, StreamChunk, ToolCall
 from clea.providers.gemini import (
     DEFAULT_FIRST_EVENT_TIMEOUT,
     DEFAULT_MAX_RETRIES,
@@ -40,7 +40,11 @@ from clea.providers.gemini import (
 from clea.providers.openai_compat import (
     OpenAICompatError,
     OpenAICompatProvider,
+    _compact_schema_descriptions,
+    _compact_tool_description,
     _parse_tool_call_arguments,
+    _strip_inline_think_blocks,
+    _to_openai_messages,
 )
 from clea.tools.registry import AuditLogger, RiskLevel, ToolRegistry
 
@@ -924,3 +928,351 @@ async def test_task_planner_escalates_repeated_ui_snapshots_and_supersedes_old_s
     assert json.loads(tool_msgs_turn3[0]["content"]).get("superseded") is True
     snap2 = json.loads(tool_msgs_turn3[1]["content"])
     assert snap2["escalation_required"] == "locate_visual_target"
+
+
+# ---------------------------------------------------------------------------
+# 6. Edge-case hardening: think blocks, double-encoded JSON, compact schemas,
+#    cross-host credential isolation, Gemini env/cancel handling, routing
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_openai_compat_think_stripping_double_encoded_json_and_length_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Complete, orphan closing </think>, and unclosed <think> blocks are all stripped
+    assert _strip_inline_think_blocks("<think>hidden</think>Visible") == "Visible"
+    assert _strip_inline_think_blocks("leaked chain of thought</think>\nFinal answer.") == (
+        "Final answer."
+    )
+    assert _strip_inline_think_blocks("Answer.<think>cut off mid thought") == "Answer."
+
+    # Double-encoded JSON string tool arguments recover cleanly
+    double_encoded = json.dumps(json.dumps({"ref": "b1", "action": "click"}))
+    assert _parse_tool_call_arguments(double_encoded, tool_name="ui_act") == {
+        "ref": "b1",
+        "action": "click",
+    }
+
+    # Non-JSON-serializable values in prior tool calls serialize safely via default=str
+    wire_msgs = _to_openai_messages(
+        [
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[
+                    ToolCall(id="c1", name="open_path_or_url", arguments={"path": Path("a/b.txt")})
+                ],
+            )
+        ],
+        system_prompt="sys",
+    )
+    assert "b.txt" in wire_msgs[1]["tool_calls"][0]["function"]["arguments"]
+
+    # Abbreviation-safe compaction never chops mid-"e.g." and strips additionalProperties
+    desc = "Navigate directly to an http/https URL (e.g. youtube.com, github.com) in the browser."
+    compacted_desc = _compact_tool_description(desc, max_len=120)
+    assert compacted_desc == desc
+    assert not compacted_desc.endswith("(e.g")
+
+    compacted_schema = _compact_schema_descriptions(
+        {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "browser": {
+                    "type": "string",
+                    "description": "Optional explicit browser (e.g. chrome, edge).",
+                }
+            },
+        }
+    )
+    assert "additionalProperties" not in compacted_schema
+    assert "(e.g. chrome, edge)" in compacted_schema["properties"]["browser"]["description"]
+
+    # finish_reason == "length" emits an actionable truncation warning for localhost
+    provider = OpenAICompatProvider(
+        base_url="http://127.0.0.1:11434/v1",
+        model="qwen3.5:4b",
+        transport=httpx.MockTransport(
+            lambda _req: _json_response(
+                {
+                    "choices": [
+                        {
+                            "message": {"role": "assistant", "content": "Truncated output"},
+                            "finish_reason": "length",
+                        }
+                    ]
+                }
+            )
+        ),
+    )
+    with caplog.at_level("WARNING"):
+        chunks = [
+            c
+            async for c in provider.stream_turn(
+                messages=[Message(role="user", content="hi")],
+                tools=[],
+                system_prompt="sys",
+            )
+        ]
+    assert any(c.type == "text_delta" and c.text == "Truncated output" for c in chunks)
+    assert any("finish_reason='length'" in rec.message for rec in caplog.records)
+    assert any("OLLAMA_CONTEXT_LENGTH" in rec.message for rec in caplog.records)
+
+
+def test_consolidation_config_does_not_leak_api_key_across_different_hosts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    groq_planner = OpenAICompatProvider(
+        base_url="https://api.groq.com/openai/v1",
+        model="llama-3.3-70b-versatile",
+        api_key="gsk_super_secret",
+        reasoning_effort="low",
+    )
+
+    # Different consolidation host must NEVER receive Groq's secret key or model
+    monkeypatch.setenv("CLEA_CONSOLIDATION_BASE_URL", "http://127.0.0.1:11434/v1")
+    monkeypatch.delenv("CLEA_CONSOLIDATION_API_KEY", raising=False)
+    monkeypatch.delenv("CLEA_CONSOLIDATION_MODEL", raising=False)
+    resolved_local = resolve_consolidation_provider(
+        default_provider=_DummyProvider(),
+        planner_provider=groq_planner,
+    )
+    assert isinstance(resolved_local, OpenAICompatProvider)
+    assert resolved_local.base_url == "http://127.0.0.1:11434/v1"
+    assert resolved_local.api_key == "ollama"
+    assert resolved_local.model == "qwen3.5:4b"
+    assert resolved_local.temperature == 0.1
+
+    # Different cloud host without explicit key gets empty api_key, NOT Groq's key
+    monkeypatch.setenv("CLEA_CONSOLIDATION_BASE_URL", "https://openrouter.ai/api/v1")
+    resolved_other_cloud = resolve_consolidation_provider(
+        default_provider=_DummyProvider(),
+        planner_provider=groq_planner,
+    )
+    assert isinstance(resolved_other_cloud, OpenAICompatProvider)
+    assert resolved_other_cloud.api_key == ""
+
+    # Same host but different explicit api_key must NOT reuse planner_provider instance
+    monkeypatch.setenv("CLEA_CONSOLIDATION_BASE_URL", "https://api.groq.com/openai/v1")
+    monkeypatch.setenv("CLEA_CONSOLIDATION_API_KEY", "gsk_consolidation_key")
+    resolved_diff_key = resolve_consolidation_provider(
+        default_provider=_DummyProvider(),
+        planner_provider=groq_planner,
+    )
+    assert isinstance(resolved_diff_key, OpenAICompatProvider)
+    assert resolved_diff_key is not groq_planner
+    assert resolved_diff_key.api_key == "gsk_consolidation_key"
+
+    # CLEA_CONSOLIDATION_PROVIDER=gemini with no model override preserves default Gemini model
+    monkeypatch.delenv("CLEA_CONSOLIDATION_BASE_URL", raising=False)
+    monkeypatch.delenv("CLEA_CONSOLIDATION_API_KEY", raising=False)
+    monkeypatch.setenv("CLEA_CONSOLIDATION_PROVIDER", "gemini")
+    default_gem = GeminiProvider(api_key="test-key", model="gemini-2.5-flash")
+    resolved_gem = resolve_consolidation_provider(
+        default_provider=default_gem,
+        planner_provider=groq_planner,
+    )
+    assert resolved_gem is default_gem
+
+
+@pytest.mark.asyncio
+async def test_gemini_provider_env_fallback_and_cancelled_stream_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Whitespace in new env var falls through to legacy env var; invalid float falls back safely
+    monkeypatch.setenv("CLEA_GEMINI_FIRST_EVENT_TIMEOUT_S", "   ")
+    monkeypatch.setenv("CLEA_FIRST_EVENT_TIMEOUT", "14.5")
+    monkeypatch.setenv("CLEA_STREAM_EVENT_TIMEOUT", "")
+    p1 = GeminiProvider(api_key="test-key")
+    assert p1.first_event_timeout_s == 14.5
+    assert p1.stream_event_timeout_s == 25.0
+
+    monkeypatch.setenv("CLEA_GEMINI_FIRST_EVENT_TIMEOUT_S", "not-a-number")
+    monkeypatch.delenv("CLEA_FIRST_EVENT_TIMEOUT", raising=False)
+    p2 = GeminiProvider(api_key="test-key")
+    assert p2.first_event_timeout_s == 20.0
+
+    # Cancellation mid-first-event closes attempt_ctx cleanly
+    import asyncio
+
+    exited = False
+    started = asyncio.Event()
+
+    class _HangingStream:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc: Any) -> None:
+            nonlocal exited
+            exited = True
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            started.set()
+            await asyncio.sleep(10.0)
+            raise StopAsyncIteration
+
+    async def _create(**_kwargs: Any) -> Any:
+        return _HangingStream()
+
+    p3 = GeminiProvider(api_key="test-key", first_event_timeout_s=5.0)
+    p3._client = SimpleNamespace(aio=SimpleNamespace(interactions=SimpleNamespace(create=_create)))
+
+    async def _consume() -> None:
+        async for _ in p3.stream_turn(
+            messages=[Message(role="user", content="hi")],
+            tools=[],
+            system_prompt="sys",
+        ):
+            pass
+
+    task = asyncio.create_task(_consume())
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert exited is True
+
+
+@pytest.mark.asyncio
+async def test_task_planner_tool_routing_preserves_gemini_tools_and_matches_local_phrasings(
+    tmp_path: Path,
+) -> None:
+    from clea.tools import (
+        register_builtin_tools,
+        register_clipboard_tools,
+        register_file_tools,
+        register_system_control_tools,
+        register_timer_tools,
+        register_windows_os_tools,
+    )
+    from clea.tools.clipboard import ClipboardService
+    from clea.tools.timers import TimerManager
+
+    registry = ToolRegistry(audit_logger=AuditLogger(log_path=tmp_path / "audit.jsonl"))
+    register_builtin_tools(registry)
+    register_file_tools(registry)
+    register_timer_tools(registry, TimerManager(storage_path=tmp_path / "timers.json"))
+    register_system_control_tools(registry)
+    register_clipboard_tools(registry, ClipboardService())
+    register_windows_os_tools(registry)
+
+    # Non-compact provider (e.g. Gemini / cloud) receives ALL allowlisted tools (zero regression)
+    cloud_planner = TaskPlanner(registry=registry, provider=_DummyProvider())
+    cloud_names = {t.name for t in cloud_planner.build_tool_definitions("Open YouTube")}
+    assert "set_timer" in cloud_names
+    assert "search_files" in cloud_names
+    assert "read_clipboard" in cloud_names
+
+    # Compact localhost provider routes natural phrasings accurately while keeping base prompt lean
+    local_provider = OpenAICompatProvider(base_url="http://127.0.0.1:11434/v1", model="qwen3.5:4b")
+    local_planner = TaskPlanner(registry=registry, provider=local_provider)
+    yt_names = {t.name for t in local_planner.build_tool_definitions("Open YouTube")}
+    assert "set_timer" not in yt_names
+    assert "search_files" not in yt_names
+
+    timer_names = {t.name for t in local_planner.build_tool_definitions("Wake me up in 5 mins")}
+    assert "set_timer" in timer_names
+    assert "set_reminder" in timer_names
+
+    file_names = {
+        t.name for t in local_planner.build_tool_definitions("Open C:\\Users\\ajeet\\notes.txt")
+    }
+    assert "open_path_or_url" in file_names
+    assert "search_files" in file_names
+
+
+@pytest.mark.asyncio
+async def test_task_planner_distinct_ui_snapshots_not_flagged_as_repeated_noop(
+    tmp_path: Path,
+) -> None:
+    turn = 0
+    seen_snap2: dict[str, Any] = {}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal turn
+        turn += 1
+        body = json.loads(request.content.decode("utf-8"))
+        if turn == 3:
+            tool_msgs = [m for m in body["messages"] if m["role"] == "tool"]
+            seen_snap2.update(json.loads(tool_msgs[-1]["content"]))
+            return _json_response(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "Inspected Chrome and Spotify.",
+                            }
+                        }
+                    ]
+                }
+            )
+        app_name = "Chrome" if turn == 1 else "Spotify"
+        return _json_response(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": f"snap_{turn}",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "ui_snapshot",
+                                        "arguments": json.dumps({"app_name": app_name}),
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ]
+            }
+        )
+
+    provider = OpenAICompatProvider(
+        base_url="http://127.0.0.1:11434/v1",
+        model="qwen3.5:4b",
+        transport=httpx.MockTransport(_handler),
+    )
+    registry = ToolRegistry(audit_logger=AuditLogger(log_path=tmp_path / "audit.jsonl"))
+    registry.register(
+        name="ui_snapshot",
+        description="Snapshot UI",
+        handler=lambda app_name="": {"ok": True, "source": "uia_com", "app": app_name},
+    )
+    planner = TaskPlanner(registry=registry, provider=provider)
+    res = await planner.run_task("Compare Chrome and Spotify windows")
+    assert res.ok is True
+    assert "escalation_required" not in seen_snap2
+
+
+def test_build_daemon_scales_memory_llm_timeouts_for_openai_compat(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CLEA_PLANNER_BASE_URL", "http://127.0.0.1:11434/v1")
+    monkeypatch.setenv("CLEA_PLANNER_TIMEOUT_S", "50.0")
+    monkeypatch.setenv("CLEA_CONSOLIDATION_USE_PLANNER", "1")
+    mem = MemoryStore(base_dir=tmp_path / "clea_data")
+    mem.ensure_initialized()
+    daemon = build_daemon(
+        provider=_DummyProvider(),
+        memory=mem,
+        port=0,
+        token="tok",
+        token_file=tmp_path / "session_token",
+        lock_file=tmp_path / "daemon.lock",
+        mcp_config_path=tmp_path / "no_mcp.json",
+    )
+    assert isinstance(daemon.consolidation.provider, OpenAICompatProvider)
+    assert daemon.agent.working_memory is not None
+    assert daemon.agent.working_memory.llm_timeout_seconds >= 50.0
+    assert daemon.agent.fact_reconciler is not None
+    assert daemon.agent.fact_reconciler.llm_timeout_seconds >= 50.0

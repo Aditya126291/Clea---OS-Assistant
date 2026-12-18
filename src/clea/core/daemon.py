@@ -108,6 +108,7 @@ from clea.memory.three_tier import build_extractive_session_summary
 from clea.memory.working import WorkingMemoryManager
 from clea.providers.base import LLMProvider, Message, ToolCall
 from clea.providers.gemini import GeminiProvider
+from clea.providers.openai_compat import OpenAICompatProvider
 from clea.tools import (
     ActionVerifier,
     ArtifactStore,
@@ -6027,10 +6028,19 @@ def build_daemon(
         default_provider=resolved_provider,
         planner_provider=resolved_planner_provider,
     )
-    working_memory = WorkingMemoryManager(provider=resolved_consolidation_provider)
+    mem_llm_timeout_s = (
+        resolved_consolidation_provider.timeout_s
+        if isinstance(resolved_consolidation_provider, OpenAICompatProvider)
+        else None
+    )
+    working_memory = WorkingMemoryManager(
+        provider=resolved_consolidation_provider,
+        llm_timeout_seconds=max(15.0, mem_llm_timeout_s) if mem_llm_timeout_s is not None else 15.0,
+    )
     fact_reconciler = FactBankReconciler(
         db=resolved_memory.memory_db,
         provider=resolved_consolidation_provider,
+        llm_timeout_seconds=max(20.0, mem_llm_timeout_s) if mem_llm_timeout_s is not None else 20.0,
     )
     agent = AgentLoop(
         provider=resolved_provider,

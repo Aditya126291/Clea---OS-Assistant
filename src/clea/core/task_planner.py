@@ -32,6 +32,7 @@ from clea.core.protocol import (
 from clea.mcp.host import McpClientHost
 from clea.mcp.router import DEFAULT_MAX_MCP_TOOLS
 from clea.providers.base import LLMProvider, Message, ToolCall
+from clea.providers.openai_compat import is_localhost_url
 from clea.tools.registry import AuditLogger, ToolDefinition, ToolRegistry
 
 logger = logging.getLogger(__name__)
@@ -84,29 +85,44 @@ _PLANNER_CORE_DESKTOP_TOOLS: frozenset[str] = frozenset(
     }
 )
 
-# Generic local capability tool groups dynamically attached when the goal mentions them
-# (keeps small-context local models comfortably inside 4096-token default Ollama windows).
+# Generic local capability tool groups dynamically attached for small-context local models
+# when the goal mentions them (keeps default 4096-token Ollama windows well within budget).
+_CLIPBOARD_TOOL_GROUP: frozenset[str] = frozenset(
+    {
+        "read_clipboard",
+        "write_clipboard",
+        "transform_clipboard",
+        "save_clipboard_to_file",
+    }
+)
+_FILE_TOOL_GROUP: frozenset[str] = frozenset(
+    {
+        "open_path_or_url",
+        "search_files",
+        "manage_file",
+        "inspect_git_workspace",
+    }
+)
+_TIMER_TOOL_GROUP: frozenset[str] = frozenset({"set_timer", "set_reminder"})
+
 _PLANNER_OPTIONAL_TOOL_GROUPS: tuple[tuple[frozenset[str], frozenset[str]], ...] = (
     (
+        _CLIPBOARD_TOOL_GROUP,
         frozenset(
             {
-                "read_clipboard",
-                "write_clipboard",
-                "transform_clipboard",
-                "save_clipboard_to_file",
+                "clipboard",
+                "copy",
+                "copied",
+                "paste",
+                "pasted",
+                "clip",
+                "snippet",
+                "buffer",
             }
         ),
-        frozenset({"clipboard", "copy", "copied", "paste", "pasted", "clip", "snippet"}),
     ),
     (
-        frozenset(
-            {
-                "open_path_or_url",
-                "search_files",
-                "manage_file",
-                "inspect_git_workspace",
-            }
-        ),
+        _FILE_TOOL_GROUP,
         frozenset(
             {
                 "file",
@@ -116,38 +132,62 @@ _PLANNER_OPTIONAL_TOOL_GROUPS: tuple[tuple[frozenset[str], frozenset[str]], ...]
                 "directory",
                 "dir",
                 "path",
+                "find",
+                "locate",
                 "git",
                 "repo",
                 "repository",
                 "branch",
                 "commit",
                 "diff",
+                "workspace",
                 "rename",
                 "move",
                 "delete",
                 "pdf",
+                "docx",
+                "xlsx",
+                "txt",
+                "csv",
+                "json",
                 "document",
+                "documents",
                 "downloads",
                 "desktop",
+                "notes",
+                "report",
+                "resume",
                 "save",
             }
         ),
     ),
     (
-        frozenset({"set_timer", "set_reminder"}),
+        _TIMER_TOOL_GROUP,
         frozenset(
             {
                 "timer",
                 "timers",
                 "alarm",
+                "alarms",
+                "wake",
+                "alert",
+                "schedule",
                 "remind",
                 "reminder",
                 "reminders",
                 "countdown",
+                "clock",
+                "stopwatch",
+                "min",
+                "mins",
                 "minute",
                 "minutes",
+                "sec",
+                "secs",
                 "second",
                 "seconds",
+                "hr",
+                "hrs",
                 "hour",
                 "hours",
             }
@@ -156,6 +196,15 @@ _PLANNER_OPTIONAL_TOOL_GROUPS: tuple[tuple[frozenset[str], frozenset[str]], ...]
 )
 
 _GOAL_TOKEN_RE = re.compile(r"[a-z0-9]+", re.IGNORECASE)
+_FILE_EXT_OR_PATH_RE = re.compile(
+    r"(?:[a-z]:\\|/[a-z0-9_.-]+/|\.[a-z0-9]{2,5}\b)",
+    re.IGNORECASE,
+)
+_TIME_EXPR_RE = re.compile(
+    r"(?:\b\d+\s*(?:m|min|mins|s|sec|secs|h|hr|hrs)\b|\b\d{1,2}:\d{2}\b|\b\d{1,2}\s*(?:am|pm)\b)",
+    re.IGNORECASE,
+)
+_CLIPBOARD_SHORTCUT_RE = re.compile(r"\bctrl\+[cv]\b", re.IGNORECASE)
 
 _PLANNER_REGISTRY_ALLOWLIST_SET: frozenset[str] = frozenset(_PLANNER_REGISTRY_ALLOWLIST)
 
@@ -163,18 +212,26 @@ _PLANNER_REGISTRY_ALLOWLIST_SET: frozenset[str] = frozenset(_PLANNER_REGISTRY_AL
 def _select_registry_allowlist_for_goal(
     goal: str,
     registry_by_name: dict[str, ToolDefinition],
+    *,
+    compact_routing: bool = False,
 ) -> set[str]:
-    """Select core desktop tools plus goal-relevant generic local utility tool groups."""
+    """Select allowlisted local tools; narrow optional groups only for small-context models."""
     available_allowlisted = [n for n in _PLANNER_REGISTRY_ALLOWLIST if n in registry_by_name]
-    # Small registries (e.g., unit tests or minimal setups) expose all allowlisted tools.
-    if len(available_allowlisted) <= 10:
+    if not compact_routing or len(available_allowlisted) <= 10:
         return set(available_allowlisted)
 
     selected = set(_PLANNER_CORE_DESKTOP_TOOLS)
-    tokens = set(_GOAL_TOKEN_RE.findall(goal.lower()))
+    lowered = goal.lower()
+    tokens = set(_GOAL_TOKEN_RE.findall(lowered))
     for tool_group, keywords in _PLANNER_OPTIONAL_TOOL_GROUPS:
         if tokens & keywords:
             selected.update(tool_group)
+    if _FILE_EXT_OR_PATH_RE.search(goal):
+        selected.update(_FILE_TOOL_GROUP)
+    if _TIME_EXPR_RE.search(goal):
+        selected.update(_TIMER_TOOL_GROUP)
+    if _CLIPBOARD_SHORTCUT_RE.search(goal):
+        selected.update(_CLIPBOARD_TOOL_GROUP)
     return selected
 
 
@@ -311,7 +368,15 @@ def _sanitize_tool_definition_for_planner(defn: ToolDefinition) -> ToolDefinitio
                             for a in ga_prop["enum"]
                             if str(a).lower() not in _UNGROUNDED_GUI_ACTIONS
                         ]
-                    for coord_key in ("x", "y", "coord_space", "image_width", "image_height"):
+                    for coord_key in (
+                        "x",
+                        "y",
+                        "coord_space",
+                        "image_width",
+                        "image_height",
+                        "clicks",
+                        "button",
+                    ):
                         item_props.pop(coord_key, None)
         return ToolDefinition(
             name=defn.name,
@@ -602,6 +667,12 @@ class TaskPlanner:
         self._provider = build_planner_provider(model=self._explicit_model)
         return self._provider
 
+    def _uses_compact_tool_routing(self) -> bool:
+        if self._provider is not None:
+            return bool(getattr(self._provider, "compact_tool_schemas", False))
+        cfg = load_planner_config(model=self._explicit_model)
+        return cfg.provider == "openai_compat" and is_localhost_url(cfg.base_url or "")
+
     def build_tool_definitions(self, goal: str) -> list[ToolDefinition]:
         """Build the grounded tool list for ``goal``: <= 12 MCP tools + grounded OS tools."""
         tools: list[ToolDefinition] = []
@@ -618,7 +689,11 @@ class TaskPlanner:
 
         # Tier 1..3b: Grounded desktop/browser/local tools from ToolRegistry
         registry_by_name = {d.name: d for d in self._registry.list_definitions()}
-        selected_local = _select_registry_allowlist_for_goal(goal, registry_by_name)
+        selected_local = _select_registry_allowlist_for_goal(
+            goal,
+            registry_by_name,
+            compact_routing=self._uses_compact_tool_routing(),
+        )
         for allowed_name in _PLANNER_REGISTRY_ALLOWLIST:
             if allowed_name not in selected_local:
                 continue
@@ -759,6 +834,7 @@ class TaskPlanner:
 
         consecutive_noops = 0
         consecutive_snapshots = 0
+        last_snapshot_key: str | None = None
         noop_target_counts: dict[tuple[str, str], int] = {}
         any_tool_called = False
         any_mutating_called = False
@@ -1083,12 +1159,16 @@ class TaskPlanner:
                         and result_dict.get("found") is not False
                     )
 
-                # Track back-to-back ui_snapshot calls with no intervening action:
+                # Track back-to-back identical ui_snapshot calls with no intervening action:
                 # if the target is missing from UIA/OCR elements, guide immediate
                 # escalation to locate_visual_target instead of spinning on snapshots.
                 repeated_snapshot_noop = False
                 if call.name == "ui_snapshot" and not is_error:
-                    consecutive_snapshots += 1
+                    if last_snapshot_key == target_key:
+                        consecutive_snapshots += 1
+                    else:
+                        consecutive_snapshots = 1
+                        last_snapshot_key = target_key
                     if consecutive_snapshots >= 2:
                         repeated_snapshot_noop = True
                         result_dict = dict(result_dict)
@@ -1102,6 +1182,7 @@ class TaskPlanner:
                         )
                 else:
                     consecutive_snapshots = 0
+                    last_snapshot_key = None
 
                 step_is_noop = (
                     rejection is not None
@@ -1190,12 +1271,15 @@ class TaskPlanner:
                 # Supersede earlier ui_snapshot payloads once a fresh snapshot succeeds
                 # so stale element trees do not bloat small local contexts or cause stale refs.
                 if call.name == "ui_snapshot" and not is_error and result_dict.get("ok") is True:
-                    for prev_msg in messages:
+                    superseded_content = (
+                        '{"ok": true, "superseded": true, '
+                        '"note": "Replaced by newer ui_snapshot; '
+                        'use refs from the latest snapshot only."}'
+                    )
+                    for idx, prev_msg in enumerate(messages):
                         if prev_msg.role == "tool" and prev_msg.tool_name == "ui_snapshot":
-                            prev_msg.content = (
-                                '{"ok": true, "superseded": true, '
-                                '"note": "Replaced by newer ui_snapshot; '
-                                'use refs from the latest snapshot only."}'
+                            messages[idx] = prev_msg.model_copy(
+                                update={"content": superseded_content}
                             )
 
                 messages.append(

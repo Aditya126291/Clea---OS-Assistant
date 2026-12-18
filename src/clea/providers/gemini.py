@@ -217,6 +217,21 @@ def _extract_headers(stream_obj: Any) -> dict[str, str]:
     return {}
 
 
+def _resolve_timeout_env(
+    env_names: tuple[str, ...],
+    default: float,
+) -> float:
+    for env_name in env_names:
+        raw = os.environ.get(env_name, "").strip()
+        if not raw:
+            continue
+        try:
+            return max(0.05, float(raw))
+        except ValueError:
+            logger.warning("Ignoring invalid float for %s=%r", env_name, raw)
+    return default
+
+
 class GeminiProvider(LLMProvider):
     """LLMProvider backed by Google's Gemini Interactions API."""
 
@@ -245,22 +260,16 @@ class GeminiProvider(LLMProvider):
         if first_event_timeout_s is not None:
             self.first_event_timeout_s = max(0.05, float(first_event_timeout_s))
         else:
-            env_timeout = os.environ.get("CLEA_GEMINI_FIRST_EVENT_TIMEOUT_S") or os.environ.get(
-                "CLEA_FIRST_EVENT_TIMEOUT"
-            )
-            self.first_event_timeout_s = (
-                max(0.05, float(env_timeout))
-                if env_timeout is not None and env_timeout.strip()
-                else DEFAULT_FIRST_EVENT_TIMEOUT
+            self.first_event_timeout_s = _resolve_timeout_env(
+                ("CLEA_GEMINI_FIRST_EVENT_TIMEOUT_S", "CLEA_FIRST_EVENT_TIMEOUT"),
+                DEFAULT_FIRST_EVENT_TIMEOUT,
             )
         if stream_event_timeout_s is not None:
             self.stream_event_timeout_s = max(0.05, float(stream_event_timeout_s))
         else:
-            env_stream_timeout = os.environ.get("CLEA_STREAM_EVENT_TIMEOUT")
-            self.stream_event_timeout_s = (
-                max(0.05, float(env_stream_timeout))
-                if env_stream_timeout is not None
-                else DEFAULT_STREAM_EVENT_TIMEOUT
+            self.stream_event_timeout_s = _resolve_timeout_env(
+                ("CLEA_STREAM_EVENT_TIMEOUT",),
+                DEFAULT_STREAM_EVENT_TIMEOUT,
             )
         self.max_retries = max(0, int(max_retries))
         self.retry_backoff_schedule_s: tuple[float, ...] = (
@@ -343,6 +352,13 @@ class GeminiProvider(LLMProvider):
                 )
                 stream_ctx = attempt_ctx
                 break
+            except asyncio.CancelledError:
+                if attempt_ctx is not None:
+                    try:
+                        await attempt_ctx.__aexit__(asyncio.CancelledError, None, None)
+                    except Exception:
+                        pass
+                raise
             except Exception as exc:
                 duration_s = time.perf_counter() - attempt_start
                 now_iso = datetime.now().astimezone().isoformat()

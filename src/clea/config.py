@@ -72,6 +72,7 @@ class ConsolidationBackendConfig:
     api_key: str | None = None
     reasoning_effort: str | None = None
     timeout_s: float = DEFAULT_OPENAI_COMPAT_TIMEOUT_S
+    temperature: float | None = None
 
 
 def resolve_gemini_first_event_timeout_s(explicit: float | None = None) -> float:
@@ -177,6 +178,7 @@ def load_consolidation_config() -> ConsolidationBackendConfig:
         or _parse_optional_float("CLEA_PLANNER_TIMEOUT_S")
         or DEFAULT_OPENAI_COMPAT_TIMEOUT_S
     )
+    temperature = _parse_optional_float("CLEA_CONSOLIDATION_TEMPERATURE")
 
     return ConsolidationBackendConfig(
         use_planner=use_planner,
@@ -186,6 +188,7 @@ def load_consolidation_config() -> ConsolidationBackendConfig:
         api_key=raw_api_key,
         reasoning_effort=raw_effort,
         timeout_s=max(1.0, timeout_s),
+        temperature=temperature,
     )
 
 
@@ -213,50 +216,67 @@ def resolve_consolidation_provider(
 
     if cfg.provider == "openai_compat":
         planner_cfg = load_planner_config()
-        base_url = (
-            cfg.base_url
-            or (
-                planner_provider.base_url
-                if isinstance(planner_provider, OpenAICompatProvider)
-                else None
-            )
-            or planner_cfg.base_url
-            or DEFAULT_OPENAI_COMPAT_BASE_URL
+        planner_base_url = (
+            planner_provider.base_url
+            if isinstance(planner_provider, OpenAICompatProvider)
+            else (planner_cfg.base_url if planner_cfg.provider == "openai_compat" else None)
+        )
+        base_url = (cfg.base_url or planner_base_url or DEFAULT_OPENAI_COMPAT_BASE_URL).rstrip("/")
+        # Only inherit planner credentials/settings when targeting the same endpoint host/URL
+        # so cloud API keys are never leaked to a different consolidation base URL.
+        same_planner_endpoint = planner_base_url is not None and (
+            base_url == planner_base_url.rstrip("/")
         )
         model = (
             cfg.model
             or (
                 planner_provider.model
-                if isinstance(planner_provider, OpenAICompatProvider)
+                if same_planner_endpoint and isinstance(planner_provider, OpenAICompatProvider)
                 else None
             )
-            or (planner_cfg.model if planner_cfg.provider == "openai_compat" else None)
+            or (
+                planner_cfg.model
+                if same_planner_endpoint and planner_cfg.provider == "openai_compat"
+                else None
+            )
             or DEFAULT_OPENAI_COMPAT_MODEL
         )
         api_key = (
             cfg.api_key
             or (
                 planner_provider.api_key
-                if isinstance(planner_provider, OpenAICompatProvider)
+                if same_planner_endpoint and isinstance(planner_provider, OpenAICompatProvider)
                 else None
             )
-            or os.environ.get("CLEA_PLANNER_API_KEY", "").strip()
+            or (os.environ.get("CLEA_PLANNER_API_KEY", "").strip() if same_planner_endpoint else "")
             or ("ollama" if is_localhost_url(base_url) else None)
         )
         effort = (
             cfg.reasoning_effort
             or (
                 planner_provider.reasoning_effort
-                if isinstance(planner_provider, OpenAICompatProvider)
+                if same_planner_endpoint and isinstance(planner_provider, OpenAICompatProvider)
                 else None
             )
-            or planner_cfg.reasoning_effort
+            or (planner_cfg.reasoning_effort if same_planner_endpoint else None)
         )
+        temperature = cfg.temperature
         if (
-            isinstance(planner_provider, OpenAICompatProvider)
-            and planner_provider.base_url == base_url.rstrip("/")
+            temperature is None
+            and same_planner_endpoint
+            and isinstance(planner_provider, OpenAICompatProvider)
+        ):
+            temperature = planner_provider.temperature
+        if temperature is None and is_localhost_url(base_url) and (not effort or effort == "none"):
+            temperature = 0.1
+        effective_key = (api_key or "").strip()
+        if (
+            same_planner_endpoint
+            and isinstance(planner_provider, OpenAICompatProvider)
             and planner_provider.model == model
+            and planner_provider.api_key == effective_key
             and planner_provider.reasoning_effort == effort
+            and planner_provider.temperature == temperature
         ):
             return planner_provider
         return OpenAICompatProvider(
@@ -265,10 +285,23 @@ def resolve_consolidation_provider(
             api_key=api_key,
             reasoning_effort=effort,
             timeout_s=cfg.timeout_s,
+            temperature=temperature,
+            transport=(
+                planner_provider._transport
+                if same_planner_endpoint and isinstance(planner_provider, OpenAICompatProvider)
+                else None
+            ),
+            client=(
+                planner_provider._injected_client
+                if same_planner_endpoint and isinstance(planner_provider, OpenAICompatProvider)
+                else None
+            ),
         )
 
     if cfg.provider == "gemini":
-        target_model = cfg.model or DEFAULT_GEMINI_MODEL
+        if cfg.model is None and isinstance(default_provider, GeminiProvider):
+            return default_provider
+        target_model = cfg.model or os.environ.get("CLEA_MODEL", "").strip() or DEFAULT_GEMINI_MODEL
         if isinstance(default_provider, GeminiProvider) and default_provider.model == target_model:
             return default_provider
         return GeminiProvider(model=target_model)
