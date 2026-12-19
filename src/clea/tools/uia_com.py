@@ -239,6 +239,52 @@ _WOKEN_HWNDS_LOCK = threading.Lock()
 _WOKEN_HWNDS: collections.OrderedDict[int, float] = collections.OrderedDict()
 _WOKEN_HWNDS_MAX_SIZE: int = 256
 _WOKEN_HWNDS_TTL_S: float = 300.0
+_WIN32_DLL_LOCK = threading.Lock()
+_CACHED_USER32: Any = None
+_CACHED_OLE32: Any = None
+_PMV2_DPI_SET: bool = False
+
+
+def _get_cached_user32() -> Any:
+    global _CACHED_USER32
+    if _CACHED_USER32 is not None:
+        return _CACHED_USER32
+    with _WIN32_DLL_LOCK:
+        if _CACHED_USER32 is None:
+            u32 = ctypes.WinDLL("user32", use_last_error=True)
+            send_msg_timeout = getattr(u32, "SendMessageTimeoutW", None)
+            if send_msg_timeout is not None:
+                send_msg_timeout.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_uint,
+                    ctypes.c_size_t,
+                    ctypes.c_void_p,
+                    ctypes.c_uint,
+                    ctypes.c_uint,
+                    ctypes.POINTER(ctypes.c_size_t),
+                ]
+                send_msg_timeout.restype = ctypes.c_size_t
+            set_dpi = getattr(u32, "SetProcessDpiAwarenessContext", None)
+            if set_dpi is not None:
+                set_dpi.argtypes = [ctypes.c_void_p]
+                set_dpi.restype = ctypes.c_int
+            _CACHED_USER32 = u32
+        return _CACHED_USER32
+
+
+def _get_cached_ole32() -> Any:
+    global _CACHED_OLE32
+    if _CACHED_OLE32 is not None:
+        return _CACHED_OLE32
+    with _WIN32_DLL_LOCK:
+        if _CACHED_OLE32 is None:
+            ole32 = ctypes.WinDLL("ole32")
+            ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            ole32.CoInitializeEx.restype = ctypes.c_long
+            ole32.CoUninitialize.argtypes = []
+            ole32.CoUninitialize.restype = None
+            _CACHED_OLE32 = ole32
+        return _CACHED_OLE32
 
 
 def clear_woken_hwnd_cache() -> None:
@@ -280,13 +326,13 @@ def wake_lazy_accessibility_tree(
         if u32 is None:
             if sys.platform != "win32":
                 return False
-            u32 = ctypes.WinDLL("user32", use_last_error=True)
+            u32 = _get_cached_user32()
 
         send_msg_timeout = getattr(u32, "SendMessageTimeoutW", None)
         if send_msg_timeout is None:
             return False
 
-        if isinstance(u32, ctypes.CDLL):
+        if user32 is not None and isinstance(u32, ctypes.CDLL):
             send_msg_timeout.argtypes = [
                 ctypes.c_void_p,
                 ctypes.c_uint,
@@ -402,8 +448,7 @@ def _is_unsupported_pattern_error(exc: BaseException) -> bool:
     """Return True if a COM error merely indicates a pattern is not supported."""
     hr = _extract_hresult(exc)
     if hr is not None and (
-        hr in _UNSUPPORTED_PATTERN_HRESULTS
-        or (hr & 0xFFFFFFFF) in _UNSUPPORTED_PATTERN_HRESULTS
+        hr in _UNSUPPORTED_PATTERN_HRESULTS or (hr & 0xFFFFFFFF) in _UNSUPPORTED_PATTERN_HRESULTS
     ):
         return True
     return False
@@ -431,24 +476,22 @@ def _is_valid_com_obj(obj: Any) -> bool:
 
 def _ensure_pmv2_dpi_awareness() -> None:
     """Best-effort idempotent Per-Monitor-V2 DPI awareness for physical pixel UIA bounds."""
-    if sys.platform != "win32":
+    global _PMV2_DPI_SET
+    if _PMV2_DPI_SET or sys.platform != "win32":
         return
     with contextlib.suppress(Exception):
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
-        if hasattr(user32, "SetProcessDpiAwarenessContext"):
-            user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
-            user32.SetProcessDpiAwarenessContext.restype = ctypes.c_int
+        user32 = _get_cached_user32()
+        set_dpi = getattr(user32, "SetProcessDpiAwarenessContext", None)
+        if set_dpi is not None:
             # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
-            user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+            set_dpi(ctypes.c_void_p(-4))
+        _PMV2_DPI_SET = True
 
 
 def _win32_co_initialize_mta() -> int:
     """Initialize the calling thread explicitly as COM MTA via ole32.CoInitializeEx."""
-    ole32 = ctypes.WinDLL("ole32")
-    co_init = ole32.CoInitializeEx
-    co_init.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
-    co_init.restype = ctypes.c_long
-    hr = int(co_init(None, COINIT_MULTITHREADED))
+    ole32 = _get_cached_ole32()
+    hr = int(ole32.CoInitializeEx(None, COINIT_MULTITHREADED))
     if hr not in (_S_OK, _S_FALSE):
         raise OSError(hr, f"CoInitializeEx(COINIT_MULTITHREADED) failed: {_format_hresult(hr)}")
     return hr
@@ -456,11 +499,8 @@ def _win32_co_initialize_mta() -> int:
 
 def _win32_co_uninitialize() -> None:
     """Balance a prior ole32.CoInitializeEx call on the calling thread."""
-    ole32 = ctypes.WinDLL("ole32")
-    co_uninit = ole32.CoUninitialize
-    co_uninit.argtypes = []
-    co_uninit.restype = None
-    co_uninit()
+    ole32 = _get_cached_ole32()
+    ole32.CoUninitialize()
 
 
 def _import_comtypes_preserving_mta() -> tuple[Any, int]:
@@ -614,18 +654,24 @@ def _extract_rect(raw_rect: Any) -> tuple[int, int, int, int, int, int] | None:
 
 
 def _safe_prop(obj: Any, *attr_names: str, default: Any = None) -> Any:
-    """Read the first available attribute from a COM element, propagating stale errors."""
+    """Read the first available attribute from a COM element without double-invoking getters."""
     for name in attr_names:
-        if hasattr(obj, name):
+        try:
+            val = getattr(obj, name)
+        except AttributeError:
+            continue
+        except Exception as exc:
+            if is_stale_com_error(exc):
+                raise
+            continue
+        if callable(val):
             try:
-                val = getattr(obj, name)
-                if callable(val):
-                    val = val()
-                return val
+                val = val()
             except Exception as exc:
                 if is_stale_com_error(exc):
                     raise
                 continue
+        return val
     return default
 
 
@@ -1315,11 +1361,8 @@ class NativeUiaComEngine:
         if not _is_valid_com_obj(node):
             return None
         try:
-            res = (
-                walker.GetFirstChildElementBuildCache(node, cache_req)
-                if hasattr(walker, "GetFirstChildElementBuildCache")
-                else walker.GetFirstChildElement(node)
-            )
+            fn = getattr(walker, "GetFirstChildElementBuildCache", None)
+            res = fn(node, cache_req) if fn is not None else walker.GetFirstChildElement(node)
             return res if _is_valid_com_obj(res) else None
         except Exception:
             return None
@@ -1328,11 +1371,8 @@ class NativeUiaComEngine:
         if not _is_valid_com_obj(node):
             return None
         try:
-            res = (
-                walker.GetNextSiblingElementBuildCache(node, cache_req)
-                if hasattr(walker, "GetNextSiblingElementBuildCache")
-                else walker.GetNextSiblingElement(node)
-            )
+            fn = getattr(walker, "GetNextSiblingElementBuildCache", None)
+            res = fn(node, cache_req) if fn is not None else walker.GetNextSiblingElement(node)
             return res if _is_valid_com_obj(res) else None
         except Exception:
             return None
@@ -1343,6 +1383,7 @@ class NativeUiaComEngine:
         *,
         max_depth: int,
         max_nodes: int,
+        should_stop: Callable[[Any, dict[str, Any]], bool] | None = None,
     ) -> list[tuple[Any, dict[str, Any]]]:
         """Bounded adaptive BFS over UIA ControlView skipping unlabeled Pane/Group wrappers.
 
@@ -1371,6 +1412,7 @@ class NativeUiaComEngine:
 
                 is_root = depth == 0
                 keep_handle = False
+                stop_now = False
 
                 if not is_root:
                     try:
@@ -1389,6 +1431,11 @@ class NativeUiaComEngine:
                         visited += 1
                         results.append((node, info))
                         keep_handle = True
+                        if should_stop is not None and should_stop(node, info):
+                            stop_now = True
+
+                if stop_now:
+                    break
 
                 # Enqueue children if within depth budget and node quota remains
                 if depth < max_depth and visited < max_nodes:
@@ -1450,9 +1497,30 @@ class NativeUiaComEngine:
                     out_empty["hint"] = guidance
                 return out_empty
 
+            matched_snap_count = 0
+
+            def _stop_snapshot(_el: Any, info: dict[str, Any]) -> bool:
+                nonlocal matched_snap_count
+                ct = info["control_type"]
+                if info["is_offscreen"] or ct not in _ALLOWED_SNAPSHOT_CONTROL_TYPES:
+                    return False
+                if _extract_rect(info["raw_rect"]) is None:
+                    return False
+                role = _control_type_to_role(ct)
+                if role == "text":
+                    if interactive_only or not info["name"].strip():
+                        return False
+                elif interactive_only and not info["is_enabled"]:
+                    return False
+                matched_snap_count += 1
+                return matched_snap_count >= max_elements
+
             try:
                 walked = self._walk_tree_bfs_on_worker(
-                    win, max_depth=eff_depth, max_nodes=eff_nodes
+                    win,
+                    max_depth=eff_depth,
+                    max_nodes=eff_nodes,
+                    should_stop=_stop_snapshot if max_elements > 0 else None,
                 )
             finally:
                 _release_com_object(win)
@@ -1880,9 +1948,7 @@ class NativeUiaComEngine:
         eff_nodes = self._max_nodes if max_nodes is None else max(1, int(max_nodes))
 
         def _op() -> dict[str, Any]:
-            win, win_title, _ = self._resolve_window_element_on_worker(
-                hwnd=hwnd, app_name=app_name
-            )
+            win, win_title, _ = self._resolve_window_element_on_worker(hwnd=hwnd, app_name=app_name)
             if win is None:
                 coverage, content_count, guidance = classify_accessibility_coverage([])
                 empty_res: dict[str, Any] = {
@@ -1898,9 +1964,26 @@ class NativeUiaComEngine:
                     empty_res["hint"] = guidance
                 return empty_res
 
+            matched_inspect_count = 0
+
+            def _stop_inspect(_el: Any, info: dict[str, Any]) -> bool:
+                nonlocal matched_inspect_count
+                ct = info["control_type"]
+                if info["is_offscreen"] or ct not in _ALLOWED_SNAPSHOT_CONTROL_TYPES:
+                    return False
+                if _extract_rect(info["raw_rect"]) is None:
+                    return False
+                if ct == "Text" and not info["name"].strip() and not info["automation_id"].strip():
+                    return False
+                matched_inspect_count += 1
+                return matched_inspect_count >= max_elements
+
             try:
                 walked = self._walk_tree_bfs_on_worker(
-                    win, max_depth=eff_depth, max_nodes=eff_nodes
+                    win,
+                    max_depth=eff_depth,
+                    max_nodes=eff_nodes,
+                    should_stop=_stop_inspect if max_elements > 0 else None,
                 )
             finally:
                 _release_com_object(win)
@@ -1909,7 +1992,7 @@ class NativeUiaComEngine:
             try:
                 for el_handle, info in walked:
                     if len(elements) >= max_elements:
-                        continue
+                        break
                     ct = info["control_type"]
                     if info["is_offscreen"] or ct not in _ALLOWED_SNAPSHOT_CONTROL_TYPES:
                         continue
@@ -1979,9 +2062,27 @@ class NativeUiaComEngine:
             if win is None:
                 return {"found": False, "invoked": False, "available": []}
 
+            def _stop_click(_el: Any, info: dict[str, Any]) -> bool:
+                if info["is_offscreen"]:
+                    return False
+                ct = info["control_type"]
+                if ct == "Text":
+                    return False
+                if ct_filter:
+                    if ct.lower() != ct_filter:
+                        return False
+                elif ct not in _ALLOWED_SNAPSHOT_CONTROL_TYPES:
+                    return False
+                if info["name"].strip().lower() != target_lower:
+                    return False
+                return _extract_rect(info["raw_rect"]) is not None
+
             try:
                 walked = self._walk_tree_bfs_on_worker(
-                    win, max_depth=eff_depth, max_nodes=eff_nodes
+                    win,
+                    max_depth=eff_depth,
+                    max_nodes=eff_nodes,
+                    should_stop=_stop_click if target_lower else None,
                 )
             finally:
                 _release_com_object(win)
@@ -2070,9 +2171,26 @@ class NativeUiaComEngine:
             win, _, _ = self._resolve_window_element_on_worker(hwnd=hwnd)
             if win is None:
                 return ""
+
+            probe_seen_names: set[str] = set()
+            probe_chars = 0
+
+            def _stop_probe(_el: Any, info: dict[str, Any]) -> bool:
+                nonlocal probe_chars
+                if info["control_type"] not in _PROBE_TEXT_CONTROL_TYPES:
+                    return False
+                txt = info["name"].strip()
+                if txt and txt not in probe_seen_names:
+                    probe_seen_names.add(txt)
+                    probe_chars += len(txt) + 1
+                return len(probe_seen_names) >= 40 or probe_chars >= max_chars
+
             try:
                 walked = self._walk_tree_bfs_on_worker(
-                    win, max_depth=max(1, int(max_depth)), max_nodes=max(1, int(max_nodes))
+                    win,
+                    max_depth=max(1, int(max_depth)),
+                    max_nodes=max(1, int(max_nodes)),
+                    should_stop=_stop_probe,
                 )
             finally:
                 _release_com_object(win)
@@ -2083,7 +2201,7 @@ class NativeUiaComEngine:
             try:
                 for el_handle, info in walked:
                     if len(lines) >= 40 or total_len >= max_chars:
-                        continue
+                        break
                     if info["control_type"] not in _PROBE_TEXT_CONTROL_TYPES:
                         continue
                     text_val = info["name"].strip()

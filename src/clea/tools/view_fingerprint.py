@@ -72,12 +72,17 @@ def _coerce_pil_image(image: Any) -> Image.Image:
 def compute_dhash_256(image: Any) -> int:
     """Compute a 16x16 horizontal-gradient 256-bit difference hash (dHash).
 
-    Resizes the image to grayscale 17x16 and compares each pixel against its
-    left neighbor (256 comparisons total). Runs in ~2-15 ms using Pillow alone.
+    Resizes to 17x16 first (avoiding full-frame grayscale conversion of millions of pixels),
+    then converts those 272 pixels to grayscale and compares each pixel against its left neighbor.
     """
     pil_img = _coerce_pil_image(image)
     resample = getattr(getattr(Image, "Resampling", Image), "BILINEAR", 2)
-    gray = pil_img.convert("L").resize((_DHASH_WIDTH + 1, _DHASH_HEIGHT), resample=resample)
+    target_size = (_DHASH_WIDTH + 1, _DHASH_HEIGHT)
+    if pil_img.mode in ("L", "RGB", "RGBA"):
+        resized = pil_img.resize(target_size, resample=resample)
+        gray = resized if resized.mode == "L" else resized.convert("L")
+    else:
+        gray = pil_img.convert("L").resize(target_size, resample=resample)
     pixels = gray.tobytes()
 
     bits = 0
@@ -265,28 +270,85 @@ def _is_window_foreground_unoccluded(hwnd: int, focus_backend: Any = None) -> bo
     return False
 
 
+_MSS_THREAD_LOCAL = threading.local()
+_PRINT_WINDOW_BACKEND: Any = None
+_PRINT_WINDOW_BACKEND_CLS: Any = None
+_PRINT_WINDOW_BACKEND_LOCK = threading.Lock()
+
+
+def _get_thread_local_mss() -> Any:
+    sct = getattr(_MSS_THREAD_LOCAL, "sct", None)
+    if sct is None:
+        import mss  # type: ignore[import-not-found]
+
+        sct = mss.mss()
+        _MSS_THREAD_LOCAL.sct = sct
+    return sct
+
+
 def _capture_region_mss(bounds: tuple[int, int, int, int]) -> Image.Image | None:
     left, top, right, bottom = bounds
     width = int(right) - int(left)
     height = int(bottom) - int(top)
     if width <= 0 or height <= 0:
         return None
-    try:
-        import mss  # type: ignore[import-not-found]
-
-        with mss.mss() as sct:
-            raw = sct.grab({"left": int(left), "top": int(top), "width": width, "height": height})
+    region = {"left": int(left), "top": int(top), "width": width, "height": height}
+    for attempt in range(2):
+        try:
+            sct = _get_thread_local_mss()
+            raw = sct.grab(region)
             return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
-    except Exception as exc:
-        logger.debug("mss capture failed for bounds=%s: %s", bounds, exc)
-        return None
+        except Exception as exc:
+            old = getattr(_MSS_THREAD_LOCAL, "sct", None)
+            _MSS_THREAD_LOCAL.sct = None
+            if old is not None:
+                with contextlib.suppress(Exception):
+                    old.close()
+            if attempt == 1:
+                logger.debug("mss capture failed for bounds=%s: %s", bounds, exc)
+                return None
+    return None
+
+
+def _get_print_window_backend() -> Any:
+    global _PRINT_WINDOW_BACKEND, _PRINT_WINDOW_BACKEND_CLS
+    from clea.tools.vision import Win32ScreenVisionBackend
+
+    if _PRINT_WINDOW_BACKEND is not None and (
+        _PRINT_WINDOW_BACKEND_CLS is None or _PRINT_WINDOW_BACKEND_CLS is Win32ScreenVisionBackend
+    ):
+        return _PRINT_WINDOW_BACKEND
+    with _PRINT_WINDOW_BACKEND_LOCK:
+        if _PRINT_WINDOW_BACKEND is None or (
+            _PRINT_WINDOW_BACKEND_CLS is not None
+            and _PRINT_WINDOW_BACKEND_CLS is not Win32ScreenVisionBackend
+        ):
+            _PRINT_WINDOW_BACKEND = Win32ScreenVisionBackend()
+            _PRINT_WINDOW_BACKEND_CLS = Win32ScreenVisionBackend
+        return _PRINT_WINDOW_BACKEND
 
 
 def _capture_via_print_window(hwnd: int) -> Image.Image | None:
     try:
-        from clea.tools.vision import Win32ScreenVisionBackend
-
-        backend = Win32ScreenVisionBackend()
+        backend = _get_print_window_backend()
+        bgra_fn = getattr(backend, "capture_window_bgra", None)
+        if callable(bgra_fn):
+            bgra_cap = bgra_fn(int(hwnd))
+            if (
+                bgra_cap is not None
+                and getattr(bgra_cap, "bgra_bytes", None)
+                and int(getattr(bgra_cap, "width", 0)) > 0
+                and int(getattr(bgra_cap, "height", 0)) > 0
+            ):
+                return Image.frombuffer(
+                    "RGB",
+                    (int(bgra_cap.width), int(bgra_cap.height)),
+                    bgra_cap.bgra_bytes,
+                    "raw",
+                    "BGRX",
+                    0,
+                    1,
+                )
         cap = backend.capture_window_png(int(hwnd))
         if cap is not None and getattr(cap, "png_bytes", None):
             return Image.open(io.BytesIO(cap.png_bytes))

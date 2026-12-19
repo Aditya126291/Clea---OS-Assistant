@@ -278,54 +278,73 @@ def search_files(
             )
         cutoff_time = time.time() - (modified_within_days * 86400.0)
 
-    # Prepare query matching
+    # Prepare query matching (pre-compile glob regex once instead of per-file fnmatch)
     query_str = (query or "").strip().lower()
-    has_glob = bool(
-        "*" in query_str or "?" in query_str or ("[" in query_str and "]" in query_str)
-    )
+    has_glob = bool("*" in query_str or "?" in query_str or ("[" in query_str and "]" in query_str))
+    glob_re = re.compile(fnmatch.translate(query_str)) if (query_str and has_glob) else None
 
     matched_items: list[tuple[float, dict[str, Any]]] = []
     seen_paths: set[Path] = set()
 
-    for root in search_roots:
-        for dirpath, dirnames, filenames in os.walk(root, topdown=True, onerror=None):
-            # Prune noisy directories in-place so os.walk does not descend
-            dirnames[:] = [
-                d
-                for d in dirnames
-                if d.lower() not in SKIP_DIR_NAMES and not d.lower().startswith("$recycle.bin")
-            ]
+    # Use os.scandir iteratively so Windows WIN32_FIND_DATA stat info is reused with zero
+    # extra stat() syscalls per file, and defer Path.resolve() until all filters pass.
+    dir_stack: list[str] = [str(r) for r in reversed(search_roots)]
+    while dir_stack:
+        current_dir = dir_stack.pop()
+        try:
+            scanner = os.scandir(current_dir)
+        except OSError:
+            continue
+        subdirs: list[str] = []
+        with scanner:
+            for entry in scanner:
+                name = entry.name
+                name_lower = name.lower()
+                try:
+                    is_dir = entry.is_dir(follow_symlinks=False)
+                except OSError:
+                    continue
+                if is_dir:
+                    if name_lower not in SKIP_DIR_NAMES and not name_lower.startswith(
+                        "$recycle.bin"
+                    ):
+                        subdirs.append(entry.path)
+                    continue
 
-            for fname in filenames:
-                fname_lower = fname.lower()
+                # Extension filter first (cheapest check)
+                if norm_ext and not name_lower.endswith(norm_ext):
+                    continue
 
                 # Query filter
                 if query_str:
-                    if has_glob:
-                        if not fnmatch.fnmatch(fname_lower, query_str):
+                    if glob_re is not None:
+                        if glob_re.match(name_lower) is None:
                             continue
-                    else:
-                        if query_str not in fname_lower:
-                            continue
-
-                # Extension filter
-                if norm_ext and not fname_lower.endswith(norm_ext):
-                    continue
-
-                full_path = Path(dirpath) / fname
-                try:
-                    resolved_path = full_path.resolve()
-                    if resolved_path in seen_paths:
+                    elif query_str not in name_lower:
                         continue
-                    stat = resolved_path.stat()
+
+                try:
+                    stat = entry.stat(follow_symlinks=False)
                 except OSError:
                     continue
 
-                # Recency filter
+                # Recency filter BEFORE expensive Path.resolve()
                 if cutoff_time is not None and stat.st_mtime < cutoff_time:
                     continue
 
+                try:
+                    resolved_path = Path(entry.path).resolve()
+                    if entry.is_symlink():
+                        stat = resolved_path.stat()
+                        if cutoff_time is not None and stat.st_mtime < cutoff_time:
+                            continue
+                except OSError:
+                    continue
+
+                if resolved_path in seen_paths:
+                    continue
                 seen_paths.add(resolved_path)
+
                 mtime_iso = datetime.fromtimestamp(stat.st_mtime).isoformat(timespec="seconds")
                 item = {
                     "path": str(resolved_path),
@@ -335,6 +354,8 @@ def search_files(
                     "extension": resolved_path.suffix.lower(),
                 }
                 matched_items.append((stat.st_mtime, item))
+        if subdirs:
+            dir_stack.extend(reversed(subdirs))
 
     # Sort descending by modification time (most recent first)
     matched_items.sort(key=lambda x: x[0], reverse=True)
@@ -580,10 +601,11 @@ def _read_xlsx_content(file_path: Path, section: str | int | None = None) -> str
     try:
         with zipfile.ZipFile(file_path, "r") as z:
             namelist = z.namelist()
+            name_set = set(namelist)
 
             # Shared strings
             shared_strings: list[str] = []
-            if "xl/sharedStrings.xml" in namelist:
+            if "xl/sharedStrings.xml" in name_set:
                 sst_root = ET.fromstring(z.read("xl/sharedStrings.xml"))
                 for si in sst_root.iter():
                     si_tag = si.tag.split("}")[-1] if "}" in si.tag else si.tag
@@ -598,7 +620,7 @@ def _read_xlsx_content(file_path: Path, section: str | int | None = None) -> str
             # Relationship map from xl/_rels/workbook.xml.rels
             rels_map: dict[str, str] = {}
             rels_path = "xl/_rels/workbook.xml.rels"
-            if rels_path in namelist:
+            if rels_path in name_set:
                 rels_root = ET.fromstring(z.read(rels_path))
                 for rel in rels_root.iter():
                     r_id = rel.attrib.get("Id", "")
@@ -614,7 +636,7 @@ def _read_xlsx_content(file_path: Path, section: str | int | None = None) -> str
             sheet_names_list: list[str] = []
             sheet_targets: list[str] = []
 
-            if "xl/workbook.xml" in namelist:
+            if "xl/workbook.xml" in name_set:
                 wb_root = ET.fromstring(z.read("xl/workbook.xml"))
                 for s in wb_root.iter():
                     s_tag = s.tag.split("}")[-1] if "}" in s.tag else s.tag
@@ -629,13 +651,13 @@ def _read_xlsx_content(file_path: Path, section: str | int | None = None) -> str
                         if not target_file:
                             sheet_id = s.attrib.get("sheetId", str(len(sheet_names_list) + 1))
                             candidate_target = f"xl/worksheets/sheet{sheet_id}.xml"
-                            if candidate_target in namelist:
+                            if candidate_target in name_set:
                                 target_file = candidate_target
                             else:
                                 candidate_target = (
                                     f"xl/worksheets/sheet{len(sheet_names_list) + 1}.xml"
                                 )
-                                if candidate_target in namelist:
+                                if candidate_target in name_set:
                                     target_file = candidate_target
 
                         sheet_names_list.append(s_name)
@@ -685,7 +707,7 @@ def _read_xlsx_content(file_path: Path, section: str | int | None = None) -> str
             for idx in selected_indices:
                 s_name = sheet_names_list[idx]
                 target_xml = sheet_targets[idx] if idx < len(sheet_targets) else None
-                if not target_xml or target_xml not in namelist:
+                if not target_xml or target_xml not in name_set:
                     continue
 
                 result_lines.append(f"--- Sheet: {s_name} ---")
@@ -697,16 +719,12 @@ def _read_xlsx_content(file_path: Path, section: str | int | None = None) -> str
                         cell_dict: dict[int, str] = {}
                         max_col = -1
                         for c_elem in row_elem:
-                            c_tag = (
-                                c_elem.tag.split("}")[-1] if "}" in c_elem.tag else c_elem.tag
-                            )
+                            c_tag = c_elem.tag.split("}")[-1] if "}" in c_elem.tag else c_elem.tag
                             if c_tag == "c":
                                 r_attr = c_elem.attrib.get("r", "")
                                 col_letters = "".join(filter(str.isalpha, r_attr))
                                 col_idx = (
-                                    _col_str_to_idx(col_letters)
-                                    if col_letters
-                                    else len(cell_dict)
+                                    _col_str_to_idx(col_letters) if col_letters else len(cell_dict)
                                 )
                                 if col_idx > max_col:
                                     max_col = col_idx
@@ -716,9 +734,7 @@ def _read_xlsx_content(file_path: Path, section: str | int | None = None) -> str
                                 is_child = None
                                 for child in c_elem:
                                     tag = (
-                                        child.tag.split("}")[-1]
-                                        if "}" in child.tag
-                                        else child.tag
+                                        child.tag.split("}")[-1] if "}" in child.tag else child.tag
                                     )
                                     if tag == "v":
                                         v_child = child
@@ -844,8 +860,7 @@ def _extract_pdf_pure_python(
                 if b"TJ" in full_m:
                     arr_content = match.group(2) or b""
                     line_parts = [
-                        _decode_pdf_str(sm.group(0))
-                        for sm in inner_str_re.finditer(arr_content)
+                        _decode_pdf_str(sm.group(0)) for sm in inner_str_re.finditer(arr_content)
                     ]
                     if line_parts:
                         stream_lines.append("".join(line_parts))
@@ -863,9 +878,7 @@ def _extract_pdf_pure_python(
     return full_pdf_text, None
 
 
-def _read_pdf_content(
-    file_path: Path, section: str | int | None = None
-) -> tuple[str, str | None]:
+def _read_pdf_content(file_path: Path, section: str | int | None = None) -> tuple[str, str | None]:
     """Extract text from a PDF via pypdf, fitz, pdftotext, stdlib stream, or return error."""
     # 1. Try pypdf
     try:

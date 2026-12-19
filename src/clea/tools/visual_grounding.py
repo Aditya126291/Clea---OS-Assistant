@@ -185,9 +185,7 @@ def _build_http_options(timeout_s: float) -> Any:
     """Build google-genai HttpOptions with strict ms timeout and no multi-minute retry loops."""
     clamped_s = max(0.2, float(timeout_s))
     timeout_ms = max(200, int(round(clamped_s * 1000.0)))
-    retry_opts = (
-        types.HttpRetryOptions(attempts=1) if hasattr(types, "HttpRetryOptions") else None
-    )
+    retry_opts = types.HttpRetryOptions(attempts=1) if hasattr(types, "HttpRetryOptions") else None
     if hasattr(types, "HttpOptions"):
         kwargs: dict[str, Any] = {"timeout": timeout_ms}
         if retry_opts is not None:
@@ -211,31 +209,37 @@ class GeminiVisionGrounderBackend:
         self._model = model
         self._client = client
         self._timeout_s = max(0.2, float(timeout_s))
+        self._client_lock = threading.Lock()
+        self._thinking_rejected_models: set[str] = set()
 
     def _get_client(self) -> Any:
         if self._client is not None:
             return self._client
-        resolved_key = self._api_key or os.environ.get("GEMINI_API_KEY")
-        if not resolved_key:
-            raise ValueError(
-                "GEMINI_API_KEY is not set. Add it to .env or your environment before grounding."
-            )
-        http_opts = _build_http_options(self._timeout_s)
-        accepts_http_opts = False
-        if http_opts is not None:
-            with contextlib.suppress(ValueError, TypeError):
-                sig = inspect.signature(genai.Client)
-                accepts_http_opts = "http_options" in sig.parameters or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                )
-        if accepts_http_opts and http_opts is not None:
-            try:
-                self._client = genai.Client(api_key=resolved_key, http_options=http_opts)
+        with self._client_lock:
+            if self._client is not None:
                 return self._client
-            except TypeError:
-                pass
-        self._client = genai.Client(api_key=resolved_key)
-        return self._client
+            resolved_key = self._api_key or os.environ.get("GEMINI_API_KEY")
+            if not resolved_key:
+                raise ValueError(
+                    "GEMINI_API_KEY is not set. Add it to .env or your environment "
+                    "before grounding."
+                )
+            http_opts = _build_http_options(self._timeout_s)
+            accepts_http_opts = False
+            if http_opts is not None:
+                with contextlib.suppress(ValueError, TypeError):
+                    sig = inspect.signature(genai.Client)
+                    accepts_http_opts = "http_options" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    )
+            if accepts_http_opts and http_opts is not None:
+                try:
+                    self._client = genai.Client(api_key=resolved_key, http_options=http_opts)
+                    return self._client
+                except TypeError:
+                    pass
+            self._client = genai.Client(api_key=resolved_key)
+            return self._client
 
     def _build_prompt(
         self,
@@ -317,7 +321,9 @@ class GeminiVisionGrounderBackend:
             som_legend=som_legend,
         )
 
-        thinking_cfg = self._build_thinking_cfg()
+        thinking_cfg = (
+            None if resolved_model in self._thinking_rejected_models else self._build_thinking_cfg()
+        )
         if thinking_cfg is not None:
             remaining = deadline - time.monotonic()
             if remaining <= 0.05:
@@ -335,6 +341,7 @@ class GeminiVisionGrounderBackend:
             except Exception as exc:
                 if not _is_thinking_rejection(exc):
                     raise
+                self._thinking_rejected_models.add(resolved_model)
                 logger.debug(
                     "Model %s rejected thinking_budget=0 (%s); retrying without thinking_config.",
                     resolved_model,
@@ -394,7 +401,9 @@ class GeminiVisionGrounderBackend:
             som_legend=som_legend,
         )
 
-        thinking_cfg = self._build_thinking_cfg()
+        thinking_cfg = (
+            None if resolved_model in self._thinking_rejected_models else self._build_thinking_cfg()
+        )
         if thinking_cfg is not None:
             remaining = deadline - time.monotonic()
             if remaining <= 0.05:
@@ -417,6 +426,7 @@ class GeminiVisionGrounderBackend:
             except Exception as exc:
                 if not _is_thinking_rejection(exc):
                     raise
+                self._thinking_rejected_models.add(resolved_model)
                 logger.debug(
                     "Model %s rejected thinking_budget=0 (%s); retrying without thinking_config.",
                     resolved_model,
@@ -549,7 +559,7 @@ def render_som_overlay(
         raise ValueError("png_bytes must not be empty.")
 
     with Image.open(io.BytesIO(png_bytes)) as src:
-        base = src.copy().convert("RGBA")
+        base = src.convert("RGBA")
 
     img_w, img_h = base.size
     if (
@@ -659,7 +669,7 @@ def render_som_overlay(
 
     composited = Image.alpha_composite(base, overlay).convert("RGB")
     out_buf = io.BytesIO()
-    composited.save(out_buf, format="PNG")
+    composited.save(out_buf, format="PNG", compress_level=1)
     return out_buf.getvalue(), "\n".join(legend_lines)
 
 
@@ -1128,8 +1138,7 @@ def _finalize_visual_grounding(
             "Visual grounding returned non-finite confidence."
             if not confidence_is_finite
             else (
-                ground_res.reason
-                or f"Confidence {confidence:.2f} below threshold {threshold:.2f}."
+                ground_res.reason or f"Confidence {confidence:.2f} below threshold {threshold:.2f}."
             )
         )
         error_text = (
@@ -1335,9 +1344,7 @@ def _format_grounding_exception(
             "window_title": window_title,
             "goal_verified": False,
             "verification_scope": "dispatch_only",
-            "error": (
-                str(exc) if is_timeout else f"Visual grounding failed: {exc}"
-            ),
+            "error": (str(exc) if is_timeout else f"Visual grounding failed: {exc}"),
             "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
     )
@@ -1549,9 +1556,7 @@ async def locate_visual_target_async(
                         task.cancel()
                         with contextlib.suppress(BaseException):
                             await task
-                        raise TimeoutError(
-                            f"Visual grounding timed out after {eff_timeout:.1f}s."
-                        )
+                        raise TimeoutError(f"Visual grounding timed out after {eff_timeout:.1f}s.")
                     with contextlib.suppress(TimeoutError):
                         return await asyncio.wait_for(
                             asyncio.shield(task), timeout=min(0.05, remaining)
