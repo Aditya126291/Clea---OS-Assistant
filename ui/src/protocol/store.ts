@@ -115,7 +115,7 @@ export interface CleaStoreState {
   sendMessage: (text: string, image?: ChatImageAttachment) => Promise<void>;
   respondApproval: (approvalId: string, decision: ApprovalDecision) => Promise<void>;
 
-  loadConversations: () => Promise<void>;
+  loadConversations: (options?: { trailing?: boolean }) => Promise<void>;
   openConversation: (summary: ConversationSummary) => Promise<void>;
   exitReadOnlyConversation: () => void;
   renameConversation: (sessionId: string, newTitle: string) => Promise<void>;
@@ -127,12 +127,12 @@ export interface CleaStoreState {
   dismissUndoToast: () => void;
   retryResume: () => Promise<void>;
 
-  loadMemory: () => Promise<void>;
+  loadMemory: (options?: { trailing?: boolean }) => Promise<void>;
   loadDailyMemory: (day: string) => Promise<void>;
-  loadEpisodes: () => Promise<void>;
-  loadMemoryFacts: () => Promise<void>;
-  loadMemoryArchive: () => Promise<void>;
-  loadMemoryStatus: () => Promise<void>;
+  loadEpisodes: (options?: { trailing?: boolean }) => Promise<void>;
+  loadMemoryFacts: (options?: { trailing?: boolean }) => Promise<void>;
+  loadMemoryArchive: (options?: { trailing?: boolean }) => Promise<void>;
+  loadMemoryStatus: (options?: { trailing?: boolean }) => Promise<void>;
   reconsolidate: (sessionId: string) => Promise<boolean>;
   forgetFact: (id: string, query?: string) => Promise<boolean>;
   loadTranscripts: () => Promise<void>;
@@ -252,6 +252,25 @@ const FALLBACK_REVERSIBLE_OS_TOOLS = new Set([
   "task.cancel",
 ]);
 
+const toolRiskMapCache = new WeakMap<
+  NonNullable<SettingsGetResult["tools"]>,
+  Map<string, RiskTier>
+>();
+
+function getToolRiskLookup(tools: NonNullable<SettingsGetResult["tools"]>): Map<string, RiskTier> {
+  let cached = toolRiskMapCache.get(tools);
+  if (!cached) {
+    cached = new Map<string, RiskTier>();
+    for (const t of tools) {
+      if (isRiskTier(t.risk_level)) {
+        cached.set(t.name.trim().toLowerCase(), t.risk_level);
+      }
+    }
+    toolRiskMapCache.set(tools, cached);
+  }
+  return cached;
+}
+
 export function resolveToolRiskLevel(
   tc: Record<string, unknown>,
   tools?: SettingsGetResult["tools"],
@@ -272,19 +291,62 @@ export function resolveToolRiskLevel(
       return "read_only";
     }
   }
-  if (toolName && tools) {
-    const match = tools.find((t) => {
-      const candidate = t.name.trim().toLowerCase();
-      return candidate === toolName.toLowerCase() || candidate === normalizedName;
-    });
-    if (match && isRiskTier(match.risk_level)) {
-      return match.risk_level;
+  if (toolName && tools && tools.length > 0) {
+    const lookup = getToolRiskLookup(tools);
+    const hit = lookup.get(toolName.toLowerCase()) ?? lookup.get(normalizedName);
+    if (hit) {
+      return hit;
     }
   }
   if (FALLBACK_REVERSIBLE_OS_TOOLS.has(normalizedName)) {
     return "reversible";
   }
   return "read_only";
+}
+
+const inFlightLoads = new Map<string, Promise<void>>();
+const pendingTrailingLoads = new Map<string, () => Promise<void>>();
+let loadEpoch = 0;
+
+function resetInFlightLoads(): void {
+  loadEpoch += 1;
+  inFlightLoads.clear();
+  pendingTrailingLoads.clear();
+}
+
+function coalesceLoad(
+  key: string,
+  fn: () => Promise<void>,
+  options?: { trailing?: boolean },
+): Promise<void> {
+  const existing = inFlightLoads.get(key);
+  if (existing) {
+    if (options?.trailing) {
+      pendingTrailingLoads.set(key, fn);
+    }
+    return existing;
+  }
+  const runEpoch = loadEpoch;
+  const promise = (async () => {
+    let nextFn: (() => Promise<void>) | undefined = fn;
+    while (nextFn && loadEpoch === runEpoch) {
+      const current = nextFn;
+      nextFn = undefined;
+      await current();
+      if (loadEpoch !== runEpoch) break;
+      const queued = pendingTrailingLoads.get(key);
+      if (queued) {
+        pendingTrailingLoads.delete(key);
+        nextFn = queued;
+      }
+    }
+  })().finally(() => {
+    if (inFlightLoads.get(key) === promise) {
+      inFlightLoads.delete(key);
+    }
+  });
+  inFlightLoads.set(key, promise);
+  return promise;
 }
 
 function mapToolCallRecord(
@@ -389,6 +451,7 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
   lastCallUsage: null,
 
   connect: (clientOptions = {}) => {
+    resetInFlightLoads();
     if (activeClient) {
       activeClient.dispose();
     }
@@ -469,6 +532,7 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
   },
 
   disconnect: () => {
+    resetInFlightLoads();
     if (activeClient) {
       activeClient.dispose();
       activeClient = null;
@@ -781,11 +845,11 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
 
     try {
       // chat.send may wait for tool calls and user approvals; give it a generous timeout (10m)
-      const res = await activeClient.request(
-        "chat.send",
-        image ? { text, image } : { text },
-        { id: requestId, sessionId, timeoutMs: 600_000 },
-      );
+      const res = await activeClient.request("chat.send", image ? { text, image } : { text }, {
+        id: requestId,
+        sessionId,
+        timeoutMs: 600_000,
+      });
       if (epoch !== sessionEpoch) return;
       set((state) => ({
         sending: false,
@@ -802,18 +866,14 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
                       )
                     : Array.isArray(res.tool_calls) && res.tool_calls.length > 0
                       ? res.tool_calls.map((tc, tcIdx) =>
-                          mapToolCallRecord(
-                            tc,
-                            `tc-${requestId}-${tcIdx}`,
-                            state.settings?.tools,
-                          ),
+                          mapToolCallRecord(tc, `tc-${requestId}-${tcIdx}`, state.settings?.tools),
                         )
                       : m.toolCalls,
               }
             : m,
         ),
       }));
-      void get().loadConversations();
+      void get().loadConversations({ trailing: true });
     } catch (err) {
       if (epoch !== sessionEpoch) return;
       const message = err instanceof Error ? err.message : String(err);
@@ -861,15 +921,22 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
     }
   },
 
-  loadConversations: async () => {
+  loadConversations: async (options) => {
     if (!activeClient?.isConnected) return;
-    set({ conversationsLoading: true });
-    try {
-      const res = await activeClient.request("conversations.list", {});
-      set({ conversations: res.conversations, conversationsLoading: false });
-    } catch {
-      set({ conversationsLoading: false });
-    }
+    return coalesceLoad(
+      "conversations.list",
+      async () => {
+        if (!activeClient?.isConnected) return;
+        set({ conversationsLoading: true });
+        try {
+          const res = await activeClient.request("conversations.list", {});
+          set({ conversations: res.conversations, conversationsLoading: false });
+        } catch {
+          set({ conversationsLoading: false });
+        }
+      },
+      options,
+    );
   },
 
   openConversation: async (summary) => {
@@ -974,7 +1041,7 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
           c.session_id === sessionId ? { ...c, pinned } : c,
         ),
       }));
-      void get().loadConversations();
+      void get().loadConversations({ trailing: true });
     } catch (err) {
       set({ lastError: err instanceof Error ? err.message : String(err) });
     }
@@ -1032,7 +1099,7 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
         undoToastTimer = null;
       }, 10_000);
 
-      void get().loadConversations();
+      void get().loadConversations({ trailing: true });
     } catch (err) {
       set({ lastError: err instanceof Error ? err.message : String(err) });
     }
@@ -1062,7 +1129,7 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
         undoToastTimer = null;
       }, 10_000);
 
-      void get().loadConversations();
+      void get().loadConversations({ trailing: true });
     } catch (err) {
       set({ lastError: err instanceof Error ? err.message : String(err) });
     }
@@ -1083,7 +1150,7 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
         "conversation.undo_delete",
         paramSid ? { session_id: paramSid } : {},
       );
-      await get().loadConversations();
+      await get().loadConversations({ trailing: true });
     } catch (err) {
       set({ lastError: err instanceof Error ? err.message : String(err) });
     }
@@ -1097,34 +1164,43 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
     set({ undoToast: null });
   },
 
-  loadMemory: async () => {
+  loadMemory: async (options) => {
     if (!activeClient?.isConnected) return;
-    set({ memoryLoading: true });
-    try {
-      const res = await activeClient.request("memory.get", {});
-      const days = res.days ?? [];
-      const firstDay = days[0] ?? null;
-      let dailyContent = "";
-      if (firstDay) {
-        const daily = await activeClient.request("memory.get_daily", { date: firstDay });
-        dailyContent = daily.content;
-      }
-      set({
-        memoryLongTerm: res.long_term,
-        memoryDays: days,
-        selectedMemoryDay: firstDay,
-        memoryDailyContent: dailyContent,
-        lastConsolidated: res.last_consolidated ?? null,
-        failedConsolidation: res.failed_consolidation ?? null,
-        memoryLoading: false,
-      });
-      void get().loadEpisodes();
-      void get().loadMemoryFacts();
-      void get().loadMemoryArchive();
-      void get().loadMemoryStatus();
-    } catch {
-      set({ memoryLoading: false });
-    }
+    // Fire companion memory RPCs in parallel immediately (with matching trailing semantics)
+    // so post-mutation refreshes never get dropped while an earlier load is in flight.
+    void get().loadEpisodes(options);
+    void get().loadMemoryFacts(options);
+    void get().loadMemoryArchive(options);
+    void get().loadMemoryStatus(options);
+    return coalesceLoad(
+      "memory.get",
+      async () => {
+        if (!activeClient?.isConnected) return;
+        set({ memoryLoading: true });
+        try {
+          const res = await activeClient.request("memory.get", {});
+          const days = res.days ?? [];
+          const firstDay = days[0] ?? null;
+          let dailyContent = "";
+          if (firstDay) {
+            const daily = await activeClient.request("memory.get_daily", { date: firstDay });
+            dailyContent = daily.content;
+          }
+          set({
+            memoryLongTerm: res.long_term,
+            memoryDays: days,
+            selectedMemoryDay: firstDay,
+            memoryDailyContent: dailyContent,
+            lastConsolidated: res.last_consolidated ?? null,
+            failedConsolidation: res.failed_consolidation ?? null,
+            memoryLoading: false,
+          });
+        } catch {
+          set({ memoryLoading: false });
+        }
+      },
+      options,
+    );
   },
 
   loadDailyMemory: async (day: string) => {
@@ -1138,53 +1214,81 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
     }
   },
 
-  loadEpisodes: async () => {
+  loadEpisodes: async (options) => {
     if (!activeClient?.isConnected) return;
-    try {
-      const res = await activeClient.request("memory.episodes", { limit: 50 });
-      set({ episodes: res.episodes });
-    } catch {
-      // keep existing episodes
-    }
+    return coalesceLoad(
+      "memory.episodes",
+      async () => {
+        if (!activeClient?.isConnected) return;
+        try {
+          const res = await activeClient.request("memory.episodes", { limit: 50 });
+          set({ episodes: res.episodes });
+        } catch {
+          // keep existing episodes
+        }
+      },
+      options,
+    );
   },
 
-  loadMemoryFacts: async () => {
+  loadMemoryFacts: async (options) => {
     if (!activeClient?.isConnected) return;
-    try {
-      const res = await activeClient.request("memory.facts", {});
-      set({
-        memoryFacts: res.sections ?? [],
-        lastConsolidated: res.last_consolidated ?? null,
-        failedConsolidation: res.failed_consolidation ?? null,
-      });
-    } catch {
-      // keep existing
-    }
+    return coalesceLoad(
+      "memory.facts",
+      async () => {
+        if (!activeClient?.isConnected) return;
+        try {
+          const res = await activeClient.request("memory.facts", {});
+          set({
+            memoryFacts: res.sections ?? [],
+            lastConsolidated: res.last_consolidated ?? null,
+            failedConsolidation: res.failed_consolidation ?? null,
+          });
+        } catch {
+          // keep existing
+        }
+      },
+      options,
+    );
   },
 
-  loadMemoryArchive: async () => {
+  loadMemoryArchive: async (options) => {
     if (!activeClient?.isConnected) return;
-    try {
-      const res = await activeClient.request("memory.archive", {});
-      set({
-        memoryArchive: res.entries ?? [],
-        memoryArchiveRaw: res.raw ?? "",
-      });
-    } catch {
-      // keep existing
-    }
+    return coalesceLoad(
+      "memory.archive",
+      async () => {
+        if (!activeClient?.isConnected) return;
+        try {
+          const res = await activeClient.request("memory.archive", {});
+          set({
+            memoryArchive: res.entries ?? [],
+            memoryArchiveRaw: res.raw ?? "",
+          });
+        } catch {
+          // keep existing
+        }
+      },
+      options,
+    );
   },
 
-  loadMemoryStatus: async () => {
+  loadMemoryStatus: async (options) => {
     if (!activeClient?.isConnected) return;
-    try {
-      const res = await activeClient.request("memory.status", {});
-      set({
-        memoryStatus: res,
-      });
-    } catch {
-      // keep existing
-    }
+    return coalesceLoad(
+      "memory.status",
+      async () => {
+        if (!activeClient?.isConnected) return;
+        try {
+          const res = await activeClient.request("memory.status", {});
+          set({
+            memoryStatus: res,
+          });
+        } catch {
+          // keep existing
+        }
+      },
+      options,
+    );
   },
 
   reconsolidate: async (sessionId: string) => {
@@ -1192,10 +1296,7 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
     set((s) => ({ reconsolidating: { ...s.reconsolidating, [sessionId]: true } }));
     try {
       const res = await activeClient.request("memory.reconsolidate", { session_id: sessionId });
-      void get().loadMemoryStatus();
-      void get().loadEpisodes();
-      void get().loadMemoryFacts();
-      void get().loadMemory();
+      void get().loadMemory({ trailing: true });
       return res.ok;
     } catch {
       return false;
@@ -1212,8 +1313,7 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
     if (!activeClient?.isConnected) return false;
     try {
       const res = await activeClient.request("memory.forget", { id, query: query ?? id });
-      void get().loadMemoryFacts();
-      void get().loadMemory();
+      void get().loadMemory({ trailing: true });
       return res.ok ?? true;
     } catch {
       return false;
@@ -1411,7 +1511,8 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
       case "task.progress": {
         const p = event.data;
         const progressStatus: TaskState = p.status ?? "running";
-        const detail = p.summary || (p.tool ? `Step ${p.step}/${p.max_steps}: ${p.tool}` : undefined);
+        const detail =
+          p.summary || (p.tool ? `Step ${p.step}/${p.max_steps}: ${p.tool}` : undefined);
         const nowIso = new Date().toISOString();
         set((state) => {
           const existingIdx = state.tasks.findIndex((t) => t.task_id === p.task_id);
@@ -1537,8 +1638,7 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
           let nextHistory = state.voiceHistoryMessages;
           if (entry.final && trimmedText) {
             const currentCallId = state.activeCallId || undefined;
-            const lastHistory =
-              state.voiceHistoryMessages[state.voiceHistoryMessages.length - 1];
+            const lastHistory = state.voiceHistoryMessages[state.voiceHistoryMessages.length - 1];
             const isDuplicateHistory =
               Boolean(lastHistory) &&
               lastHistory.role === entry.role &&
@@ -1611,19 +1711,11 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
               const eventToolCalls =
                 Array.isArray(d.tool_calls) && d.tool_calls.length > 0
                   ? d.tool_calls.map((tc, tcIdx) =>
-                      mapToolCallRecord(
-                        tc,
-                        `tc-${reqId || "upd"}-${tcIdx}`,
-                        state.settings?.tools,
-                      ),
+                      mapToolCallRecord(tc, `tc-${reqId || "upd"}-${tcIdx}`, state.settings?.tools),
                     )
                   : [];
-              const matched = reqId
-                ? nextMessages.some((m) => m.id === reqId)
-                : false;
-              const hasStreaming = nextMessages.some(
-                (m) => m.role === "assistant" && m.streaming,
-              );
+              const matched = reqId ? nextMessages.some((m) => m.id === reqId) : false;
+              const hasStreaming = nextMessages.some((m) => m.role === "assistant" && m.streaming);
               const lastMsg = nextMessages[nextMessages.length - 1];
               const isDuplicateLastAssistant =
                 Boolean(lastMsg) &&
@@ -1689,7 +1781,7 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
             ),
           };
         });
-        void get().loadConversations();
+        void get().loadConversations({ trailing: true });
         break;
       }
       case "conversation_deleted": {
@@ -1744,7 +1836,11 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
                 client
                   .request("transcripts.get", { session_id: cid })
                   .then((res) =>
-                    mapTranscriptMessages(res.session_id, res.messages ?? [], get().settings?.tools),
+                    mapTranscriptMessages(
+                      res.session_id,
+                      res.messages ?? [],
+                      get().settings?.tools,
+                    ),
                   ),
               )
               .then((loaded) => {
@@ -1788,9 +1884,6 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
         }
         if (targetView === "memory") {
           void get().loadMemory();
-          void get().loadMemoryFacts();
-          void get().loadEpisodes();
-          void get().loadMemoryStatus();
         } else if (targetView === "voice") {
           void get().loadVoiceHistory();
         } else if (targetView === "chat") {
@@ -1807,7 +1900,7 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
       }
       case "conversation_created": {
         const d = event.data;
-        void get().loadConversations();
+        void get().loadConversations({ trailing: true });
         if (d.open_in_ui) {
           sessionEpoch += 1;
           const initialMessages: ChatMessage[] = d.initial_message
@@ -1836,9 +1929,7 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
         break;
       }
       case "memory.updated": {
-        void get().loadMemoryFacts();
-        void get().loadMemory();
-        void get().loadMemoryStatus();
+        void get().loadMemory({ trailing: true });
         break;
       }
       case "error": {

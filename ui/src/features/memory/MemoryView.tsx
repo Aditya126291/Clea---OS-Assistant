@@ -130,10 +130,6 @@ export function MemoryView() {
 
   const loadMemory = useCleaStore((s) => s.loadMemory);
   const loadDailyMemory = useCleaStore((s) => s.loadDailyMemory);
-  const loadEpisodes = useCleaStore((s) => s.loadEpisodes);
-  const loadMemoryFacts = useCleaStore((s) => s.loadMemoryFacts);
-  const loadMemoryArchive = useCleaStore((s) => s.loadMemoryArchive);
-  const loadMemoryStatus = useCleaStore((s) => s.loadMemoryStatus);
   const reconsolidate = useCleaStore((s) => s.reconsolidate);
   const forgetFact = useCleaStore((s) => s.forgetFact);
   const loadTranscripts = useCleaStore((s) => s.loadTranscripts);
@@ -198,26 +194,11 @@ export function MemoryView() {
 
   useEffect(() => {
     void loadMemory();
-    void loadEpisodes();
-    void loadMemoryFacts();
-    void loadMemoryArchive();
-    void loadMemoryStatus();
     void loadTranscripts();
-  }, [
-    loadMemory,
-    loadEpisodes,
-    loadMemoryFacts,
-    loadMemoryArchive,
-    loadMemoryStatus,
-    loadTranscripts,
-  ]);
+  }, [loadMemory, loadTranscripts]);
 
   const handleRefresh = () => {
-    void loadMemory();
-    void loadEpisodes();
-    void loadMemoryFacts();
-    void loadMemoryArchive();
-    void loadMemoryStatus();
+    void loadMemory({ trailing: true });
     void loadTranscripts();
   };
 
@@ -279,10 +260,10 @@ export function MemoryView() {
     }
   };
 
-  // Prepare Durable Facts with fixed sections
+  // Prepare Durable Facts with fixed sections (skip markdown parsing when structured facts exist)
   const structuredSections = useMemo(() => {
-    const rawParsed = parseMemorySections(longTerm);
-    const serverFacts = memoryFacts && memoryFacts.length > 0 ? memoryFacts : rawParsed;
+    const serverFacts =
+      memoryFacts && memoryFacts.length > 0 ? memoryFacts : parseMemorySections(longTerm);
 
     const map = new Map<string, MemoryFactItem[]>();
     for (const sec of FIXED_SECTIONS) {

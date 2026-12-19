@@ -1,4 +1,5 @@
 import { CheckCircle2, Loader2, XCircle } from "lucide-react";
+import { memo, useMemo } from "react";
 import { Badge } from "@/components/ui/badge";
 import { CollapsibleCard } from "@/components/ui/collapsible";
 import type { ToolCallItem } from "@/protocol/types";
@@ -7,7 +8,8 @@ interface ToolCallCardProps {
   call: ToolCallItem;
 }
 
-export function ToolCallCard({ call }: ToolCallCardProps) {
+export const ToolCallCard = memo(function ToolCallCard({ call }: ToolCallCardProps) {
+  const formattedArgs = useMemo(() => JSON.stringify(call.arguments, null, 2), [call.arguments]);
   const statusIcon =
     call.status === "running" ? (
       <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--text-muted)]" aria-hidden="true" />
@@ -54,7 +56,7 @@ export function ToolCallCard({ call }: ToolCallCardProps) {
         <div>
           <div className="mb-1 text-[11px] font-medium text-[var(--text-subtle)]">Arguments</div>
           <pre className="max-h-40 overflow-auto rounded border border-[var(--border)] bg-[var(--surface)] p-2 font-mono text-[11px] text-[var(--text-muted)]">
-            {JSON.stringify(call.arguments, null, 2)}
+            {formattedArgs}
           </pre>
         </div>
         {call.output !== undefined && (
@@ -70,4 +72,4 @@ export function ToolCallCard({ call }: ToolCallCardProps) {
       </div>
     </CollapsibleCard>
   );
-}
+});

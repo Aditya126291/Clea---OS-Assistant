@@ -1,20 +1,78 @@
 import { AudioLines, Loader2, Phone, PhoneOff, Radio } from "lucide-react";
-import { useEffect, useRef } from "react";
+import { memo, useEffect, useRef } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { useCleaStore } from "@/protocol/store";
+import type { VoiceHistoryMessageItem } from "@/protocol/types";
 
 function formatTime(isoStr?: string): string {
   if (!isoStr) return "";
   try {
     const d = new Date(isoStr);
     if (isNaN(d.getTime())) return isoStr;
-    return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+    return d.toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false,
+    });
   } catch {
     return isoStr;
   }
 }
+
+const VoiceHistoryRow = memo(function VoiceHistoryRow({
+  msg,
+  isNewCall,
+}: {
+  msg: VoiceHistoryMessageItem;
+  isNewCall: boolean;
+}) {
+  const isUser = msg.role === "user";
+  return (
+    <div className="space-y-2">
+      {isNewCall && (
+        <div className="my-4 flex items-center gap-3">
+          <div className="h-px flex-1 bg-[var(--border)]" />
+          <span className="text-[11px] font-medium text-[var(--text-subtle)] uppercase tracking-wider">
+            Voice Call {msg.call_id ? `· ${msg.call_id.slice(0, 8)}` : ""}{" "}
+            {msg.timestamp ? `(${formatTime(msg.timestamp)})` : ""}
+          </span>
+          <div className="h-px flex-1 bg-[var(--border)]" />
+        </div>
+      )}
+
+      <Card
+        className={`border ${
+          isUser
+            ? "border-[var(--border-strong)] bg-[var(--bg-subtle)] ml-8"
+            : "border-[var(--border)] bg-[var(--surface)] mr-8"
+        }`}
+      >
+        <CardContent className="p-3">
+          <div className="flex items-center justify-between gap-2 mb-1">
+            <span
+              className={`text-xs font-semibold ${
+                isUser ? "text-[var(--text)]" : "text-[var(--text-muted)]"
+              }`}
+            >
+              {isUser ? "You" : "Clea"}
+            </span>
+            {msg.timestamp && (
+              <span className="text-[10px] text-[var(--text-subtle)]">
+                {formatTime(msg.timestamp)}
+              </span>
+            )}
+          </div>
+          <p className="text-xs text-[var(--text)] whitespace-pre-wrap leading-relaxed">
+            {msg.text}
+          </p>
+        </CardContent>
+      </Card>
+    </div>
+  );
+});
 
 export function VoiceView() {
   const callState = useCleaStore((s) => s.callState);
@@ -82,7 +140,8 @@ export function VoiceView() {
               </Badge>
             </div>
             <p className="text-xs text-[var(--text-muted)] mt-0.5">
-              Single continuous ambient voice stream. Spoken turns stay here and do not clutter sidebar History.
+              Single continuous ambient voice stream. Spoken turns stay here and do not clutter
+              sidebar History.
             </p>
           </div>
         </div>
@@ -135,7 +194,8 @@ export function VoiceView() {
             </div>
             <p className="text-sm font-medium text-[var(--text)]">No voice companion turns yet</p>
             <p className="text-xs text-[var(--text-muted)] max-w-sm mt-1">
-              Start a voice call to chat naturally. Your turns will append chronologically to this single stream.
+              Start a voice call to chat naturally. Your turns will append chronologically to this
+              single stream.
             </p>
             <Button
               size="sm"
@@ -151,50 +211,13 @@ export function VoiceView() {
           <div className="space-y-3 max-w-3xl mx-auto">
             {voiceHistoryMessages.map((msg, idx) => {
               const prevMsg = idx > 0 ? voiceHistoryMessages[idx - 1] : null;
-              const isNewCall = !prevMsg || (msg.call_id && msg.call_id !== prevMsg.call_id);
-              const isUser = msg.role === "user";
-
+              const isNewCall = !prevMsg || Boolean(msg.call_id && msg.call_id !== prevMsg.call_id);
               return (
-                <div key={`vc-msg-${idx}-${msg.timestamp}`} className="space-y-2">
-                  {isNewCall && (
-                    <div className="my-4 flex items-center gap-3">
-                      <div className="h-px flex-1 bg-[var(--border)]" />
-                      <span className="text-[11px] font-medium text-[var(--text-subtle)] uppercase tracking-wider">
-                        Voice Call {msg.call_id ? `· ${msg.call_id.slice(0, 8)}` : ""}{" "}
-                        {msg.timestamp ? `(${formatTime(msg.timestamp)})` : ""}
-                      </span>
-                      <div className="h-px flex-1 bg-[var(--border)]" />
-                    </div>
-                  )}
-
-                  <Card
-                    className={`border ${
-                      isUser
-                        ? "border-[var(--border-strong)] bg-[var(--bg-subtle)] ml-8"
-                        : "border-[var(--border)] bg-[var(--surface)] mr-8"
-                    }`}
-                  >
-                    <CardContent className="p-3">
-                      <div className="flex items-center justify-between gap-2 mb-1">
-                        <span
-                          className={`text-xs font-semibold ${
-                            isUser ? "text-[var(--text)]" : "text-[var(--text-muted)]"
-                          }`}
-                        >
-                          {isUser ? "You" : "Clea"}
-                        </span>
-                        {msg.timestamp && (
-                          <span className="text-[10px] text-[var(--text-subtle)]">
-                            {formatTime(msg.timestamp)}
-                          </span>
-                        )}
-                      </div>
-                      <p className="text-xs text-[var(--text)] whitespace-pre-wrap leading-relaxed">
-                        {msg.text}
-                      </p>
-                    </CardContent>
-                  </Card>
-                </div>
+                <VoiceHistoryRow
+                  key={`vc-msg-${idx}-${msg.timestamp}`}
+                  msg={msg}
+                  isNewCall={isNewCall}
+                />
               );
             })}
             <div ref={bottomRef} />
