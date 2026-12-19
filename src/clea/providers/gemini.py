@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -31,15 +32,25 @@ def _to_gemini_tools(tools: list[ToolDefinition]) -> list[dict[str, Any]]:
     ]
 
 
-def _to_gemini_steps(messages: list[Message]) -> list[dict[str, Any]]:
-    import base64
+def _encode_message_image_base64(msg: Message, image_bytes: bytes) -> str:
+    """Base64-encode a message image once per Message instance without global memory retention."""
+    cached = getattr(msg, "_image_b64_cache", None)
+    img_id = id(image_bytes)
+    if cached is not None and cached[0] == img_id:
+        return cached[1]
+    encoded = base64.b64encode(image_bytes).decode("ascii")
+    msg._image_b64_cache = (img_id, encoded)
+    return encoded
 
+
+def _to_gemini_steps(messages: list[Message]) -> list[dict[str, Any]]:
     steps: list[dict[str, Any]] = []
     for msg in messages:
         if msg.role == "user":
             user_content: list[dict[str, Any]] = [{"type": "text", "text": msg.content}]
-            if getattr(msg, "image_bytes", None):
-                b64 = base64.b64encode(msg.image_bytes).decode("ascii")
+            img_bytes = getattr(msg, "image_bytes", None)
+            if img_bytes:
+                b64 = _encode_message_image_base64(msg, img_bytes)
                 user_content.append(
                     {
                         "type": "image",
@@ -78,8 +89,9 @@ def _to_gemini_steps(messages: list[Message]) -> list[dict[str, Any]]:
                     }
                 )
         elif msg.role == "tool":
-            if getattr(msg, "image_bytes", None):
-                b64 = base64.b64encode(msg.image_bytes).decode("ascii")
+            img_bytes = getattr(msg, "image_bytes", None)
+            if img_bytes:
+                b64 = _encode_message_image_base64(msg, img_bytes)
                 steps.append(
                     {
                         "type": "function_result",
@@ -198,6 +210,19 @@ class GeminiProvider(LLMProvider):
         self.max_retries = max_retries
         self.last_response_headers: dict[str, str] = {}
         self._client = genai.Client(api_key=resolved_key)
+        self._tools_cache_key: tuple[tuple[str, str, int], ...] | None = None
+        self._tools_cache_refs: tuple[ToolDefinition, ...] | None = None
+        self._tools_cache_value: list[dict[str, Any]] | None = None
+
+    def _get_gemini_tools_cached(self, tools: list[ToolDefinition]) -> list[dict[str, Any]]:
+        key = tuple((t.name, t.description, id(t.input_schema)) for t in tools)
+        if self._tools_cache_key == key and self._tools_cache_value is not None:
+            return self._tools_cache_value
+        converted = _to_gemini_tools(tools)
+        self._tools_cache_key = key
+        self._tools_cache_refs = tuple(tools)
+        self._tools_cache_value = converted
+        return converted
 
     async def stream_turn(
         self,
@@ -216,7 +241,7 @@ class GeminiProvider(LLMProvider):
             "store": False,
         }
         if tools:
-            kwargs["tools"] = _to_gemini_tools(tools)
+            kwargs["tools"] = self._get_gemini_tools_cached(tools)
         if response_format:
             kwargs["response_format"] = response_format
 
@@ -294,9 +319,10 @@ class GeminiProvider(LLMProvider):
                         exc or "timeout",
                         now_iso,
                     )
-                    if isinstance(
-                        exc, TimeoutError | asyncio.TimeoutError
-                    ) and not str(exc).strip():
+                    if (
+                        isinstance(exc, TimeoutError | asyncio.TimeoutError)
+                        and not str(exc).strip()
+                    ):
                         raise TimeoutError(
                             f"Gemini stream timed out waiting for first event after "
                             f"{self.first_event_timeout_s:.1f}s."
