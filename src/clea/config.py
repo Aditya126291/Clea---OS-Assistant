@@ -58,6 +58,7 @@ class PlannerBackendConfig:
     api_key: str | None = None
     reasoning_effort: str | None = None
     timeout_s: float = DEFAULT_OPENAI_COMPAT_TIMEOUT_S
+    explicit_timeout_s: float | None = None
     temperature: float | None = None
 
 
@@ -72,6 +73,7 @@ class ConsolidationBackendConfig:
     api_key: str | None = None
     reasoning_effort: str | None = None
     timeout_s: float = DEFAULT_OPENAI_COMPAT_TIMEOUT_S
+    explicit_timeout_s: float | None = None
     temperature: float | None = None
 
 
@@ -172,11 +174,14 @@ def load_consolidation_config() -> ConsolidationBackendConfig:
     elif raw_base_url:
         provider = "openai_compat"
 
+    explicit_timeout = _parse_optional_float("CLEA_CONSOLIDATION_TIMEOUT_S")
+    if explicit_timeout is None:
+        explicit_timeout = _parse_optional_float("CLEA_CONSOLIDATION_TIMEOUT_SECONDS")
+    planner_timeout = _parse_optional_float("CLEA_PLANNER_TIMEOUT_S")
     timeout_s = (
-        _parse_optional_float("CLEA_CONSOLIDATION_TIMEOUT_S")
-        or _parse_optional_float("CLEA_CONSOLIDATION_TIMEOUT_SECONDS")
-        or _parse_optional_float("CLEA_PLANNER_TIMEOUT_S")
-        or DEFAULT_OPENAI_COMPAT_TIMEOUT_S
+        explicit_timeout
+        if explicit_timeout is not None
+        else (planner_timeout if planner_timeout is not None else DEFAULT_OPENAI_COMPAT_TIMEOUT_S)
     )
     temperature = _parse_optional_float("CLEA_CONSOLIDATION_TEMPERATURE")
 
@@ -188,6 +193,7 @@ def load_consolidation_config() -> ConsolidationBackendConfig:
         api_key=raw_api_key,
         reasoning_effort=raw_effort,
         timeout_s=max(1.0, timeout_s),
+        explicit_timeout_s=max(1.0, explicit_timeout) if explicit_timeout is not None else None,
         temperature=temperature,
     )
 
@@ -270,6 +276,15 @@ def resolve_consolidation_provider(
         if temperature is None and is_localhost_url(base_url) and (not effort or effort == "none"):
             temperature = 0.1
         effective_key = (api_key or "").strip()
+        effective_timeout = (
+            cfg.explicit_timeout_s
+            if cfg.explicit_timeout_s is not None
+            else (
+                planner_provider.timeout_s
+                if same_planner_endpoint and isinstance(planner_provider, OpenAICompatProvider)
+                else cfg.timeout_s
+            )
+        )
         if (
             same_planner_endpoint
             and isinstance(planner_provider, OpenAICompatProvider)
@@ -277,6 +292,7 @@ def resolve_consolidation_provider(
             and planner_provider.api_key == effective_key
             and planner_provider.reasoning_effort == effort
             and planner_provider.temperature == temperature
+            and planner_provider.timeout_s == effective_timeout
         ):
             return planner_provider
         return OpenAICompatProvider(
@@ -284,7 +300,7 @@ def resolve_consolidation_provider(
             model=model,
             api_key=api_key,
             reasoning_effort=effort,
-            timeout_s=cfg.timeout_s,
+            timeout_s=effective_timeout,
             temperature=temperature,
             transport=(
                 planner_provider._transport
@@ -308,30 +324,89 @@ def resolve_consolidation_provider(
 
     if cfg.use_planner:
         resolved_planner = planner_provider or build_planner_provider()
+        if isinstance(resolved_planner, OpenAICompatProvider):
+            target_base_url = (cfg.base_url or resolved_planner.base_url).rstrip("/")
+            same_endpoint = target_base_url == resolved_planner.base_url.rstrip("/")
+            target_model = cfg.model or resolved_planner.model
+            target_api_key = (
+                cfg.api_key
+                if cfg.api_key is not None
+                else (
+                    resolved_planner.api_key
+                    if same_endpoint
+                    else ("ollama" if is_localhost_url(target_base_url) else None)
+                )
+            )
+            effective_key = (target_api_key or "").strip()
+            target_effort = (
+                cfg.reasoning_effort
+                if cfg.reasoning_effort is not None
+                else resolved_planner.reasoning_effort
+            )
+            target_temp = (
+                cfg.temperature if cfg.temperature is not None else resolved_planner.temperature
+            )
+            target_timeout = (
+                cfg.explicit_timeout_s
+                if cfg.explicit_timeout_s is not None
+                else resolved_planner.timeout_s
+            )
+            if (
+                same_endpoint
+                and resolved_planner.model == target_model
+                and resolved_planner.api_key == effective_key
+                and resolved_planner.reasoning_effort == target_effort
+                and resolved_planner.temperature == target_temp
+                and resolved_planner.timeout_s == target_timeout
+            ):
+                return resolved_planner
+            return OpenAICompatProvider(
+                base_url=target_base_url,
+                model=target_model,
+                api_key=target_api_key,
+                reasoning_effort=target_effort,
+                timeout_s=target_timeout,
+                temperature=target_temp,
+                compact_tool_schemas=(
+                    resolved_planner.compact_tool_schemas if same_endpoint else None
+                ),
+                transport=resolved_planner._transport if same_endpoint else None,
+                client=resolved_planner._injected_client if same_endpoint else None,
+            )
         if cfg.model is None or resolved_planner.model_name == cfg.model:
             return resolved_planner
-        if isinstance(resolved_planner, OpenAICompatProvider):
-            return OpenAICompatProvider(
-                base_url=cfg.base_url or resolved_planner.base_url,
-                model=cfg.model,
-                api_key=cfg.api_key or resolved_planner.api_key,
-                reasoning_effort=cfg.reasoning_effort or resolved_planner.reasoning_effort,
-                timeout_s=cfg.timeout_s,
-                transport=resolved_planner._transport,
-                client=resolved_planner._injected_client,
-            )
         return GeminiProvider(model=cfg.model)
 
     if cfg.model is not None:
         if isinstance(default_provider, OpenAICompatProvider):
-            if default_provider.model == cfg.model:
+            target_effort = (
+                cfg.reasoning_effort
+                if cfg.reasoning_effort is not None
+                else default_provider.reasoning_effort
+            )
+            target_temp = (
+                cfg.temperature if cfg.temperature is not None else default_provider.temperature
+            )
+            target_timeout = (
+                cfg.explicit_timeout_s
+                if cfg.explicit_timeout_s is not None
+                else default_provider.timeout_s
+            )
+            if (
+                default_provider.model == cfg.model
+                and default_provider.reasoning_effort == target_effort
+                and default_provider.temperature == target_temp
+                and default_provider.timeout_s == target_timeout
+            ):
                 return default_provider
             return OpenAICompatProvider(
                 base_url=default_provider.base_url,
                 model=cfg.model,
                 api_key=default_provider.api_key,
-                reasoning_effort=cfg.reasoning_effort or default_provider.reasoning_effort,
-                timeout_s=cfg.timeout_s,
+                reasoning_effort=target_effort,
+                timeout_s=target_timeout,
+                temperature=target_temp,
+                compact_tool_schemas=default_provider.compact_tool_schemas,
                 transport=default_provider._transport,
                 client=default_provider._injected_client,
             )

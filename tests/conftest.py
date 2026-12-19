@@ -50,9 +50,11 @@ def _sandbox_clea_environment(
         "CLEA_CONSOLIDATION_MODEL",
         "CLEA_CONSOLIDATION_REASONING_EFFORT",
         "CLEA_CONSOLIDATION_TIMEOUT_S",
+        "CLEA_CONSOLIDATION_TIMEOUT_SECONDS",
         "CLEA_CONSOLIDATION_TEMPERATURE",
         "CLEA_GEMINI_FIRST_EVENT_TIMEOUT_S",
         "CLEA_FIRST_EVENT_TIMEOUT",
+        "CLEA_STREAM_EVENT_TIMEOUT",
     ):
         monkeypatch.delenv(_planner_var, raising=False)
     # Never auto-attach to the user's live Chrome during pytest runs.

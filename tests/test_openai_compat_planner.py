@@ -1276,3 +1276,850 @@ def test_build_daemon_scales_memory_llm_timeouts_for_openai_compat(
     assert daemon.agent.working_memory.llm_timeout_seconds >= 50.0
     assert daemon.agent.fact_reconciler is not None
     assert daemon.agent.fact_reconciler.llm_timeout_seconds >= 50.0
+
+
+# ---------------------------------------------------------------------------
+# 7. Anti-loop hardening: alternating ui_act <-> ui_snapshot, ok=True unchanged
+#    cycles, failing read-only tools, compact history folding, config overrides,
+#    and FactBankReconciler structured-output schema
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_task_planner_blocks_alternating_noop_ui_act_and_ui_snapshot_loop(
+    tmp_path: Path,
+) -> None:
+    """Read-only ui_snapshot MUST NOT reset consecutive_noops on ui_act(view_changed=False)."""
+    turn = 0
+    act_calls = 0
+    seen_snap2: dict[str, Any] = {}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal turn
+        turn += 1
+        body = json.loads(request.content.decode("utf-8"))
+        if turn == 4:
+            tool_msgs = [m for m in body["messages"] if m["role"] == "tool"]
+            seen_snap2.update(json.loads(tool_msgs[-1]["content"]))
+        # Alternating: ui_snapshot -> ui_act(o2) -> ui_snapshot -> ui_act(o2) -> ...
+        is_snap = turn % 2 == 1
+        call_name = "ui_snapshot" if is_snap else "ui_act"
+        call_args = {"app_name": "Spotify"} if is_snap else {"ref": "o2", "action": "click"}
+        return _json_response(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": f"alt_{turn}",
+                                    "type": "function",
+                                    "function": {
+                                        "name": call_name,
+                                        "arguments": json.dumps(call_args),
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ]
+            }
+        )
+
+    provider = OpenAICompatProvider(
+        base_url="http://127.0.0.1:11434/v1",
+        model="qwen3.5:4b",
+        transport=httpx.MockTransport(_handler),
+    )
+    registry = ToolRegistry(audit_logger=AuditLogger(log_path=tmp_path / "audit.jsonl"))
+    registry.register(
+        name="ui_snapshot",
+        description="Snapshot UI",
+        handler=lambda **_kw: {
+            "ok": True,
+            "source": "uia_com",
+            "app": "Spotify",
+            "window_title": "Spotify",
+            "elements": [
+                {"ref": "o1", "role": "ocr_text", "name": "Home"},
+                {"ref": "o2", "role": "ocr_text", "name": "Daily Mix 1"},
+            ],
+        },
+    )
+
+    def _noop_act(**kw: Any) -> dict[str, Any]:
+        nonlocal act_calls
+        act_calls += 1
+        return {
+            "ok": True,
+            "ref": kw["ref"],
+            "name": "Daily Mix 1",
+            "view_changed": False,
+            "goal_verified": False,
+            "verification_scope": "in_app_view",
+        }
+
+    registry.register(
+        name="ui_act",
+        description="Act on ref",
+        risk_level=RiskLevel.REVERSIBLE,
+        auto_approve=True,
+        handler=_noop_act,
+    )
+
+    planner = TaskPlanner(
+        registry=registry, provider=provider, max_steps=12, max_consecutive_noops=2
+    )
+    res = await planner.run_task("Play Daily Mix 1 in Spotify")
+
+    assert res.ok is False
+    assert res.goal_verified is False
+    assert res.abort_reason == "consecutive_noop_loop"
+    assert act_calls == 2
+    assert res.steps_taken == 4  # snap -> act -> snap -> act (aborted, never spun to 12!)
+    assert seen_snap2.get("ui_state_unchanged_after_action") is True
+    assert seen_snap2.get("escalation_required") == "locate_visual_target"
+
+
+@pytest.mark.asyncio
+async def test_task_planner_detects_ok_true_ui_act_plus_unchanged_ui_snapshot_cycle(
+    tmp_path: Path,
+) -> None:
+    """Even if ui_act returns ok=True without view_changed=False, repeating it on an
+    unchanged ui_snapshot injects escalation guidance and aborts cleanly instead of spinning."""
+    turn = 0
+    seen_snap2: dict[str, Any] = {}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal turn
+        turn += 1
+        body = json.loads(request.content.decode("utf-8"))
+        if turn == 4:
+            tool_msgs = [m for m in body["messages"] if m["role"] == "tool"]
+            seen_snap2.update(json.loads(tool_msgs[-1]["content"]))
+        is_snap = turn % 2 == 1
+        return _json_response(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": f"cyc_{turn}",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "ui_snapshot" if is_snap else "ui_act",
+                                        "arguments": json.dumps(
+                                            {"app_name": "Spotify"}
+                                            if is_snap
+                                            else {"ref": "o2", "action": "click"}
+                                        ),
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ]
+            }
+        )
+
+    provider = OpenAICompatProvider(
+        base_url="http://127.0.0.1:11434/v1",
+        model="qwen3.5:4b",
+        transport=httpx.MockTransport(_handler),
+    )
+    registry = ToolRegistry(audit_logger=AuditLogger(log_path=tmp_path / "audit.jsonl"))
+    registry.register(
+        name="ui_snapshot",
+        description="Snapshot UI",
+        handler=lambda **_kw: {
+            "ok": True,
+            "source": "uia_com",
+            "app": "Spotify",
+            "window_title": "Spotify",
+            "elements": [{"ref": "o2", "role": "ocr_text", "name": "Daily Mix 1"}],
+        },
+    )
+    registry.register(
+        name="ui_act",
+        description="Act on ref",
+        risk_level=RiskLevel.REVERSIBLE,
+        auto_approve=True,
+        # Returns ok=True with view_changed=True (e.g. hover highlight) yet snapshot never changes
+        handler=lambda **kw: {
+            "ok": True,
+            "ref": kw["ref"],
+            "status": "clicked",
+            "view_changed": True,
+            "goal_verified": True,
+        },
+    )
+
+    planner = TaskPlanner(
+        registry=registry, provider=provider, max_steps=12, max_consecutive_noops=2
+    )
+    res = await planner.run_task("Play Daily Mix 1 in Spotify")
+
+    assert res.ok is False
+    assert res.goal_verified is False
+    assert res.abort_reason == "consecutive_noop_loop"
+    assert res.steps_taken <= 5
+    assert seen_snap2.get("ui_state_unchanged_after_action") is True
+    assert seen_snap2.get("escalation_required") == "locate_visual_target"
+
+
+@pytest.mark.asyncio
+async def test_task_planner_aborts_failing_readonly_tools_in_at_most_3_steps(
+    tmp_path: Path,
+) -> None:
+    """Failing read-only tools (e.g. ui_snapshot on uninstalled app) must count toward no-ops."""
+    turn = 0
+
+    def _handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal turn
+        turn += 1
+        if turn == 1:
+            call_name = "open_or_focus_app"
+            call_args = {"app_name": "Blender"}
+        else:
+            # Mix case ("blender" vs "Blender") to also verify case-insensitive target keys
+            call_name = "ui_snapshot"
+            call_args = {"app_name": "blender" if turn % 2 == 0 else "Blender"}
+        return _json_response(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": f"fail_{turn}",
+                                    "type": "function",
+                                    "function": {
+                                        "name": call_name,
+                                        "arguments": json.dumps(call_args),
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ]
+            }
+        )
+
+    provider = OpenAICompatProvider(
+        base_url="http://127.0.0.1:11434/v1",
+        model="qwen3.5:4b",
+        transport=httpx.MockTransport(_handler),
+    )
+    registry = ToolRegistry(audit_logger=AuditLogger(log_path=tmp_path / "audit.jsonl"))
+    registry.register(
+        name="open_or_focus_app",
+        description="Open app",
+        risk_level=RiskLevel.REVERSIBLE,
+        auto_approve=True,
+        handler=lambda app_name="": {
+            "ok": False,
+            "error": f"Application '{app_name}' is not installed.",
+            "goal_verified": False,
+        },
+    )
+    registry.register(
+        name="ui_snapshot",
+        description="Snapshot UI",
+        handler=lambda app_name="": {
+            "ok": False,
+            "error": f"Target window '{app_name}' not found.",
+            "goal_verified": False,
+        },
+    )
+
+    planner = TaskPlanner(
+        registry=registry, provider=provider, max_steps=12, max_consecutive_noops=2
+    )
+    res = await planner.run_task("Open Blender")
+
+    assert res.ok is False
+    assert res.goal_verified is False
+    assert res.status == "failed"
+    assert res.abort_reason == "consecutive_noop_loop"
+    assert res.steps_taken <= 3
+
+
+@pytest.mark.asyncio
+async def test_task_planner_compact_history_folds_old_turns_and_strips_snapshot_coords(
+    tmp_path: Path,
+) -> None:
+    """Long 10-step runs on localhost compact providers stay bounded with valid turn pairing."""
+    captured_payloads: list[dict[str, Any]] = []
+    turn = 0
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal turn
+        turn += 1
+        body = json.loads(request.content.decode("utf-8"))
+        captured_payloads.append(body)
+
+        # Verify strict OpenAI message invariants on EVERY turn:
+        # 1. No consecutive user messages
+        roles = [m["role"] for m in body["messages"]]
+        for prev_r, cur_r in zip(roles, roles[1:], strict=False):
+            assert not (prev_r == "user" and cur_r == "user")
+        # 2. Every tool message references an existing preceding assistant tool_call_id
+        seen_call_ids: set[str] = set()
+        for msg in body["messages"]:
+            if msg["role"] == "assistant" and msg.get("tool_calls"):
+                for tc in msg["tool_calls"]:
+                    seen_call_ids.add(tc["id"])
+            elif msg["role"] == "tool":
+                assert msg["tool_call_id"] in seen_call_ids
+
+        if turn == 1:
+            call = ("open_url", {"url": "https://app.example.com/step/1"})
+        elif turn in {2, 4, 6, 8}:
+            call = ("ui_snapshot", {})
+        elif turn in {3, 5, 7, 9}:
+            call = ("ui_act", {"ref": "b1", "action": "click"})
+        elif turn == 10:
+            call = ("control_media_volume", {"action": "set_volume", "level": 35})
+        else:
+            return _json_response(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "Completed all 4 stages and set volume to 35%.",
+                            }
+                        }
+                    ]
+                }
+            )
+        return _json_response(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": f"Step {turn} verbose narration that should be trimmed.",
+                            "tool_calls": [
+                                {
+                                    "id": f"step_{turn}",
+                                    "type": "function",
+                                    "function": {
+                                        "name": call[0],
+                                        "arguments": json.dumps(call[1]),
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ]
+            }
+        )
+
+    provider = OpenAICompatProvider(
+        base_url="http://127.0.0.1:11434/v1",
+        model="qwen3.5:4b",
+        transport=httpx.MockTransport(_handler),
+    )
+    registry = ToolRegistry(audit_logger=AuditLogger(log_path=tmp_path / "audit.jsonl"))
+    stage = {"n": 1}
+    registry.register(
+        name="open_url",
+        description="Open URL",
+        risk_level=RiskLevel.REVERSIBLE,
+        auto_approve=True,
+        handler=lambda url="": {
+            "ok": True,
+            "status": "opened",
+            "url": url,
+            "goal_verified": True,
+            "details": "Verbose navigation log " * 25,
+        },
+    )
+    registry.register(
+        name="ui_snapshot",
+        description="Snapshot UI",
+        handler=lambda **_kw: {
+            "ok": True,
+            "source": "cdp",
+            "window_title": f"Step {stage['n']}",
+            "elements": [
+                {
+                    "ref": "b1",
+                    "role": "button",
+                    "name": f"Next from step {stage['n']}",
+                    "bounds": {"x": 100, "y": 200, "w": 80, "h": 30},
+                    "center": {"cx": 140, "cy": 215},
+                    "enabled": True,
+                }
+            ],
+            "elements_by_ref": {"b1": {"ref": "b1", "bounds": {"x": 100, "y": 200}}},
+        },
+    )
+    registry.register(
+        name="ui_act",
+        description="Act on ref",
+        risk_level=RiskLevel.REVERSIBLE,
+        auto_approve=True,
+        handler=lambda **kw: (
+            stage.__setitem__("n", stage["n"] + 1)
+            or {
+                "ok": True,
+                "ref": kw["ref"],
+                "view_changed": True,
+                "goal_verified": True,
+                "details": "Verbose DOM delta telemetry " * 25,
+            }
+        ),
+    )
+    registry.register(
+        name="control_media_volume",
+        description="Control volume",
+        risk_level=RiskLevel.REVERSIBLE,
+        auto_approve=True,
+        handler=lambda **kw: {
+            "ok": True,
+            "level": kw.get("level"),
+            "goal_verified": True,
+            "details": "Verbose audio session log " * 20,
+        },
+    )
+
+    planner = TaskPlanner(registry=registry, provider=provider, max_steps=12)
+    res = await planner.run_task("Complete the 4-step wizard and set volume to 35%")
+
+    assert res.ok is True
+    assert res.goal_verified is True
+    assert res.steps_taken == 10
+
+    # Verify coordinate bloat was stripped from ui_snapshot messages
+    turn3_tool = [m for m in captured_payloads[2]["messages"] if m["role"] == "tool"][-1]
+    snap_json = json.loads(turn3_tool["content"])
+    assert "elements_by_ref" not in snap_json
+    assert "bounds" not in snap_json["elements"][0]
+    assert "center" not in snap_json["elements"][0]
+
+    # Verify oldest turns folded cleanly onto messages[0] and history stays bounded
+    final_msgs = captured_payloads[-1]["messages"]
+    user_msg = next(m for m in final_msgs if m["role"] == "user")
+    assert "[Completed earlier steps]" in user_msg["content"]
+    assert "open_url(" in user_msg["content"]
+    # Final turn history (excl. system prompt) should remain tightly bounded (<= 4 recent turns)
+    assistant_turns_in_final = [m for m in final_msgs if m["role"] == "assistant"]
+    assert len(assistant_turns_in_final) <= 5
+    final_history_chars = len(json.dumps(final_msgs[1:]))
+    assert final_history_chars < 2200
+
+
+def test_resolve_consolidation_provider_respects_overrides_and_preserves_temperature(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    planner_provider = OpenAICompatProvider(
+        base_url="http://127.0.0.1:11434/v1",
+        model="qwen3.5:4b",
+        reasoning_effort="none",
+        temperature=0.1,
+        timeout_s=45.0,
+    )
+
+    # 1. CLEA_CONSOLIDATION_USE_PLANNER=1 with explicit overrides on SAME model must NOT ignore them
+    monkeypatch.setenv("CLEA_CONSOLIDATION_USE_PLANNER", "1")
+    monkeypatch.setenv("CLEA_CONSOLIDATION_REASONING_EFFORT", "low")
+    monkeypatch.setenv("CLEA_CONSOLIDATION_TEMPERATURE", "0.25")
+    monkeypatch.setenv("CLEA_CONSOLIDATION_TIMEOUT_S", "60")
+    resolved_same_model = resolve_consolidation_provider(
+        default_provider=_DummyProvider(),
+        planner_provider=planner_provider,
+    )
+    assert isinstance(resolved_same_model, OpenAICompatProvider)
+    assert resolved_same_model is not planner_provider
+    assert resolved_same_model.model == "qwen3.5:4b"
+    assert resolved_same_model.reasoning_effort == "low"
+    assert resolved_same_model.temperature == 0.25
+    assert resolved_same_model.timeout_s == 60.0
+
+    # 2. CLEA_CONSOLIDATION_USE_PLANNER=1 with different model preserves planner temperature
+    monkeypatch.delenv("CLEA_CONSOLIDATION_REASONING_EFFORT", raising=False)
+    monkeypatch.delenv("CLEA_CONSOLIDATION_TEMPERATURE", raising=False)
+    monkeypatch.delenv("CLEA_CONSOLIDATION_TIMEOUT_S", raising=False)
+    monkeypatch.setenv("CLEA_CONSOLIDATION_MODEL", "qwen3.5:9b")
+    resolved_diff_model = resolve_consolidation_provider(
+        default_provider=_DummyProvider(),
+        planner_provider=planner_provider,
+    )
+    assert isinstance(resolved_diff_model, OpenAICompatProvider)
+    assert resolved_diff_model.model == "qwen3.5:9b"
+    assert resolved_diff_model.temperature == 0.1
+    assert resolved_diff_model.reasoning_effort == "none"
+    assert resolved_diff_model.timeout_s == 45.0
+
+    # 3. cfg.model override on default OpenAICompatProvider preserves temperature & honors timeout
+    monkeypatch.delenv("CLEA_CONSOLIDATION_USE_PLANNER", raising=False)
+    monkeypatch.setenv("CLEA_CONSOLIDATION_MODEL", "qwen3.5:9b")
+    monkeypatch.setenv("CLEA_CONSOLIDATION_TIMEOUT_SECONDS", "55")
+    resolved_default_override = resolve_consolidation_provider(
+        default_provider=planner_provider,
+    )
+    assert isinstance(resolved_default_override, OpenAICompatProvider)
+    assert resolved_default_override.model == "qwen3.5:9b"
+    assert resolved_default_override.temperature == 0.1
+    assert resolved_default_override.timeout_s == 55.0
+
+
+@pytest.mark.asyncio
+async def test_fact_bank_reconciler_schema_requires_fact_fields_and_filters_secrets(
+    tmp_path: Path,
+) -> None:
+    from clea.memory.facts import FactBankReconciler
+
+    captured_schemas: list[dict[str, Any]] = []
+    call_num = 0
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_num
+        call_num += 1
+        body = json.loads(request.content.decode("utf-8"))
+        captured_schemas.append(body["response_format"]["json_schema"]["schema"])
+        if call_num == 1:
+            content = json.dumps(
+                {
+                    "decisions": [
+                        {
+                            "operation": "ADD",
+                            "category": "preference",
+                            "fact_key": "python_editor",
+                            "fact_text": "User prefers VS Code for Python.",
+                            "reason": "Explicitly stated",
+                        }
+                    ]
+                }
+            )
+        else:
+            # Extract existing id from prompt
+            user_prompt = body["messages"][-1]["content"]
+            import re
+
+            m = re.search(r"id=(pref-[a-f0-9]+)", user_prompt)
+            target_id = m.group(1) if m else None
+            content = json.dumps(
+                {
+                    "decisions": [
+                        {
+                            "operation": "UPDATE",
+                            "category": "preference",
+                            "fact_key": "python_editor",
+                            "fact_text": "User switched to Neovim for Python.",
+                            "target_fact_id": target_id,
+                            "reason": "Updated editor preference",
+                        }
+                    ]
+                }
+            )
+        return _json_response({"choices": [{"message": {"role": "assistant", "content": content}}]})
+
+    provider = OpenAICompatProvider(
+        base_url="http://127.0.0.1:11434/v1",
+        model="qwen3.5:4b",
+        reasoning_effort="none",
+        transport=httpx.MockTransport(_handler),
+    )
+    mem = MemoryStore(base_dir=tmp_path / "clea_mem")
+    mem.ensure_initialized()
+    reconciler = FactBankReconciler(db=mem.memory_db, provider=provider)
+
+    r_add = await reconciler.reconcile_text("Remember that I prefer VS Code for Python.")
+    assert r_add.used_llm is True
+    assert len(r_add.added_ids) == 1
+
+    r_upd = await reconciler.reconcile_text("Actually I switched to Neovim for Python.")
+    assert r_upd.used_llm is True
+    assert len(r_upd.updated_ids) == 1
+    assert len(r_upd.superseded_ids) == 1
+
+    # Explicit secret command must be filtered BEFORE hitting the LLM
+    calls_before_secret = call_num
+    r_sec = await reconciler.reconcile_text(
+        "Remember that my OpenAI API key is sk-proj-supersecretkey1234567890abcdef."
+    )
+    assert call_num == calls_before_secret
+    assert r_sec.added_ids == []
+    assert r_sec.deleted_ids == []
+
+    # Verify required fields on ReconciliationDecision schema sent to provider
+    item_schema = captured_schemas[0]["properties"]["decisions"]["items"]
+    for req_field in ("operation", "category", "fact_key", "fact_text"):
+        assert req_field in item_schema["required"]
+
+    active = mem.memory_db.list_facts(status="active")
+    assert len(active) == 1
+    assert "Neovim" in active[0].fact_text
+
+
+def test_fact_bank_reconciler_inherits_openai_compat_cold_load_timeout(tmp_path: Path) -> None:
+    from clea.memory.facts import FactBankReconciler
+
+    mem = MemoryStore(base_dir=tmp_path / "clea_timeout_mem")
+    mem.ensure_initialized()
+
+    # Default with no provider stays 20.0s
+    r_none = FactBankReconciler(db=mem.memory_db, provider=None)
+    assert r_none.llm_timeout_seconds == 20.0
+
+    # OpenAICompatProvider with 45.0s cold-load budget is inherited automatically
+    local_provider = OpenAICompatProvider(
+        base_url="http://127.0.0.1:11434/v1",
+        model="qwen3.5:4b",
+        timeout_s=45.0,
+    )
+    r_local = FactBankReconciler(db=mem.memory_db, provider=local_provider)
+    assert r_local.llm_timeout_seconds == 45.0
+
+    # Explicit llm_timeout_seconds override always wins
+    r_override = FactBankReconciler(
+        db=mem.memory_db,
+        provider=local_provider,
+        llm_timeout_seconds=7.5,
+    )
+    assert r_override.llm_timeout_seconds == 7.5
+
+
+@pytest.mark.asyncio
+async def test_task_planner_escalates_on_back_to_back_snapshot_toggling_include_ocr() -> None:
+    """Calling ui_snapshot(include_ocr=True) then ui_snapshot(include_ocr=False) without
+    an intervening action must immediately inject escalation_required='locate_visual_target',
+    while upgrading include_ocr=False -> True with genuinely new OCR elements is still allowed."""
+    captured_payloads: list[dict[str, Any]] = []
+    turn = 0
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal turn
+        turn += 1
+        body = json.loads(request.content.decode("utf-8"))
+        captured_payloads.append(body)
+        if turn == 1:
+            return _json_response(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "c1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "ui_snapshot",
+                                            "arguments": json.dumps(
+                                                {"app_name": "Spotify", "include_ocr": True}
+                                            ),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                }
+            )
+        if turn == 2:
+            # Model tries toggling include_ocr=False without any intervening action
+            return _json_response(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "c2",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "ui_snapshot",
+                                            "arguments": json.dumps(
+                                                {"app_name": "Spotify", "include_ocr": False}
+                                            ),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                }
+            )
+        if turn == 3:
+            # Verify escalation hint was injected immediately after the 2nd snapshot
+            last_tool = [m for m in body["messages"] if m["role"] == "tool"][-1]
+            parsed = json.loads(last_tool["content"])
+            assert parsed.get("escalation_required") == "locate_visual_target"
+            return _json_response(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "c3",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "locate_visual_target",
+                                            "arguments": json.dumps(
+                                                {
+                                                    "target_description": "Shuffle icon",
+                                                    "app_name": "Spotify",
+                                                    "action": "click",
+                                                }
+                                            ),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                }
+            )
+        return _json_response(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "Enabled shuffle in Spotify.",
+                        }
+                    }
+                ]
+            }
+        )
+
+    provider = OpenAICompatProvider(
+        base_url="http://127.0.0.1:11434/v1",
+        model="qwen3.5:4b",
+        reasoning_effort="none",
+        transport=httpx.MockTransport(_handler),
+    )
+    registry = ToolRegistry()
+    registry.register(
+        name="ui_snapshot",
+        description="Snapshot window",
+        risk_level=RiskLevel.READ_ONLY,
+        auto_approve=True,
+        handler=lambda **kw: {
+            "ok": True,
+            "source": "uia",
+            "app": "Spotify",
+            "window_title": "Spotify",
+            "ocr_element_count": 2 if kw.get("include_ocr") else 0,
+            "elements": (
+                [{"ref": "o1", "role": "ocr_text", "name": "Home"}]
+                if kw.get("include_ocr")
+                else [{"ref": "e1", "role": "window", "name": "Spotify"}]
+            ),
+        },
+    )
+    registry.register(
+        name="locate_visual_target",
+        description="Visual grounding",
+        risk_level=RiskLevel.REVERSIBLE,
+        auto_approve=True,
+        handler=lambda **kw: {
+            "ok": True,
+            "found": True,
+            "ref": "v1",
+            "view_changed": True,
+            "goal_verified": True,
+            "verification_scope": "in_app_view",
+        },
+    )
+
+    planner = TaskPlanner(registry=registry, provider=provider, max_steps=8)
+    res = await planner.run_task("Enable shuffle in Spotify")
+    assert res.ok is True
+    assert res.goal_verified is True
+    assert res.steps_taken == 3
+    assert "visual_grounding" in res.used_tiers
+
+    # Also verify legitimate False -> True OCR upgrade with new elements is NOT flagged as noop
+    upgrade_payloads: list[dict[str, Any]] = []
+    uturn = 0
+
+    def _upgrade_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal uturn
+        uturn += 1
+        body = json.loads(request.content.decode("utf-8"))
+        upgrade_payloads.append(body)
+        if uturn == 1:
+            return _json_response(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "u1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "ui_snapshot",
+                                            "arguments": json.dumps(
+                                                {"app_name": "Spotify", "include_ocr": False}
+                                            ),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                }
+            )
+        if uturn == 2:
+            return _json_response(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "u2",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "ui_snapshot",
+                                            "arguments": json.dumps(
+                                                {"app_name": "Spotify", "include_ocr": True}
+                                            ),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                }
+            )
+        last_tool = [m for m in body["messages"] if m["role"] == "tool"][-1]
+        parsed = json.loads(last_tool["content"])
+        assert "escalation_required" not in parsed
+        return _json_response(
+            {"choices": [{"message": {"role": "assistant", "content": "Found OCR controls."}}]}
+        )
+
+    upgrade_provider = OpenAICompatProvider(
+        base_url="http://127.0.0.1:11434/v1",
+        model="qwen3.5:4b",
+        reasoning_effort="none",
+        transport=httpx.MockTransport(_upgrade_handler),
+    )
+    planner2 = TaskPlanner(registry=registry, provider=upgrade_provider, max_steps=6)
+    res2 = await planner2.run_task("Inspect Spotify controls")
+    assert res2.ok is True
+    assert res2.steps_taken == 2

@@ -87,7 +87,7 @@ def _shorten_prose(text: str, *, max_len: int) -> str:
     return cut + "..."
 
 
-def _compact_schema_descriptions(obj: Any, *, max_desc: int = 55, _depth: int = 0) -> Any:
+def _compact_schema_descriptions(obj: Any, *, max_desc: int = 72, _depth: int = 0) -> Any:
     """Shorten overly verbose JSON Schema prose descriptions without altering structure."""
     if isinstance(obj, dict):
         compacted: dict[str, Any] = {}
@@ -115,7 +115,7 @@ def _compact_schema_descriptions(obj: Any, *, max_desc: int = 55, _depth: int = 
     return obj
 
 
-def _compact_tool_description(desc: str, *, max_len: int = 120) -> str:
+def _compact_tool_description(desc: str, *, max_len: int = 150) -> str:
     return _shorten_prose(desc, max_len=max_len)
 
 
@@ -208,6 +208,7 @@ def _to_openai_messages(
                             "arguments": json.dumps(
                                 call.arguments or {},
                                 ensure_ascii=False,
+                                separators=(",", ":"),
                                 default=str,
                             ),
                         },
