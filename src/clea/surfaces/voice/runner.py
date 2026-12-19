@@ -213,9 +213,36 @@ def compute_audio_rms(pcm_bytes: bytes) -> float:
     if not pcm_bytes:
         return 0.0
     arr = np.frombuffer(pcm_bytes, dtype=np.int16)
-    if len(arr) == 0:
+    n = arr.size
+    if n == 0:
         return 0.0
-    return float(np.sqrt(np.mean(arr.astype(np.float32) ** 2)))
+    f = arr.astype(np.float32)
+    return float(np.sqrt(float(np.dot(f, f)) / n))
+
+
+# Strictly read-only, side-effect-free voice RPC tools safe to run concurrently
+# inside a multi-tool batch while preserving exact response ordering.
+_PARALLEL_READONLY_VOICE_TOOLS: frozenset[str] = frozenset(
+    {
+        "list_conversations",
+        "search_conversations",
+        "read_conversation",
+        "search_memory",
+        "search_episodic_memory",
+        "inspect_activity",
+        "read_clipboard",
+        "inspect_git_workspace",
+    }
+)
+
+
+def _is_parallel_readonly_voice_tool(ev: ToolCallEvent) -> bool:
+    if ev.name in _PARALLEL_READONLY_VOICE_TOOLS:
+        return True
+    if ev.name == "manage_memory":
+        action = ev.arguments.get("action")
+        return isinstance(action, str) and action.strip().lower() == "list"
+    return False
 
 
 def voice_metrics_path(data_dir: Path | None = None) -> Path:
@@ -1180,9 +1207,7 @@ class VoiceRunner:
             telemetry_fn = getattr(am, "input_rms_telemetry", None)
             telemetry = telemetry_fn() if callable(telemetry_fn) else {}
             if reason == "os_default_reclaim_primary_input":
-                logger.info(
-                    "Re-attempting to open primary OS default input device while idle..."
-                )
+                logger.info("Re-attempting to open primary OS default input device while idle...")
             elif reason.startswith("os_default_"):
                 logger.info(
                     "OS default audio endpoint changed (%s); rebinding audio streams to "
@@ -1554,9 +1579,7 @@ class VoiceRunner:
                     try:
                         await asyncio.to_thread(start_out_fn)
                     except Exception as exc:
-                        logger.warning(
-                            "Could not start audio output stream on call start: %s", exc
-                        )
+                        logger.warning("Could not start audio output stream on call start: %s", exc)
 
             if (
                 self._call_generation != call_gen
@@ -1855,9 +1878,7 @@ class VoiceRunner:
                     timeout=10.0,
                 )
             except TimeoutError:
-                logger.warning(
-                    "Timed out storing voice transcript for call %s.", ended_call_id
-                )
+                logger.warning("Timed out storing voice transcript for call %s.", ended_call_id)
 
         async def _consolidate_task(store_dep: asyncio.Task[Any]) -> None:
             with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -1875,9 +1896,7 @@ class VoiceRunner:
                     timeout=10.0,
                 )
             except TimeoutError:
-                logger.warning(
-                    "Timed out triggering consolidation for call %s.", ended_call_id
-                )
+                logger.warning("Timed out triggering consolidation for call %s.", ended_call_id)
 
         store_task = self._spawn_daemon_callback_task(
             _store_transcript_task(),
@@ -2396,9 +2415,7 @@ class VoiceRunner:
                 elif self._daemon_ws is not None:
                     await self._daemon_ws.send(req.model_dump_json())
 
-        self._spawn_daemon_callback_task(
-            _send_task_cancel(), name=f"task-cancel-{task_id[:8]}"
-        )
+        self._spawn_daemon_callback_task(_send_task_cancel(), name=f"task-cancel-{task_id[:8]}")
 
     def _fire_cancel_inflight(self, *, reason: str = "user_barge_in") -> None:
         """Fire out-of-band ``os.cancel_inflight`` to the daemon without blocking the event loop."""
@@ -2772,42 +2789,77 @@ class VoiceRunner:
 
             collected: list[VoiceToolResponse] = []
 
-            class _BatchProxy(VoiceBackend):
-                backend_name = backend.backend_name
+            def _make_collector_proxy(sink: list[VoiceToolResponse]) -> VoiceBackend:
+                class _BatchProxy(VoiceBackend):
+                    backend_name = backend.backend_name
 
-                @property
-                def model_name(self) -> str:
-                    return backend.model_name
+                    @property
+                    def model_name(self) -> str:
+                        return backend.model_name
 
-                async def connect(self, config: VoiceSessionConfig) -> None:
-                    await backend.connect(config)
+                    async def connect(self, config: VoiceSessionConfig) -> None:
+                        await backend.connect(config)
 
-                async def close(self) -> None:
-                    await backend.close()
+                    async def close(self) -> None:
+                        await backend.close()
 
-                async def send_audio(self, pcm_bytes: bytes) -> None:
-                    await backend.send_audio(pcm_bytes)
+                    async def send_audio(self, pcm_bytes: bytes) -> None:
+                        await backend.send_audio(pcm_bytes)
 
-                async def send_video_frame(
-                    self, image_bytes: bytes, *, mime_type: str = "image/jpeg"
-                ) -> None:
-                    await backend.send_video_frame(image_bytes, mime_type=mime_type)
+                    async def send_video_frame(
+                        self, image_bytes: bytes, *, mime_type: str = "image/jpeg"
+                    ) -> None:
+                        await backend.send_video_frame(image_bytes, mime_type=mime_type)
 
-                async def send_text(self, text: str, *, end_of_turn: bool = True) -> None:
-                    await backend.send_text(text, end_of_turn=end_of_turn)
+                    async def send_text(self, text: str, *, end_of_turn: bool = True) -> None:
+                        await backend.send_text(text, end_of_turn=end_of_turn)
 
-                async def send_tool_responses(self, responses: list[VoiceToolResponse]) -> None:
-                    collected.extend(responses)
+                    async def send_tool_responses(self, responses: list[VoiceToolResponse]) -> None:
+                        sink.extend(responses)
 
-                def events(self) -> AsyncIterator[Any]:
-                    return backend.events()
+                    def events(self) -> AsyncIterator[Any]:
+                        return backend.events()
 
-            proxy = _BatchProxy()
+                return _BatchProxy()
+
+            proxy = _make_collector_proxy(collected)
+
+            async def _run_isolated_readonly(
+                ev_item: ToolCallEvent,
+            ) -> list[VoiceToolResponse]:
+                local_sink: list[VoiceToolResponse] = []
+                local_proxy = _make_collector_proxy(local_sink)
+                try:
+                    await self._handle_tool_call(ev_item, local_proxy)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "Unhandled error in batched voice tool %s (%s): %s",
+                        ev_item.name,
+                        ev_item.call_id,
+                        exc,
+                    )
+                    local_sink.append(
+                        VoiceToolResponse(
+                            call_id=ev_item.call_id,
+                            name=ev_item.name,
+                            response={"error": f"Tool execution failed: {exc}"},
+                            is_error=True,
+                            scheduling="when_idle",
+                        )
+                    )
+                return local_sink
+
             try:
-                for ev in batch:
+                idx = 0
+                batch_len = len(batch)
+                while idx < batch_len:
+                    ev = batch[idx]
                     if effective_epoch < self._turn_epoch or self._is_call_server_cancelled(
                         ev.call_id, backend
                     ):
+                        idx += 1
                         continue
                     if ev.name == "end_call":
                         if collected:
@@ -2815,6 +2867,31 @@ class VoiceRunner:
                             collected.clear()
                         await self._handle_tool_call(ev, guarded_backend)
                         return
+
+                    # Execute any contiguous run of >= 2 strictly read-only voice RPC tools
+                    # concurrently while preserving exact original response order.
+                    if _is_parallel_readonly_voice_tool(ev):
+                        run_items: list[ToolCallEvent] = [ev]
+                        scan = idx + 1
+                        while scan < batch_len:
+                            cand = batch[scan]
+                            if self._is_call_server_cancelled(cand.call_id, backend):
+                                scan += 1
+                                continue
+                            if _is_parallel_readonly_voice_tool(cand):
+                                run_items.append(cand)
+                                scan += 1
+                            else:
+                                break
+                        if len(run_items) >= 2:
+                            sub_results = await asyncio.gather(
+                                *(_run_isolated_readonly(item) for item in run_items)
+                            )
+                            for sub_sink in sub_results:
+                                collected.extend(sub_sink)
+                            idx = scan
+                            continue
+
                     try:
                         await self._handle_tool_call(ev, proxy)
                     except asyncio.CancelledError:
@@ -2835,6 +2912,7 @@ class VoiceRunner:
                                 scheduling="when_idle",
                             )
                         )
+                    idx += 1
             finally:
                 if collected:
                     with contextlib.suppress(Exception):
@@ -3059,9 +3137,8 @@ class VoiceRunner:
                 )
             except asyncio.CancelledError:
                 already_cancelled = (
-                    (event.call_id and event.call_id not in self._call_id_to_desktop_task_id)
-                    and self._active_desktop_task_id != task_id
-                )
+                    event.call_id and event.call_id not in self._call_id_to_desktop_task_id
+                ) and self._active_desktop_task_id != task_id
                 if not already_cancelled:
                     self._fire_cancel_desktop_task(task_id, reason="user_barge_in")
                 raise
@@ -4163,10 +4240,15 @@ class VoiceRunner:
                     ),
                     timeout=10.0,
                 )
-                if norm_target and res.get("ok", True) is not False and res.get("status") not in (
-                    "error",
-                    "not_found",
-                    "aborted_precondition",
+                if (
+                    norm_target
+                    and res.get("ok", True) is not False
+                    and res.get("status")
+                    not in (
+                        "error",
+                        "not_found",
+                        "aborted_precondition",
+                    )
                 ):
                     self._turn_launched_targets[norm_target] = dict(res)
                 raw_focus_hwnd = res.get("hwnd") if isinstance(res, dict) else None
@@ -4304,9 +4386,7 @@ class VoiceRunner:
                 "strip_tracking_urls",
             )
             if action not in valid_actions:
-                await _send_error(
-                    "action must be one of: " + ", ".join(valid_actions) + "."
-                )
+                await _send_error("action must be one of: " + ", ".join(valid_actions) + ".")
                 return
             await _execute_rpc_tool(
                 OsTransformClipboardRequest(
@@ -4379,10 +4459,15 @@ class VoiceRunner:
                     ),
                     timeout=10.0,
                 )
-                if norm_target and res.get("ok", True) is not False and res.get("status") not in (
-                    "error",
-                    "not_found",
-                    "non_interactive_desktop",
+                if (
+                    norm_target
+                    and res.get("ok", True) is not False
+                    and res.get("status")
+                    not in (
+                        "error",
+                        "not_found",
+                        "non_interactive_desktop",
+                    )
                 ):
                     self._turn_launched_targets[norm_target] = dict(res)
                 tool_resp = VoiceToolResponse(
@@ -4439,9 +4524,7 @@ class VoiceRunner:
                             name=event.name,
                             response={
                                 "status": "blocked",
-                                "error": (
-                                    f"Target '{target}' is protected by privacy blocklist."
-                                ),
+                                "error": (f"Target '{target}' is protected by privacy blocklist."),
                             },
                             is_error=True,
                             scheduling="when_idle",
@@ -4791,11 +4874,14 @@ class VoiceRunner:
                     is_error=False,
                     state_diff=merged_diff,
                 )
-                if dedup_key and res_dict.get("ok", True) is not False and res_dict.get(
-                    "status"
-                ) not in (
-                    "error",
-                    "non_interactive_desktop",
+                if (
+                    dedup_key
+                    and res_dict.get("ok", True) is not False
+                    and res_dict.get("status")
+                    not in (
+                        "error",
+                        "non_interactive_desktop",
+                    )
                 ):
                     self._turn_launched_targets[dedup_key] = dict(res_dict)
                 tool_resp = VoiceToolResponse(
@@ -5026,9 +5112,11 @@ class VoiceRunner:
                 and ref_arg is None
                 and self._last_screen_geometry
             ):
-                geom_cs = str(
-                    self._last_screen_geometry.get("coord_space") or "normalized_1000"
-                ).strip().lower()
+                geom_cs = (
+                    str(self._last_screen_geometry.get("coord_space") or "normalized_1000")
+                    .strip()
+                    .lower()
+                )
                 coord_space_norm = (
                     geom_cs
                     if geom_cs in {"normalized_1000", "image", "screen"}
@@ -5374,9 +5462,14 @@ class VoiceRunner:
                             else None
                         )
                         if op_norm == "click_at" and cs_norm is None and self._last_screen_geometry:
-                            geom_cs = str(
-                                self._last_screen_geometry.get("coord_space") or "normalized_1000"
-                            ).strip().lower()
+                            geom_cs = (
+                                str(
+                                    self._last_screen_geometry.get("coord_space")
+                                    or "normalized_1000"
+                                )
+                                .strip()
+                                .lower()
+                            )
                             cs_norm = (
                                 geom_cs
                                 if geom_cs in {"normalized_1000", "image", "screen"}

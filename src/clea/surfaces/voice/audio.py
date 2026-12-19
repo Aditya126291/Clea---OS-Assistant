@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import functools
 import logging
 import math
 import queue
@@ -508,6 +509,17 @@ def negotiate_input_sample_rate(
     return int(default_samplerate or 16000), preferred_channels
 
 
+@functools.lru_cache(maxsize=16)
+def _polyphase_fir_window(up: int, down: int) -> np.ndarray:
+    """Cache the default Kaiser-windowed FIR filter matching scipy.signal.resample_poly."""
+    max_rate = max(up, down)
+    f_c = 1.0 / max_rate
+    half_len = 10 * max_rate
+    h = scipy.signal.firwin(2 * half_len + 1, f_c, window=("kaiser", 5.0))
+    h.setflags(write=False)
+    return h
+
+
 def _to_mono_int16_scale(audio: np.ndarray) -> np.ndarray:
     """Convert numeric 1D/2D audio to a 1D mono array in signed 16-bit PCM scale."""
     if audio.size == 0:
@@ -515,17 +527,23 @@ def _to_mono_int16_scale(audio: np.ndarray) -> np.ndarray:
 
     # Check floating-point input BEFORE downmix (int16.mean(axis=1) becomes float64 in int16 scale)
     if np.issubdtype(audio.dtype, np.floating):
-        finite_mask = np.isfinite(audio)
-        is_normalized = False
-        if np.any(finite_mask):
-            max_abs = float(np.max(np.abs(audio[finite_mask])))
-            if 0.0 < max_abs <= 2.0:
-                is_normalized = True
-        if is_normalized:
-            audio = np.nan_to_num(audio, nan=0.0, posinf=1.0, neginf=-1.0)
-            audio = audio.astype(np.float32, copy=False) * 32767.0
+        raw_max_abs = float(np.max(np.abs(audio)))
+        if math.isfinite(raw_max_abs):
+            # Fast path: no NaN/Inf anywhere, skip boolean masking and nan_to_num allocations.
+            if 0.0 < raw_max_abs <= 2.0:
+                audio = audio.astype(np.float32, copy=False) * 32767.0
         else:
-            audio = np.nan_to_num(audio, nan=0.0, posinf=32767.0, neginf=-32768.0)
+            finite_mask = np.isfinite(audio)
+            is_normalized = False
+            if np.any(finite_mask):
+                max_abs = float(np.max(np.abs(audio[finite_mask])))
+                if 0.0 < max_abs <= 2.0:
+                    is_normalized = True
+            if is_normalized:
+                audio = np.nan_to_num(audio, nan=0.0, posinf=1.0, neginf=-1.0)
+                audio = audio.astype(np.float32, copy=False) * 32767.0
+            else:
+                audio = np.nan_to_num(audio, nan=0.0, posinf=32767.0, neginf=-32768.0)
 
     # Downmix multi-channel to mono
     if audio.ndim > 1:
@@ -553,8 +571,13 @@ def _resample_mono_scaled(
     up = target_sr // g
     down = orig_sr // g
 
-    # Polyphase rational resampler with float32 computation
-    resampled = scipy.signal.resample_poly(mono_audio.astype(np.float32, copy=False), up, down)
+    # Polyphase rational resampler with cached FIR filter and float32 computation
+    resampled = scipy.signal.resample_poly(
+        mono_audio.astype(np.float32, copy=False),
+        up,
+        down,
+        window=_polyphase_fir_window(up, down),
+    )
     return np.ascontiguousarray(np.clip(np.round(resampled), -32768, 32767).astype(np.int16))
 
 
@@ -639,7 +662,9 @@ def compute_audio_rms(pcm_bytes: bytes | np.ndarray) -> float:
         arr = np.frombuffer(pcm_bytes, dtype=np.int16)
     if len(arr) == 0:
         return 0.0
-    return float(np.sqrt(np.mean(arr.astype(np.float32) ** 2)))
+    f = arr.astype(np.float32, copy=True)
+    f *= f
+    return float(np.sqrt(np.mean(f)))
 
 
 class AudioManager:
@@ -1451,7 +1476,8 @@ class AudioManager:
             return
 
         orig_sr = getattr(self, "input_sample_rate", INPUT_AUDIO_SAMPLE_RATE_HZ)
-        if not np.any(indata):
+        is_all_zero = not np.any(indata)
+        if is_all_zero:
             block_80ms = max(1, int(orig_sr * 0.08))
             chunk_frames = int(indata.shape[0])
             if chunk_frames >= block_80ms:
@@ -1463,12 +1489,13 @@ class AudioManager:
                     step = self._consecutive_zero_samples // block_80ms
                     self._consecutive_zero_callbacks += step
                     self._consecutive_zero_samples %= block_80ms
+            mono = _to_mono_int16_scale(indata)
+            rms = 0.0
         else:
             self._consecutive_zero_callbacks = 0
             self._consecutive_zero_samples = 0
-
-        mono = _to_mono_int16_scale(indata)
-        rms = compute_audio_rms(mono)
+            mono = _to_mono_int16_scale(indata)
+            rms = compute_audio_rms(mono)
         self._last_input_rms = rms
         if rms > self._peak_input_rms:
             self._peak_input_rms = rms
@@ -1500,7 +1527,9 @@ class AudioManager:
                         self._native_mono_count = 0
                         self._native_mono_sr = orig_sr
                     # Copy out of PortAudio's reusable callback buffer before storing
-                    self._native_mono_chunks.append(np.array(mono, dtype=np.float32, copy=True))
+                    # (preserve int16 to halve callback copy traffic when already int16)
+                    buf_dtype = np.int16 if mono.dtype == np.int16 else np.float32
+                    self._native_mono_chunks.append(np.array(mono, dtype=buf_dtype, copy=True))
                     self._native_mono_count += len(mono)
                     if self._native_mono_count >= native_block:
                         combined = (
@@ -1514,7 +1543,7 @@ class AudioManager:
                             ready_blocks.append(combined[offset : offset + native_block])
                             offset += native_block
                         if offset < total:
-                            rem = np.array(combined[offset:], dtype=np.float32, copy=True)
+                            rem = np.array(combined[offset:], dtype=combined.dtype, copy=True)
                             self._native_mono_chunks = [rem]
                             self._native_mono_count = len(rem)
                         else:

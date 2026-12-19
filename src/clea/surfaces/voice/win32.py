@@ -477,6 +477,22 @@ class Win32API:
             self.dwmapi = dwmapi
 
 
+_DEFAULT_WIN32_API: Win32API | None = None
+_DEFAULT_WIN32_API_LOCK = threading.Lock()
+_DPI_AWARENESS_ENABLED: bool = False
+
+
+def _get_default_win32_api() -> Win32API:
+    """Return a cached process-wide default Win32API wrapper to avoid repeated DLL setup."""
+    global _DEFAULT_WIN32_API
+    if _DEFAULT_WIN32_API is not None:
+        return _DEFAULT_WIN32_API
+    with _DEFAULT_WIN32_API_LOCK:
+        if _DEFAULT_WIN32_API is None:
+            _DEFAULT_WIN32_API = Win32API()
+        return _DEFAULT_WIN32_API
+
+
 def enable_per_monitor_dpi_awareness(api: Win32API | None = None) -> bool:
     """Enable per-monitor DPI awareness at process start.
 
@@ -484,12 +500,16 @@ def enable_per_monitor_dpi_awareness(api: Win32API | None = None) -> bool:
     -> SetProcessDPIAware.
     Returns True if successfully set (or already set), False otherwise.
     """
-    if api is None:
+    global _DPI_AWARENESS_ENABLED
+    used_default_api = api is None
+    if used_default_api:
+        if _DPI_AWARENESS_ENABLED:
+            return True
         if sys.platform != "win32":
             logger.debug("DPI awareness is only supported on Windows.")
             return False
         try:
-            api = Win32API()
+            api = _get_default_win32_api()
         except OSError:
             return False
 
@@ -503,6 +523,8 @@ def enable_per_monitor_dpi_awareness(api: Win32API | None = None) -> bool:
                 logger.debug(
                     "Enabled Per-Monitor V2 DPI awareness via SetProcessDpiAwarenessContext."
                 )
+                if used_default_api:
+                    _DPI_AWARENESS_ENABLED = True
                 return True
         except Exception as exc:
             logger.debug("SetProcessDpiAwarenessContext failed: %s", exc)
@@ -514,10 +536,14 @@ def enable_per_monitor_dpi_awareness(api: Win32API | None = None) -> bool:
             # S_OK = 0, E_ACCESSDENIED / already set = 0x80070005 (-2147024891)
             if hr in (0, 0x80070005, -2147024891):
                 logger.debug("Enabled Per-Monitor DPI awareness via shcore.SetProcessDpiAwareness.")
+                if used_default_api:
+                    _DPI_AWARENESS_ENABLED = True
                 return True
         except OSError as exc:
             if getattr(exc, "winerror", None) in (-2147024891, 0x80070005):
                 logger.debug("Per-Monitor DPI awareness already set (E_ACCESSDENIED).")
+                if used_default_api:
+                    _DPI_AWARENESS_ENABLED = True
                 return True
             logger.debug("shcore.SetProcessDpiAwareness failed: %s", exc)
         except Exception as exc:
@@ -529,6 +555,8 @@ def enable_per_monitor_dpi_awareness(api: Win32API | None = None) -> bool:
             res = api.user32.SetProcessDPIAware()
             if res:
                 logger.debug("Enabled system DPI awareness via SetProcessDPIAware.")
+                if used_default_api:
+                    _DPI_AWARENESS_ENABLED = True
                 return True
         except Exception as exc:
             logger.debug("SetProcessDPIAware failed: %s", exc)
@@ -540,7 +568,7 @@ def enable_per_monitor_dpi_awareness(api: Win32API | None = None) -> bool:
 def get_window_title(hwnd: int, api: Win32API | None = None) -> str:
     """Retrieve the title text of a window."""
     if api is None:
-        api = Win32API()
+        api = _get_default_win32_api()
 
     length = int(api.user32.GetWindowTextLengthW(hwnd))
     if length <= 0:
@@ -558,7 +586,7 @@ def get_window_process_name(hwnd: int, api: Win32API | None = None) -> str:
     rather than raising or blocking.
     """
     if api is None:
-        api = Win32API()
+        api = _get_default_win32_api()
 
     import ctypes.wintypes as wintypes
 
@@ -593,7 +621,7 @@ def get_window_process_name(hwnd: int, api: Win32API | None = None) -> str:
 def enumerate_visible_windows(api: Win32API | None = None) -> list[WindowInfo]:
     """Enumerate visible top-level windows with titles and process names."""
     if api is None:
-        api = Win32API()
+        api = _get_default_win32_api()
 
     import ctypes.wintypes as wintypes
 
@@ -652,7 +680,7 @@ def _read_monitor_info(hmonitor: int, index: int, api: Win32API) -> MonitorInfo 
 def enumerate_monitors(api: Win32API | None = None) -> list[MonitorInfo]:
     """Enumerate display monitors in physical virtual-screen coordinates (1-based index)."""
     if api is None:
-        api = Win32API()
+        api = _get_default_win32_api()
 
     monitors: list[MonitorInfo] = []
     if hasattr(api.user32, "EnumDisplayMonitors"):
@@ -711,7 +739,7 @@ def get_monitor_for_window(
 ) -> MonitorInfo | None:
     """Resolve the display monitor hosting *hwnd* using MonitorFromWindow."""
     if api is None:
-        api = Win32API()
+        api = _get_default_win32_api()
 
     target_hwnd = int(hwnd) if isinstance(hwnd, int) and hwnd else 0
     if target_hwnd == 0 and hasattr(api.user32, "GetDesktopWindow"):
@@ -748,6 +776,7 @@ def get_target_monitor(
     *,
     monitor: int | None = None,
     api: Win32API | None = None,
+    monitors: list[MonitorInfo] | None = None,
 ) -> MonitorInfo | None:
     """Resolve the monitor to capture/indicate.
 
@@ -755,9 +784,10 @@ def get_target_monitor(
     selects the monitor containing *hwnd* (or the current foreground window).
     """
     if api is None:
-        api = Win32API()
+        api = _get_default_win32_api()
 
-    monitors = enumerate_monitors(api)
+    if monitors is None:
+        monitors = enumerate_monitors(api)
     if monitor is not None:
         if 1 <= monitor <= len(monitors):
             return monitors[monitor - 1]
@@ -796,7 +826,7 @@ def get_dpi_scale_for_monitor(
         if sys.platform != "win32":
             return 1.0
         try:
-            api = Win32API()
+            api = _get_default_win32_api()
         except OSError:
             return 1.0
 
@@ -845,7 +875,7 @@ def get_window_bounds(
     if not hwnd:
         return None
     if api is None:
-        api = Win32API()
+        api = _get_default_win32_api()
 
     if hasattr(api.user32, "IsIconic"):
         with contextlib.suppress(Exception):
@@ -927,14 +957,19 @@ def classify_window_slot(
     return "custom", width_ratio
 
 
-def inspect_window_layout_win32(api: Win32API | None = None) -> list[dict[str, Any]]:
+def inspect_window_layout_win32(
+    api: Win32API | None = None,
+    *,
+    monitors: list[MonitorInfo] | None = None,
+) -> list[dict[str, Any]]:
     """Enumerate visible top-level windows in Z-order (front-to-back) with slot & occlusion info."""
     if api is None:
-        api = Win32API()
+        api = _get_default_win32_api()
     if not hasattr(api.user32, "EnumWindows"):
         return []
 
-    monitors = enumerate_monitors(api)
+    if monitors is None:
+        monitors = enumerate_monitors(api)
     raw_windows = enumerate_visible_windows(api)
     entries: list[dict[str, Any]] = []
     prior_bounds: list[tuple[int, int, int, int]] = []
@@ -953,9 +988,7 @@ def inspect_window_layout_win32(api: Win32API | None = None) -> list[dict[str, A
             continue
         mon = get_monitor_for_window(win.hwnd, api, monitors=monitors)
         work_bounds = (
-            mon.work_bounds
-            if mon is not None
-            else (0, 0, max(1920, right), max(1080, bottom))
+            mon.work_bounds if mon is not None else (0, 0, max(1920, right), max(1080, bottom))
         )
         is_max = False
         if hasattr(api.user32, "IsZoomed"):
