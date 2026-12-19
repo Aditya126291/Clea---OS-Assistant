@@ -2123,3 +2123,270 @@ async def test_task_planner_escalates_on_back_to_back_snapshot_toggling_include_
     res2 = await planner2.run_task("Inspect Spotify controls")
     assert res2.ok is True
     assert res2.steps_taken == 2
+
+
+def test_compact_schema_preserves_title_param_and_map_additional_properties() -> None:
+    """Compacting tool schemas must never strip parameter names like 'title' or map schemas."""
+    raw = {
+        "type": "object",
+        "title": "CreateIssueInput",
+        "additionalProperties": False,
+        "properties": {
+            "repo": {"type": "string", "title": "RepoTitle", "description": "Repository slug."},
+            "title": {"type": "string", "description": "Issue title to create."},
+            "description": {"type": "string", "description": "Detailed body text."},
+            "additionalProperties": {"type": "string", "description": "Literal param name."},
+            "headers": {
+                "type": "object",
+                "description": "Custom HTTP headers.",
+                "additionalProperties": {
+                    "type": "string",
+                    "title": "HeaderValue",
+                    "description": "Header value string.",
+                },
+            },
+        },
+        "required": ["repo", "title"],
+    }
+    compacted = _compact_schema_descriptions(raw)
+    assert "title" not in compacted
+    assert "additionalProperties" not in compacted
+    props = compacted["properties"]
+    assert "title" in props
+    assert props["title"]["type"] == "string"
+    assert "description" in props
+    assert "additionalProperties" in props
+    assert "title" not in props["repo"]
+    assert isinstance(props["headers"]["additionalProperties"], dict)
+    assert props["headers"]["additionalProperties"]["type"] == "string"
+    assert "title" not in props["headers"]["additionalProperties"]
+
+
+def test_compact_history_protects_parallel_turn_and_folds_past_steering_and_snapshot() -> None:
+    """History compaction protects all parallel calls in latest turn and folds past blockers."""
+    from clea.core.task_planner import (
+        _compact_history_for_small_context,
+        _compact_snapshot_result_for_context,
+    )
+
+    # 1. Snapshot compaction strips href, deduplicates placeholder==name, and caps elements
+    big_snap = {
+        "ok": True,
+        "url": "https://www.youtube.com/",
+        "elements": [
+            {
+                "ref": f"b{i}",
+                "role": "link",
+                "name": f"Video {i}",
+                "placeholder": f"Video {i}",
+                "href": f"https://www.youtube.com/watch?v={i}",
+            }
+            for i in range(1, 51)
+        ],
+    }
+    slim_snap = _compact_snapshot_result_for_context(big_snap)
+    assert len(slim_snap["elements"]) == 35
+    assert slim_snap["elements_truncated"] == 15
+    assert "href" not in slim_snap["elements"][0]
+    assert "placeholder" not in slim_snap["elements"][0]
+
+    # 2. Parallel 3-tool-call latest turn: none of the 3 results should be truncated
+    long_clip = "X" * 400
+    long_files = [f"file_{i}.txt" for i in range(10)]
+    msgs_parallel = [
+        Message(role="user", content="Read clipboard, search files, and check volume"),
+        Message(
+            role="assistant",
+            content="",
+            tool_calls=[
+                ToolCall(id="p1", name="read_clipboard", arguments={}),
+                ToolCall(id="p2", name="search_files", arguments={"query": "file"}),
+                ToolCall(id="p3", name="system_control", arguments={"control": "volume"}),
+            ],
+        ),
+        Message(
+            role="tool",
+            tool_call_id="p1",
+            tool_name="read_clipboard",
+            content=json.dumps({"ok": True, "text": long_clip}),
+        ),
+        Message(
+            role="tool",
+            tool_call_id="p2",
+            tool_name="search_files",
+            content=json.dumps({"ok": True, "files": long_files}),
+        ),
+        Message(
+            role="tool",
+            tool_call_id="p3",
+            tool_name="system_control",
+            content=json.dumps({"ok": True, "volume": 50}),
+        ),
+    ]
+    _compact_history_for_small_context(msgs_parallel, keep_recent_tools=2)
+    assert long_clip in msgs_parallel[2].content
+    assert "file_9.txt" in msgs_parallel[3].content
+
+    # 3. Folding continues past an early steering message AND an older live snapshot turn
+    msgs_steered: list[Message] = [Message(role="user", content="Original goal")]
+    # Turn 1: live ui_snapshot (must be preserved)
+    msgs_steered.append(
+        Message(
+            role="assistant",
+            content="",
+            tool_calls=[ToolCall(id="s1", name="ui_snapshot", arguments={"app_name": "App"})],
+        )
+    )
+    msgs_steered.append(
+        Message(
+            role="tool",
+            tool_call_id="s1",
+            tool_name="ui_snapshot",
+            content=json.dumps({"ok": True, "elements": [{"ref": "b1", "name": "Play"}]}),
+        )
+    )
+    # Mid-flight steering message
+    msgs_steered.append(Message(role="user", content="[Mid-flight user steering]: Also mute."))
+    # Turns 2..8: non-snapshot tool calls
+    for step in range(2, 9):
+        msgs_steered.append(
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id=f"c{step}",
+                        name="ui_act",
+                        arguments={"ref": f"b{step}", "action": "click"},
+                    )
+                ],
+            )
+        )
+        msgs_steered.append(
+            Message(
+                role="tool",
+                tool_call_id=f"c{step}",
+                tool_name="ui_act",
+                content=json.dumps({"ok": True, "view_changed": True, "details": "D" * 200}),
+            )
+        )
+
+    _compact_history_for_small_context(msgs_steered, keep_recent_turns=4)
+    # Steering message and live snapshot must both still be present
+    assert any("[Mid-flight user steering]: Also mute." in m.content for m in msgs_steered)
+    assert any(m.tool_name == "ui_snapshot" and "Play" in m.content for m in msgs_steered)
+    # Turns 2..4 (after the steering message!) must have been folded into messages[0]
+    assert "[Completed earlier steps]" in msgs_steered[0].content
+    assert "ui_act(ref=b2" in msgs_steered[0].content
+    assert "ui_act(ref=b3" in msgs_steered[0].content
+    # Every remaining assistant tool_call still has its matching tool response immediately after
+    for i, m in enumerate(msgs_steered):
+        if m.role == "assistant" and m.tool_calls:
+            assert msgs_steered[i + 1].role == "tool"
+            assert msgs_steered[i + 1].tool_call_id == m.tool_calls[0].id
+
+
+async def test_task_planner_open_or_focus_app_failure_allows_open_url_fallback() -> None:
+    """When open_or_focus_app fails for a web service, hint allows open_url fallback."""
+    registry = ToolRegistry()
+    registry.register(
+        name="open_or_focus_app",
+        description="Open or focus app.",
+        input_schema={"type": "object", "properties": {"app_name": {"type": "string"}}},
+        risk_level=RiskLevel.REVERSIBLE,
+        auto_approve=True,
+        handler=lambda app_name="": {
+            "ok": False,
+            "error": f"App '{app_name}' is not installed.",
+            "goal_verified": False,
+        },
+    )
+    registry.register(
+        name="open_url",
+        description="Open URL.",
+        input_schema={"type": "object", "properties": {"url": {"type": "string"}}},
+        risk_level=RiskLevel.REVERSIBLE,
+        auto_approve=True,
+        handler=lambda url="": {
+            "ok": True,
+            "status": "opened",
+            "url": url,
+            "goal_verified": True,
+        },
+    )
+
+    turn = 0
+    captured_hint = ""
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal turn, captured_hint
+        turn += 1
+        body = json.loads(request.content.decode("utf-8"))
+        if turn == 1:
+            return _json_response(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "open_or_focus_app",
+                                            "arguments": json.dumps({"app_name": "YouTube"}),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                }
+            )
+        if turn == 2:
+            tool_msg = [m for m in body["messages"] if m["role"] == "tool"][-1]
+            parsed = json.loads(tool_msg["content"])
+            captured_hint = str(parsed.get("hint") or "")
+            return _json_response(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_2",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "open_url",
+                                            "arguments": json.dumps(
+                                                {"url": "https://www.youtube.com"}
+                                            ),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                }
+            )
+        return _json_response(
+            {"choices": [{"message": {"role": "assistant", "content": "Opened YouTube."}}]}
+        )
+
+    provider = OpenAICompatProvider(
+        base_url="http://127.0.0.1:11434/v1",
+        model="qwen3.5:4b",
+        reasoning_effort="none",
+        transport=httpx.MockTransport(_handler),
+    )
+    planner = TaskPlanner(registry=registry, provider=provider, max_steps=6)
+    res = await planner.run_task("Open YouTube")
+    assert res.ok is True
+    assert res.goal_verified is True
+    assert res.steps_taken == 2
+    assert "open_url" in captured_hint
+    assert "Do NOT retry" in captured_hint

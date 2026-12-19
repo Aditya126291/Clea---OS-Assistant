@@ -692,8 +692,12 @@ _COMPACT_STRIP_TELEMETRY_KEYS: frozenset[str] = frozenset(
 )
 
 
-def _compact_snapshot_result_for_context(result: dict[str, Any]) -> dict[str, Any]:
-    """Strip coordinate/geometry bloat from a ``ui_snapshot`` payload for small contexts."""
+def _compact_snapshot_result_for_context(
+    result: dict[str, Any],
+    *,
+    max_elements: int = 35,
+) -> dict[str, Any]:
+    """Strip coordinate/geometry/URL bloat from a ``ui_snapshot`` payload for small contexts."""
     compact: dict[str, Any] = {}
     for key, val in result.items():
         if key in {
@@ -708,15 +712,23 @@ def _compact_snapshot_result_for_context(result: dict[str, Any]) -> dict[str, An
             continue
         if key == "elements" and isinstance(val, list):
             slim_elems: list[Any] = []
-            for el in val:
+            for el in val[:max_elements]:
                 if not isinstance(el, dict):
                     slim_elems.append(el)
                     continue
                 slim: dict[str, Any] = {}
-                for ek in ("ref", "role", "name", "value", "placeholder", "href"):
+                for ek, max_len in (
+                    ("ref", 16),
+                    ("role", 32),
+                    ("name", 72),
+                    ("value", 80),
+                    ("placeholder", 64),
+                ):
                     ev = el.get(ek)
                     if ev is not None and ev != "":
-                        slim[ek] = ev[:90] if isinstance(ev, str) and len(ev) > 90 else ev
+                        if ek == "placeholder" and ev == el.get("name"):
+                            continue
+                        slim[ek] = ev[:max_len] if isinstance(ev, str) and len(ev) > max_len else ev
                 for bk in ("checked", "selected", "expanded"):
                     if isinstance(el.get(bk), bool):
                         slim[bk] = el[bk]
@@ -724,6 +736,8 @@ def _compact_snapshot_result_for_context(result: dict[str, Any]) -> dict[str, An
                     slim["enabled"] = False
                 slim_elems.append(slim)
             compact[key] = slim_elems
+            if len(val) > max_elements:
+                compact["elements_truncated"] = len(val) - max_elements
         else:
             compact[key] = val
     return compact
@@ -901,12 +915,14 @@ def _compact_history_for_small_context(
     *,
     keep_recent_tools: int = 2,
     keep_recent_turns: int = 4,
+    max_history_chars: int = 3400,
 ) -> None:
     """Trim older tool outputs and fold oldest completed turns for small-context models.
 
-    Preserves the initial user goal, any mid-flight steering messages, the latest live
-    ``ui_snapshot`` (so grounded refs stay usable), and strict ``assistant`` -> ``tool``
-    turn pairing with matching ``tool_call_id``s.
+    Preserves the initial user goal, any mid-flight steering messages, all tool outputs
+    from the latest assistant turn, the latest live ``ui_snapshot`` (so grounded refs
+    stay usable), and strict ``assistant`` -> ``tool`` turn pairing with matching
+    ``tool_call_id``s.
     """
     tool_indices = [i for i, m in enumerate(messages) if m.role == "tool"]
     if not tool_indices:
@@ -924,30 +940,6 @@ def _compact_history_for_small_context(
             latest_live_snapshot_idx = idx
             break
 
-    # 1. Compact individual older tool results outside the most recent tool window.
-    if len(tool_indices) > keep_recent_tools:
-        protected: set[int] = set(tool_indices[-keep_recent_tools:])
-        if latest_live_snapshot_idx is not None:
-            protected.add(latest_live_snapshot_idx)
-        for idx in tool_indices:
-            if idx in protected:
-                continue
-            msg = messages[idx]
-            compacted = _compact_older_tool_result_content(msg.content)
-            if compacted != msg.content:
-                messages[idx] = msg.model_copy(update={"content": compacted})
-
-        cutoff = tool_indices[-keep_recent_tools]
-        for idx in range(cutoff):
-            msg = messages[idx]
-            if msg.role == "assistant" and msg.tool_calls and msg.content:
-                messages[idx] = msg.model_copy(update={"content": ""})
-
-    # 2. Fold contiguous oldest completed (assistant tool_calls + tool...) turn groups
-    #    once the conversation exceeds keep_recent_turns, keeping strict role alternation.
-    if not messages or messages[0].role != "user":
-        return
-
     turn_spans: list[tuple[int, int]] = []
     pos = 1
     while pos < len(messages):
@@ -962,23 +954,56 @@ def _compact_history_for_small_context(
         else:
             pos += 1
 
-    if len(turn_spans) <= keep_recent_turns:
+    # 1. Compact individual older tool results outside the most recent tool window,
+    #    always protecting every tool output from the latest assistant turn so parallel
+    #    tool-call results are never truncated before the model sees them.
+    protected: set[int] = set(tool_indices[-keep_recent_tools:])
+    if turn_spans:
+        last_start, last_end = turn_spans[-1]
+        for idx in range(last_start + 1, last_end):
+            protected.add(idx)
+    if latest_live_snapshot_idx is not None:
+        protected.add(latest_live_snapshot_idx)
+
+    if len(tool_indices) > len(protected):
+        for idx in tool_indices:
+            if idx in protected:
+                continue
+            msg = messages[idx]
+            compacted = _compact_older_tool_result_content(msg.content)
+            if compacted != msg.content:
+                messages[idx] = msg.model_copy(update={"content": compacted})
+
+        cutoff = min(protected)
+        for idx in range(cutoff):
+            msg = messages[idx]
+            if msg.role == "assistant" and msg.tool_calls and msg.content:
+                messages[idx] = msg.model_copy(update={"content": ""})
+
+    # 2. Fold oldest completed (assistant tool_calls + tool...) turn groups once the
+    #    conversation exceeds target_keep turns, skipping over steering user messages
+    #    and the latest live snapshot turn without halting subsequent folding.
+    if not messages or messages[0].role != "user":
         return
 
-    fold_budget = len(turn_spans) - keep_recent_turns
+    total_chars = sum(len(m.content or "") for m in messages)
+    target_keep = keep_recent_turns
+    if total_chars > max_history_chars and len(turn_spans) > 2:
+        target_keep = min(target_keep, 2)
+
+    if len(turn_spans) <= target_keep:
+        return
+
+    candidate_spans = turn_spans[:-target_keep]
     folded_lines: list[str] = []
-    drop_until = 1
-    for start, end in turn_spans[:fold_budget]:
-        # Only fold contiguous spans immediately following messages[0] (never skip over
-        # mid-flight steering user messages or fold the turn holding the latest live snapshot).
-        if start != drop_until:
-            break
+    spans_to_delete: list[tuple[int, int]] = []
+    for start, end in candidate_spans:
         if latest_live_snapshot_idx is not None and start <= latest_live_snapshot_idx < end:
-            break
+            continue
         folded_lines.append(
             _summarize_folded_turn_group(messages[start], messages[start + 1 : end])
         )
-        drop_until = end
+        spans_to_delete.append((start, end))
 
     if folded_lines:
         base_user = messages[0].content
@@ -987,7 +1012,8 @@ def _compact_history_for_small_context(
         else:
             new_user_content = base_user + _PRIOR_STEPS_MARKER + "\n".join(folded_lines)
         messages[0] = messages[0].model_copy(update={"content": new_user_content})
-        del messages[1:drop_until]
+        for start, end in reversed(spans_to_delete):
+            del messages[start:end]
 
 
 def _is_noop_result(tool_name: str, arguments: dict[str, Any], result: dict[str, Any]) -> bool:
@@ -1764,8 +1790,9 @@ class TaskPlanner:
                         result_dict = dict(result_dict)
                         result_dict["hint"] = (
                             "Target app could not be opened or is not installed. Do NOT retry "
-                            "open_or_focus_app, call ui_snapshot, or call other tools; stop now "
-                            "and report honestly."
+                            "open_or_focus_app or call ui_snapshot/system_control; only fall "
+                            "back to open_url if the target is a web service with a URL, "
+                            "otherwise stop now and report honestly."
                         )
                     last_noop_hint = str(
                         result_dict.get("error")
@@ -1893,11 +1920,12 @@ class TaskPlanner:
                         is_error=is_error,
                     )
                 )
-                if compact_context:
-                    _compact_history_for_small_context(messages)
 
                 if running.cancel_event.is_set():
                     return await self._finish_cancelled(running)
+
+            if compact_context:
+                _compact_history_for_small_context(messages)
 
             # Drain any steering strictly AFTER all tool responses in this turn are appended
             # so tool_call / tool_response turn ordering stays valid for Gemini API.

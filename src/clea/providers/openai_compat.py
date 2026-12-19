@@ -87,12 +87,31 @@ def _shorten_prose(text: str, *, max_len: int) -> str:
     return cut + "..."
 
 
-def _compact_schema_descriptions(obj: Any, *, max_desc: int = 72, _depth: int = 0) -> Any:
+def _compact_schema_descriptions(
+    obj: Any,
+    *,
+    max_desc: int = 72,
+    _depth: int = 0,
+    _in_named_map: bool = False,
+) -> Any:
     """Shorten overly verbose JSON Schema prose descriptions without altering structure."""
     if isinstance(obj, dict):
         compacted: dict[str, Any] = {}
         for key, val in obj.items():
-            if key in {"additionalProperties", "title"}:
+            if _in_named_map:
+                # Keys inside "properties" / "$defs" / "definitions" / "patternProperties"
+                # are user-defined parameter or type names (e.g. "title", "description",
+                # "additionalProperties"), never JSON Schema metadata keywords.
+                compacted[key] = _compact_schema_descriptions(
+                    val,
+                    max_desc=max_desc,
+                    _depth=_depth,
+                    _in_named_map=False,
+                )
+                continue
+            if key == "title" and isinstance(val, str):
+                continue
+            if key == "additionalProperties" and isinstance(val, bool):
                 continue
             if key == "description" and isinstance(val, str):
                 # Drop deeply nested parameter prose (e.g. inside array item schemas) where
@@ -101,16 +120,28 @@ def _compact_schema_descriptions(obj: Any, *, max_desc: int = 72, _depth: int = 
                     continue
                 compacted[key] = _shorten_prose(val, max_len=max_desc)
             else:
-                next_depth = _depth + 1 if key in {"properties", "items"} else _depth
+                next_depth = (
+                    _depth + 1 if key in {"properties", "items", "additionalProperties"} else _depth
+                )
                 compacted[key] = _compact_schema_descriptions(
                     val,
                     max_desc=max_desc,
                     _depth=next_depth,
+                    _in_named_map=(
+                        key in {"properties", "patternProperties", "$defs", "definitions"}
+                        and isinstance(val, dict)
+                    ),
                 )
         return compacted
     if isinstance(obj, list):
         return [
-            _compact_schema_descriptions(item, max_desc=max_desc, _depth=_depth) for item in obj
+            _compact_schema_descriptions(
+                item,
+                max_desc=max_desc,
+                _depth=_depth,
+                _in_named_map=False,
+            )
+            for item in obj
         ]
     return obj
 
