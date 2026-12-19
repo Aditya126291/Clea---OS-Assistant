@@ -167,8 +167,7 @@ def _infer_fact_category(text: str) -> FactCategory:
     if any(kw in low for kw in ("project", "repo", "repository", "clea", "codebase", "building")):
         return "project"
     if any(
-        kw in low
-        for kw in ("workflow", "commit", "worktree", "branch", "always run", "before ")
+        kw in low for kw in ("workflow", "commit", "worktree", "branch", "always run", "before ")
     ):
         return "workflow"
     return "preference"
@@ -318,20 +317,22 @@ class FactBankReconciler:
         self.provider = provider
         self.llm_timeout_seconds = max(0.05, float(llm_timeout_seconds))
 
+    _CACHED_RESPONSE_FORMAT: dict[str, Any] | None = None
+
     def _get_response_format_kwargs(self) -> dict[str, Any]:
         if self.provider is None:
             return {}
-        schema = _inline_schema_defs(ReconciliationBatch.model_json_schema())
-        response_format = {
-            "type": "text",
-            "mime_type": "application/json",
-            "schema": schema,
-        }
         sig = inspect.signature(self.provider.stream_turn)
         if "response_format" in sig.parameters or any(
             p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
         ):
-            return {"response_format": response_format}
+            if self._CACHED_RESPONSE_FORMAT is None:
+                type(self)._CACHED_RESPONSE_FORMAT = {
+                    "type": "text",
+                    "mime_type": "application/json",
+                    "schema": _inline_schema_defs(ReconciliationBatch.model_json_schema()),
+                }
+            return {"response_format": self._CACHED_RESPONSE_FORMAT}
         return {}
 
     async def _call_llm_reconciler(

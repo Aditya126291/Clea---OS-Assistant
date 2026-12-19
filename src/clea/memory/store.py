@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import shutil
 import threading
@@ -38,11 +39,12 @@ from clea.memory.retrieval import (
     EmbedFn,
     blend_scores,
     build_search_snippet,
-    cosine_similarity,
     field_coverage,
+    normalize_vector,
     score_conversation_lexical,
     score_memory_lexical,
     tokenize_query,
+    unit_cosine_similarity,
 )
 from clea.memory.three_tier import build_extractive_session_summary
 from clea.paths import default_data_dir
@@ -91,6 +93,15 @@ _ENTRY_FALLBACK_RE = re.compile(
     r"^-\s*(?:\[(?P<id>[^\]]+)\]\s*)?(?:[\(\[](?P<date>\d{4}-\d{2}-\d{2})?(?:,\s*|\s+)?(?P<source>stated|confirmed|inferred-low-confidence)?[\)\]]\s*)?(?P<text>.+)$"
 )
 _SESSION_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+_EPISODE_SESSION_RE = re.compile(
+    r"^### Session `(?P<sid>[^`]+)` \((?P<time>[^)]+)\)"
+    r"(?P<trivial_tag>\s*\[trivial\])?\s*\n(?P<body>.+?)(?=\n###|\Z)",
+    re.M | re.S,
+)
+_ARCHIVE_ENTRY_RE = re.compile(
+    r"^-\s*\[(?P<id>[^\]]+)\]\s*\((?P<date>[^,]+),\s*(?P<source>[^)]+)\)\s*(?P<text>.*?)(?:\s*\(archived:\s*(?P<archived_at>[^)]+)\))?$",
+    re.M,
+)
 
 
 def _format_time_local(dt: datetime) -> str:
@@ -164,6 +175,14 @@ class MemoryStore:
         self.token_cap = token_cap
         self._init_lock = threading.Lock()
         self._initialized = False
+        self._cache_lock = threading.Lock()
+        self._long_term_cache: tuple[tuple[int, int] | None, str] | None = None
+        self._episode_file_cache: dict[str, tuple[tuple[int, int], list[dict[str, Any]]]] = {}
+        self._transcript_meta_cache: dict[
+            str, tuple[tuple[int, int], dict[str, Any], str | None, str]
+        ] = {}
+        self._injected_ctx_cache: tuple[tuple[Any, ...], str] | None = None
+
     @property
     def _prune_lock(self) -> threading.Lock:
         return _get_dir_prune_lock(self.base_dir)
@@ -388,11 +407,29 @@ class MemoryStore:
             lines.append("")
         return "\n".join(lines).rstrip() + "\n"
 
+    @staticmethod
+    def _file_stat_sig(path: Path) -> tuple[int, int] | None:
+        try:
+            st = path.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
     def read_long_term(self) -> str:
-        """Read MEMORY.md, returning an empty string if missing."""
-        if not self.long_term_path.exists():
+        """Read MEMORY.md, returning an empty string if missing (mtime+size cached)."""
+        sig = self._file_stat_sig(self.long_term_path)
+        if sig is None:
+            with self._cache_lock:
+                self._long_term_cache = None
             return ""
-        return self.long_term_path.read_text(encoding="utf-8")
+        with self._cache_lock:
+            cached = self._long_term_cache
+            if cached is not None and cached[0] == sig:
+                return cached[1]
+        text = self.long_term_path.read_text(encoding="utf-8")
+        with self._cache_lock:
+            self._long_term_cache = (sig, text)
+        return text
 
     def write_long_term(self, content: str) -> Path:
         """Overwrite MEMORY.md atomically, keeping MEMORY.md.bak."""
@@ -407,6 +444,10 @@ class MemoryStore:
         tmp_path = self.long_term_path.with_name(f"{self.long_term_path.name}.tmp.{uuid4().hex}")
         tmp_path.write_text(content, encoding="utf-8")
         _atomic_replace_file(tmp_path, self.long_term_path)
+        sig = self._file_stat_sig(self.long_term_path)
+        with self._cache_lock:
+            self._long_term_cache = (sig, content) if sig is not None else None
+            self._injected_ctx_cache = None
         return self.long_term_path
 
     # --- Section Parsing & Formatting ---
@@ -847,6 +888,9 @@ class MemoryStore:
                         )
                         updated_content = pattern.sub(lambda _, b=new_block: b, content, count=1)
                         ep_file.write_text(updated_content, encoding="utf-8")
+                        with self._cache_lock:
+                            self._episode_file_cache.pop(str(ep_file), None)
+                            self._injected_ctx_cache = None
                         if not trivial:
                             self._embed_item_if_needed(f"episode:{s}", summary.strip())
                         self._sync_episodic_session_db(session_id=s, summary=summary, dt=dt)
@@ -864,10 +908,49 @@ class MemoryStore:
         with path.open("a", encoding="utf-8") as handle:
             handle.write("".join(chunks))
 
+        with self._cache_lock:
+            self._episode_file_cache.pop(str(path), None)
+            self._injected_ctx_cache = None
+
         if not trivial:
             self._embed_item_if_needed(f"episode:{session_id}", summary.strip())
         self._sync_episodic_session_db(session_id=session_id, summary=summary, dt=dt)
         return path
+
+    def _parse_episode_file_cached(self, path: Path) -> list[dict[str, Any]]:
+        sig = self._file_stat_sig(path)
+        if sig is None:
+            return []
+        key = str(path)
+        with self._cache_lock:
+            cached = self._episode_file_cache.get(key)
+            if cached is not None and cached[0] == sig:
+                return cached[1]
+        content = path.read_text(encoding="utf-8")
+        matches = list(_EPISODE_SESSION_RE.finditer(content))
+        parsed: list[dict[str, Any]] = []
+        for m in reversed(matches):
+            body_text = m.group("body").strip()
+            is_trivial = (
+                bool(m.group("trivial_tag"))
+                or body_text.startswith("Short session")
+                or "greeting session" in body_text.lower()
+                or "nothing discussed" in body_text.lower()
+            )
+            parsed.append(
+                {
+                    "date": path.stem,
+                    "session_id": m.group("sid"),
+                    "time": m.group("time"),
+                    "summary": body_text,
+                    "trivial": is_trivial,
+                }
+            )
+        with self._cache_lock:
+            if len(self._episode_file_cache) > 256:
+                self._episode_file_cache.clear()
+            self._episode_file_cache[key] = (sig, parsed)
+        return parsed
 
     def get_recent_episodes(self, limit: int = 5) -> list[dict[str, Any]]:
         """Return the most recent episode summaries across all episode files, newest first."""
@@ -881,32 +964,9 @@ class MemoryStore:
         )
 
         episodes: list[dict[str, Any]] = []
-        session_re = re.compile(
-            r"^### Session `(?P<sid>[^`]+)` \((?P<time>[^)]+)\)"
-            r"(?P<trivial_tag>\s*\[trivial\])?\s*\n(?P<body>.+?)(?=\n###|\Z)",
-            re.M | re.S,
-        )
-
         for f in day_files:
-            content = f.read_text(encoding="utf-8")
-            matches = list(session_re.finditer(content))
-            for m in reversed(matches):
-                body_text = m.group("body").strip()
-                is_trivial = (
-                    bool(m.group("trivial_tag"))
-                    or body_text.startswith("Short session")
-                    or "greeting session" in body_text.lower()
-                    or "nothing discussed" in body_text.lower()
-                )
-                episodes.append(
-                    {
-                        "date": f.stem,
-                        "session_id": m.group("sid"),
-                        "time": m.group("time"),
-                        "summary": body_text,
-                        "trivial": is_trivial,
-                    }
-                )
+            for item in self._parse_episode_file_cached(f):
+                episodes.append(dict(item))
                 if limit > 0 and len(episodes) >= limit:
                     return episodes
 
@@ -917,12 +977,8 @@ class MemoryStore:
         if not self.archive_path.exists():
             return [], ""
         raw_text = self.archive_path.read_text(encoding="utf-8")
-        entry_re = re.compile(
-            r"^-\s*\[(?P<id>[^\]]+)\]\s*\((?P<date>[^,]+),\s*(?P<source>[^)]+)\)\s*(?P<text>.*?)(?:\s*\(archived:\s*(?P<archived_at>[^)]+)\))?$",
-            re.M,
-        )
         entries: list[dict[str, Any]] = []
-        for m in entry_re.finditer(raw_text):
+        for m in _ARCHIVE_ENTRY_RE.finditer(raw_text):
             entries.append(
                 {
                     "id": m.group("id"),
@@ -935,6 +991,25 @@ class MemoryStore:
             )
         return entries, raw_text
 
+    def _episodes_dir_signature(self) -> tuple[tuple[str, int, int], ...]:
+        if not self.episodes_dir.is_dir():
+            return ()
+        entries: list[tuple[str, int, int]] = []
+        try:
+            with os.scandir(self.episodes_dir) as scanner:
+                for entry in scanner:
+                    name = entry.name
+                    if name.endswith(".md") and _DAY_RE.fullmatch(name[:-3]):
+                        try:
+                            st = entry.stat()
+                            entries.append((name, st.st_mtime_ns, st.st_size))
+                        except OSError:
+                            continue
+        except OSError:
+            return ()
+        entries.sort(reverse=True)
+        return tuple(entries)
+
     def build_injected_context(
         self,
         max_episodes: int = 5,
@@ -946,70 +1021,95 @@ class MemoryStore:
         active_chat_turns: int = 10,
     ) -> str:
         """Combine size-capped MEMORY.md and recent episodes, plus optional voice/chat context."""
-        parts: list[str] = []
-        long_term = self.read_long_term().strip()
-        if long_term:
-            parts.append(long_term)
+        cache_key: tuple[Any, ...] = (
+            max_episodes,
+            token_cap,
+            self._file_stat_sig(self.long_term_path),
+            self._episodes_dir_signature(),
+            self.memory_db.get_cache_signature(),
+        )
+        combined: str | None = None
+        with self._cache_lock:
+            cached_ctx = self._injected_ctx_cache
+            if cached_ctx is not None and cached_ctx[0] == cache_key:
+                combined = cached_ctx[1]
 
-        episodes = self.get_recent_episodes(limit=max_episodes)
-        if episodes:
-            ep_lines = ["\n## Recent Episodes"]
-            for ep in episodes:
-                ep_lines.append(
-                    f"- **{ep['date']} {ep['time']} ({ep['session_id'][:8]}):** {ep['summary']}"
-                )
-            parts.append("\n".join(ep_lines))
+        if combined is None:
+            parts: list[str] = []
+            long_term = self.read_long_term().strip()
+            if long_term:
+                parts.append(long_term)
 
-        combined = "\n\n".join(parts)
-        if estimate_tokens(combined) > token_cap:
-            while episodes and estimate_tokens(combined) > token_cap:
-                episodes.pop()
+            episodes = self.get_recent_episodes(limit=max_episodes)
+            if episodes:
                 ep_lines = ["\n## Recent Episodes"]
                 for ep in episodes:
                     ep_lines.append(
                         f"- **{ep['date']} {ep['time']} ({ep['session_id'][:8]}):** {ep['summary']}"
                     )
-                combined = long_term + ("\n\n" + "\n".join(ep_lines) if episodes else "")
+                parts.append("\n".join(ep_lines))
 
-        active_facts_ctx = ""
-        if self.db_path.exists():
-            try:
-                active_facts_ctx = self.memory_db.format_active_facts_context(limit=25).strip()
-            except Exception as exc:
-                logger.debug("Skipping SQLite active facts injection: %s", exc)
+            combined = "\n\n".join(parts)
+            if estimate_tokens(combined) > token_cap:
+                while episodes and estimate_tokens(combined) > token_cap:
+                    episodes.pop()
+                    ep_lines = ["\n## Recent Episodes"]
+                    for ep in episodes:
+                        ep_lines.append(
+                            f"- **{ep['date']} {ep['time']} ({ep['session_id'][:8]}):** "
+                            f"{ep['summary']}"
+                        )
+                    combined = long_term + ("\n\n" + "\n".join(ep_lines) if episodes else "")
 
-        if active_facts_ctx:
-            candidate = (
-                f"{combined}\n\n{active_facts_ctx}".strip() if combined else active_facts_ctx
-            )
-            while episodes and estimate_tokens(candidate) > token_cap:
-                episodes.pop()
-                ep_lines = ["\n## Recent Episodes"]
-                for ep in episodes:
-                    ep_lines.append(
-                        f"- **{ep['date']} {ep['time']} ({ep['session_id'][:8]}):** {ep['summary']}"
-                    )
-                combined = long_term + ("\n\n" + "\n".join(ep_lines) if episodes else "")
+            active_facts_ctx = ""
+            if self.db_path.exists():
+                try:
+                    active_facts_ctx = self.memory_db.format_active_facts_context(limit=25).strip()
+                except Exception as exc:
+                    logger.debug("Skipping SQLite active facts injection: %s", exc)
+
+            if active_facts_ctx:
                 candidate = (
                     f"{combined}\n\n{active_facts_ctx}".strip() if combined else active_facts_ctx
                 )
-
-            if estimate_tokens(candidate) <= token_cap:
-                combined = candidate
-            else:
-                fact_lines = active_facts_ctx.splitlines()
-                while len(fact_lines) > 2:
-                    fact_lines.pop()
-                    trimmed_facts = "\n".join(fact_lines)
+                while episodes and estimate_tokens(candidate) > token_cap:
+                    episodes.pop()
+                    ep_lines = ["\n## Recent Episodes"]
+                    for ep in episodes:
+                        ep_lines.append(
+                            f"- **{ep['date']} {ep['time']} ({ep['session_id'][:8]}):** "
+                            f"{ep['summary']}"
+                        )
+                    combined = long_term + ("\n\n" + "\n".join(ep_lines) if episodes else "")
                     candidate = (
-                        f"{combined}\n\n{trimmed_facts}".strip() if combined else trimmed_facts
+                        f"{combined}\n\n{active_facts_ctx}".strip()
+                        if combined
+                        else active_facts_ctx
                     )
-                    if estimate_tokens(candidate) <= token_cap:
-                        combined = candidate
-                        break
+
+                if estimate_tokens(candidate) <= token_cap:
+                    combined = candidate
                 else:
-                    if not combined and estimate_tokens(candidate) <= token_cap:
-                        combined = candidate
+                    fact_lines = active_facts_ctx.splitlines()
+                    while len(fact_lines) > 2:
+                        fact_lines.pop()
+                        trimmed_facts = "\n".join(fact_lines)
+                        candidate = (
+                            f"{combined}\n\n{trimmed_facts}".strip() if combined else trimmed_facts
+                        )
+                        if estimate_tokens(candidate) <= token_cap:
+                            combined = candidate
+                            break
+                    else:
+                        if not combined and estimate_tokens(candidate) <= token_cap:
+                            combined = candidate
+
+            combined = combined.strip()
+            with self._cache_lock:
+                self._injected_ctx_cache = (cache_key, combined)
+
+        if not include_voice_tail and not active_conversation_id:
+            return combined
 
         extra_sections: list[str] = []
         if include_voice_tail and voice_tail_turns > 0:
@@ -1136,43 +1236,86 @@ class MemoryStore:
         with path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(msg_obj, ensure_ascii=False) + "\n")
 
+        with self._cache_lock:
+            self._transcript_meta_cache.pop(str(path), None)
         return path
 
-    def list_transcripts(self, limit: int = 50) -> list[dict[str, Any]]:
-        """List session transcripts newest first based on file modified time."""
+    def _list_transcripts_with_meta(
+        self, limit: int = 50
+    ) -> list[tuple[dict[str, Any], str | None, str]]:
+        """List transcript metadata plus cached last-message timestamp and file stem."""
         if not self.transcripts_dir.is_dir():
             return []
 
-        files = sorted(
-            self.transcripts_dir.glob("*.jsonl"),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
+        file_stats: list[tuple[Path, str, int, int]] = []
+        try:
+            with os.scandir(self.transcripts_dir) as scanner:
+                for de in scanner:
+                    name = de.name
+                    if not name.endswith(".jsonl"):
+                        continue
+                    try:
+                        st = de.stat()
+                    except OSError:
+                        continue
+                    file_stats.append((Path(de.path), name[:-6], st.st_mtime_ns, st.st_size))
+        except OSError:
+            return []
+        file_stats.sort(key=lambda item: item[2], reverse=True)
 
-        results: list[dict[str, Any]] = []
-        target_files = files if limit <= 0 else files[:limit]
-        for f in target_files:
+        results: list[tuple[dict[str, Any], str | None, str]] = []
+        target_files = file_stats if limit <= 0 else file_stats[:limit]
+        for f, stem, mtime_ns, size in target_files:
+            sig = (mtime_ns, size)
+            key = str(f)
+            with self._cache_lock:
+                cached_meta = self._transcript_meta_cache.get(key)
+            if cached_meta is not None and cached_meta[0] == sig:
+                results.append((dict(cached_meta[1]), cached_meta[2], cached_meta[3]))
+                continue
             try:
                 with f.open("r", encoding="utf-8") as handle:
                     first_line = handle.readline()
                     if not first_line:
                         continue
                     header = json.loads(first_line)
-                    line_count = sum(1 for _ in handle)
-                    results.append(
-                        {
-                            "session_id": header.get("session_id", f.stem),
-                            "started_at": header.get("started_at", ""),
-                            "title": header.get("title", "Conversation"),
-                            "pinned": bool(header.get("pinned", False)),
-                            "updated_at": header.get("updated_at", header.get("started_at", "")),
-                            "message_count": line_count,
-                        }
-                    )
+                    line_count = 0
+                    last_nonempty_line = ""
+                    for line in handle:
+                        line_count += 1
+                        stripped = line.strip()
+                        if stripped:
+                            last_nonempty_line = stripped
+                    last_msg_ts: str | None = ""
+                    if last_nonempty_line:
+                        try:
+                            last_obj = json.loads(last_nonempty_line)
+                            if isinstance(last_obj, dict):
+                                last_msg_ts = str(last_obj.get("timestamp") or "")
+                        except json.JSONDecodeError:
+                            # Signal caller to fall back to full transcript scan if tail is corrupt.
+                            last_msg_ts = None
+                    entry = {
+                        "session_id": header.get("session_id", stem),
+                        "started_at": header.get("started_at", ""),
+                        "title": header.get("title", "Conversation"),
+                        "pinned": bool(header.get("pinned", False)),
+                        "updated_at": header.get("updated_at", header.get("started_at", "")),
+                        "message_count": line_count,
+                    }
+                    with self._cache_lock:
+                        if len(self._transcript_meta_cache) > 1024:
+                            self._transcript_meta_cache.clear()
+                        self._transcript_meta_cache[key] = (sig, entry, last_msg_ts, stem)
+                    results.append((dict(entry), last_msg_ts, stem))
             except Exception:
                 continue
 
         return results
+
+    def list_transcripts(self, limit: int = 50) -> list[dict[str, Any]]:
+        """List session transcripts newest first based on file modified time."""
+        return [entry for entry, _, _ in self._list_transcripts_with_meta(limit=limit)]
 
     def append_voice_companion_call(
         self,
@@ -1353,6 +1496,8 @@ class MemoryStore:
             handle.write(json.dumps(header, ensure_ascii=False) + "\n")
             handle.write(rest)
         _atomic_replace_file(tmp, path)
+        with self._cache_lock:
+            self._transcript_meta_cache.pop(str(path), None)
         return header
 
     def delete_transcript(self, session_id: str, *, delete_episodes: bool = False) -> Path:
@@ -1369,6 +1514,8 @@ class MemoryStore:
         if dst_path.exists():
             dst_path.unlink()
         shutil.move(str(src_path), str(dst_path))
+        with self._cache_lock:
+            self._transcript_meta_cache.pop(str(src_path), None)
 
         meta_path = self.trash_dir / f"{session_id}.meta.json"
         meta_data = {
@@ -1397,6 +1544,8 @@ class MemoryStore:
                 if dst.exists():
                     dst.unlink()
                 shutil.move(str(p), str(dst))
+                with self._cache_lock:
+                    self._transcript_meta_cache.pop(str(p), None)
                 meta_path = self.trash_dir / f"{sid}.meta.json"
                 meta_data = {
                     "session_id": sid,
@@ -1423,6 +1572,8 @@ class MemoryStore:
                 if dst.exists():
                     dst.unlink()
                 shutil.move(str(src), str(dst))
+                with self._cache_lock:
+                    self._transcript_meta_cache.pop(str(dst), None)
                 self._restore_episode_from_trash(session_id)
                 (self.trash_dir / f"{session_id}.meta.json").unlink(missing_ok=True)
                 restored.append(session_id)
@@ -1435,6 +1586,8 @@ class MemoryStore:
                     if dst.exists():
                         dst.unlink()
                     shutil.move(str(p), str(dst))
+                    with self._cache_lock:
+                        self._transcript_meta_cache.pop(str(dst), None)
                     self._restore_episode_from_trash(sid)
                     (self.trash_dir / f"{sid}.meta.json").unlink(missing_ok=True)
                     restored.append(sid)
@@ -1643,9 +1796,7 @@ class MemoryStore:
                         excess = len(kept_audit) - effective_max_entries
                         pruned_audit += excess
                         kept_audit = (
-                            kept_audit[-effective_max_entries:]
-                            if effective_max_entries > 0
-                            else []
+                            kept_audit[-effective_max_entries:] if effective_max_entries > 0 else []
                         )
 
                     if pruned_audit > 0 or len(kept_audit) < len(lines):
@@ -1723,6 +1874,9 @@ class MemoryStore:
                         f.write_text(new_content + "\n", encoding="utf-8")
                     else:
                         f.unlink()
+                    with self._cache_lock:
+                        self._episode_file_cache.pop(str(f), None)
+                        self._injected_ctx_cache = None
                     modified = True
             except Exception as exc:
                 logger.warning("Error deleting episode for session %s: %s", session_id, exc)
@@ -1756,6 +1910,9 @@ class MemoryStore:
                         day_path.write_text(
                             f"{current_text.rstrip()}\n\n{raw_entry.strip()}\n", encoding="utf-8"
                         )
+                with self._cache_lock:
+                    self._episode_file_cache.pop(str(day_path), None)
+                    self._injected_ctx_cache = None
             ep_backup.unlink(missing_ok=True)
             return True
         except Exception as exc:
@@ -1876,20 +2033,25 @@ class MemoryStore:
         including associated Episode summaries.
         """
         conversations: list[dict[str, Any]] = []
-        transcripts = [
-            t
-            for t in self.list_transcripts(limit=0)
-            if t.get("session_id") != VOICE_COMPANION_SESSION_ID
+        transcripts_meta = [
+            (item, last_ts, file_stem)
+            for item, last_ts, file_stem in self._list_transcripts_with_meta(limit=0)
+            if item.get("session_id") != VOICE_COMPANION_SESSION_ID
         ]
         episode_map = self._get_episode_summary_map()
         cap = max(1, min(int(limit), 100)) if limit is not None else None
 
-        if transcripts:
-            for item in transcripts:
+        if transcripts_meta:
+            for item, cached_last_ts, file_stem in transcripts_meta:
                 sid = str(item["session_id"])
-                full = self.get_transcript(sid)
-                if not full:
-                    continue
+                if cached_last_ts is None or sid != file_stem:
+                    full = self.get_transcript(sid)
+                    if not full:
+                        continue
+                    messages = full.get("messages", [])
+                    last_msg_ts = str(messages[-1].get("timestamp", "")) if messages else ""
+                else:
+                    last_msg_ts = cached_last_ts
                 started = str(item.get("started_at", ""))
                 dt_obj: datetime | None = None
                 try:
@@ -1899,10 +2061,7 @@ class MemoryStore:
 
                 date_str = dt_obj.date().isoformat() if dt_obj else "unknown"
                 last_time_str = ""
-                messages = full.get("messages", [])
-                last_msg_ts = ""
-                if messages:
-                    last_msg_ts = str(messages[-1].get("timestamp", ""))
+                if last_msg_ts:
                     try:
                         last_time_str = _format_time_local(datetime.fromisoformat(last_msg_ts))
                     except Exception:
@@ -1916,7 +2075,7 @@ class MemoryStore:
                     if last_msg_ts
                     else header_updated
                 )
-                resolved_sid = self.resolve_session_id(sid)
+                resolved_sid = sid if sid == file_stem else self.resolve_session_id(sid)
                 ep_summary = episode_map.get(sid) or episode_map.get(resolved_sid) or ""
                 turn_count = (int(item.get("message_count", 0)) + 1) // 2
 
@@ -1988,8 +2147,9 @@ class MemoryStore:
         resolved_sid: str,
         messages: list[dict[str, Any]],
         episode_map: dict[str, str],
-    ) -> tuple[str, list[list[float]]]:
-        """Collect Episode summary text and cached vectors associated with a conversation."""
+        include_vectors: bool = True,
+    ) -> tuple[str, list[Any]]:
+        """Collect Episode summary text and cached unit vectors associated with a conversation."""
         candidate_sids: list[str] = []
         for s in (session_id, resolved_sid):
             if s and s not in candidate_sids:
@@ -2001,7 +2161,7 @@ class MemoryStore:
                     candidate_sids.append(cid)
 
         summaries: list[str] = []
-        vectors: list[list[float]] = []
+        vectors: list[Any] = []
         seen_summaries: set[str] = set()
         for s in candidate_sids:
             ep_text = episode_map.get(s, "").strip()
@@ -2010,9 +2170,10 @@ class MemoryStore:
             if ep_text not in seen_summaries:
                 summaries.append(ep_text)
                 seen_summaries.add(ep_text)
-            vec = self.embedding_store.get_vector(f"episode:{s}", expected_text=ep_text)
-            if vec is not None:
-                vectors.append(vec)
+            if include_vectors:
+                vec = self.embedding_store.get_unit_vector(f"episode:{s}", expected_text=ep_text)
+                if vec is not None:
+                    vectors.append(vec)
         return "\n".join(summaries), vectors
 
     def search_conversations(self, query: str, limit: int = 8) -> list[dict[str, Any]]:
@@ -2043,13 +2204,14 @@ class MemoryStore:
             query_vec = self.embedding_provider.embed(q_raw)
         except Exception as exc:
             logger.debug("Query embedding skipped: %s", exc)
+        query_unit = normalize_vector(query_vec)
 
         if not self.transcripts_dir.is_dir():
             return []
 
         episode_map = self._get_episode_summary_map()
 
-        # Precompute Durable Facts (lexical coverage, tokens, and cached vectors) once.
+        # Precompute Durable Facts (lexical coverage, tokens, and cached unit vectors) once.
         fact_records: list[dict[str, Any]] = []
         for entries in self.parse_sections().values():
             for entry in entries:
@@ -2063,25 +2225,37 @@ class MemoryStore:
                         "text": f_text,
                         "tokens": f_tokens,
                         "cov": field_coverage(q_tokens, q_lower, f_text),
-                        "vector": self.embedding_store.get_vector(
-                            f"fact:{entry.id}", expected_text=f_text
+                        "vector": (
+                            self.embedding_store.get_unit_vector(
+                                f"fact:{entry.id}", expected_text=f_text
+                            )
+                            if query_unit is not None
+                            else None
                         ),
                     }
                 )
 
-        files = sorted(
-            self.transcripts_dir.glob("*.jsonl"),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
+        file_entries: list[tuple[Path, str, float]] = []
+        try:
+            with os.scandir(self.transcripts_dir) as scanner:
+                for de in scanner:
+                    if not de.name.endswith(".jsonl"):
+                        continue
+                    try:
+                        file_entries.append((Path(de.path), de.name[:-6], de.stat().st_mtime))
+                    except OSError:
+                        continue
+        except OSError:
+            return []
+        file_entries.sort(key=lambda item: item[2], reverse=True)
 
         scored_hits: list[tuple[float, float, str, dict[str, Any]]] = []
-        for f in files:
-            tr = self._read_transcript_file(f, f.stem)
+        for f, stem, _mtime in file_entries:
+            tr = self._read_transcript_file(f, stem)
             if not tr:
                 continue
-            sid = str(tr.get("session_id") or f.stem)
-            resolved_sid = self.resolve_session_id(sid)
+            sid = str(tr.get("session_id") or stem)
+            resolved_sid = sid if sid == stem else self.resolve_session_id(sid)
             default_title = (
                 VOICE_COMPANION_TITLE if sid == VOICE_COMPANION_SESSION_ID else "Conversation"
             )
@@ -2103,6 +2277,7 @@ class MemoryStore:
                 resolved_sid=resolved_sid,
                 messages=msgs,
                 episode_map=episode_map,
+                include_vectors=query_unit is not None,
             )
 
             turn_texts: list[str] = []
@@ -2162,8 +2337,10 @@ class MemoryStore:
 
             candidate_vecs = ep_vecs + linked_fact_vecs
             semantic_score: float | None = None
-            if query_vec is not None and candidate_vecs:
-                semantic_score = max(cosine_similarity(query_vec, vec) for vec in candidate_vecs)
+            if query_unit is not None and candidate_vecs:
+                semantic_score = max(
+                    unit_cosine_similarity(query_unit, vec) for vec in candidate_vecs
+                )
 
             if lexical_score <= 0.0 and (semantic_score is None or semantic_score < 0.25):
                 continue
@@ -2354,6 +2531,7 @@ class MemoryStore:
             query_vec = self.embedding_provider.embed(q_raw)
         except Exception as exc:
             logger.debug("Query embedding skipped in search_memory: %s", exc)
+        query_unit = normalize_vector(query_vec)
 
         candidates: list[tuple[float, str, str, dict[str, Any]]] = []
 
@@ -2368,10 +2546,13 @@ class MemoryStore:
                     text=f_text,
                     weight=WEIGHT_FACT,
                 )
-                vec = self.embedding_store.get_vector(f"fact:{entry.id}", expected_text=f_text)
                 sem: float | None = None
-                if query_vec is not None and vec is not None:
-                    sem = cosine_similarity(query_vec, vec)
+                if query_unit is not None:
+                    vec = self.embedding_store.get_unit_vector(
+                        f"fact:{entry.id}", expected_text=f_text
+                    )
+                    if vec is not None:
+                        sem = unit_cosine_similarity(query_unit, vec)
 
                 if lex <= 0.0 and (sem is None or sem < 0.25):
                     continue
@@ -2409,10 +2590,11 @@ class MemoryStore:
                 text=summary,
                 weight=WEIGHT_EPISODE,
             )
-            vec = self.embedding_store.get_vector(f"episode:{sid}", expected_text=summary)
             sem = None
-            if query_vec is not None and vec is not None:
-                sem = cosine_similarity(query_vec, vec)
+            if query_unit is not None:
+                vec = self.embedding_store.get_unit_vector(f"episode:{sid}", expected_text=summary)
+                if vec is not None:
+                    sem = unit_cosine_similarity(query_unit, vec)
 
             if lex <= 0.0 and (sem is None or sem < 0.25):
                 continue

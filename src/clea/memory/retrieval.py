@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import re
+import threading
 import urllib.request
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -223,36 +224,55 @@ def token_match_score(token: str, text_lower: str, text_tokens: set[str]) -> flo
     return 0.0
 
 
-def field_coverage(query_tokens: list[str], query_lower: str, text: str) -> float:
-    """Compute query token coverage in [0.0, 1.0] for a single text field."""
+def _field_coverage_with_parts(
+    query_tokens: list[str],
+    query_lower: str,
+    text: str,
+) -> tuple[float, str, set[str]]:
+    """Compute query coverage and return (coverage, text_lower, text_tokens) for reuse."""
     if not text:
-        return 0.0
+        return 0.0, "", set()
     text_lower = text.lower()
     if not query_tokens:
-        return 1.0 if (query_lower and query_lower in text_lower) else 0.0
-
-    text_tokens = set(tokenize_all(text_lower))
+        return (1.0 if (query_lower and query_lower in text_lower) else 0.0), text_lower, set()
+    text_tokens = set(_TOKEN_RE.findall(text_lower))
     total = sum(token_match_score(tok, text_lower, text_tokens) for tok in query_tokens)
     cov = total / len(query_tokens)
     if len(query_lower) >= 3 and query_lower in text_lower:
         cov = min(1.0, cov + 0.15)
-    return min(1.0, cov)
+    return min(1.0, cov), text_lower, text_tokens
+
+
+def field_coverage(query_tokens: list[str], query_lower: str, text: str) -> float:
+    """Compute query token coverage in [0.0, 1.0] for a single text field."""
+    cov, _, _ = _field_coverage_with_parts(query_tokens, query_lower, text)
+    return cov
 
 
 def _overall_query_coverage(
     query_tokens: list[str],
     query_lower: str,
     texts: Sequence[str],
+    *,
+    pre_lowers: Sequence[str] = (),
+    pre_tokens: Sequence[set[str]] = (),
 ) -> float:
     """Compute combined coverage of query tokens across all fields of a candidate."""
-    non_empty = [t for t in texts if t]
-    if not non_empty:
+    lower_parts = [p for p in pre_lowers if p]
+    extra_non_empty = [t for t in texts if t]
+    if not lower_parts and not extra_non_empty:
         return 0.0
-    combined_lower = "\n".join(t.lower() for t in non_empty)
+    extra_lowers = [t.lower() for t in extra_non_empty]
+    combined_lower = "\n".join([*lower_parts, *extra_lowers])
     if not query_tokens:
         return 1.0 if (query_lower and query_lower in combined_lower) else 0.0
 
-    combined_tokens = set(tokenize_all(combined_lower))
+    combined_tokens: set[str] = set()
+    for tok_set in pre_tokens:
+        if tok_set:
+            combined_tokens.update(tok_set)
+    for low in extra_lowers:
+        combined_tokens.update(_TOKEN_RE.findall(low))
     total = sum(token_match_score(tok, combined_lower, combined_tokens) for tok in query_tokens)
     return min(1.0, total / len(query_tokens))
 
@@ -272,15 +292,21 @@ def score_conversation_lexical(
 
     Returns ``(normalized_lexical_score, total_coverage, breakdown_dict)``.
     """
-    cov_title = field_coverage(query_tokens, query_lower, title)
-    cov_episode = field_coverage(query_tokens, query_lower, episode_summary)
+    cov_title, title_lower, title_tokens = _field_coverage_with_parts(
+        query_tokens, query_lower, title
+    )
+    cov_episode, ep_lower, ep_tokens = _field_coverage_with_parts(
+        query_tokens, query_lower, episode_summary
+    )
     cov_fact = max(0.0, min(1.0, float(fact_cov)))
     cov_turn = max(0.0, min(1.0, float(max_turn_cov)))
 
     total_cov = _overall_query_coverage(
         query_tokens,
         query_lower,
-        [title, episode_summary, *fact_texts_for_cov, *turn_texts_for_cov],
+        [*fact_texts_for_cov, *turn_texts_for_cov],
+        pre_lowers=(title_lower, ep_lower),
+        pre_tokens=(title_tokens, ep_tokens),
     )
     if total_cov <= 0.0:
         return (
@@ -367,6 +393,27 @@ def build_search_snippet(
     prefix = "…" if start > 0 else ""
     suffix = "…" if end < len(clean) else ""
     return f"{prefix}{clean[start:end].strip()}{suffix}"
+
+
+def normalize_vector(vec: Sequence[float] | np.ndarray | None) -> np.ndarray | None:
+    """Convert vector to a unit-norm float32 1D numpy array, or None if zero/empty."""
+    if vec is None:
+        return None
+    arr = np.asarray(vec, dtype=np.float32).ravel()
+    if arr.size == 0:
+        return None
+    norm = float(np.linalg.norm(arr))
+    if norm <= 1e-12:
+        return None
+    return arr / norm
+
+
+def unit_cosine_similarity(unit_a: np.ndarray, unit_b: np.ndarray) -> float:
+    """Fast clamped cosine similarity in [0.0, 1.0] for pre-normalized float32 vectors."""
+    if unit_a.size == 0 or unit_a.size != unit_b.size:
+        return 0.0
+    sim = float(np.dot(unit_a, unit_b))
+    return max(0.0, min(1.0, sim))
 
 
 def cosine_similarity(
@@ -561,13 +608,16 @@ class EmbeddingStore:
 
     def __init__(self, path: Path) -> None:
         self.path = path
+        self._lock = threading.RLock()
         self._loaded = False
         self._items: dict[str, dict[str, Any]] = {}
+        self._unit_cache: dict[str, tuple[str, np.ndarray]] = {}
 
     def _ensure_loaded(self) -> None:
         if self._loaded:
             return
         self._loaded = True
+        self._unit_cache.clear()
         if not self.path.exists():
             self._items = {}
             return
@@ -588,51 +638,85 @@ class EmbeddingStore:
 
     def reload(self) -> None:
         """Force reload from disk."""
-        self._loaded = False
-        self._ensure_loaded()
+        with self._lock:
+            self._loaded = False
+            self._unit_cache.clear()
+            self._ensure_loaded()
 
     def get_vector(self, key: str, *, expected_text: str | None = None) -> list[float] | None:
         """Retrieve a cached vector if present and matching expected_text hash."""
-        self._ensure_loaded()
-        entry = self._items.get(key)
-        if not entry:
-            return None
-        if expected_text is not None:
-            if entry.get("text_hash") != text_hash(expected_text):
+        with self._lock:
+            self._ensure_loaded()
+            entry = self._items.get(key)
+            if not entry:
                 return None
-        vec = entry.get("vector")
-        if not isinstance(vec, list) or not vec:
-            return None
-        return [float(x) for x in vec]
+            if expected_text is not None:
+                if entry.get("text_hash") != text_hash(expected_text):
+                    return None
+            vec = entry.get("vector")
+            if not isinstance(vec, list) or not vec:
+                return None
+            return [float(x) for x in vec]
+
+    def get_unit_vector(self, key: str, *, expected_text: str | None = None) -> np.ndarray | None:
+        """Retrieve a cached pre-normalized float32 unit vector without list copying."""
+        with self._lock:
+            self._ensure_loaded()
+            entry = self._items.get(key)
+            if not entry:
+                return None
+            stored_hash = str(entry.get("text_hash") or "")
+            if expected_text is not None and stored_hash != text_hash(expected_text):
+                return None
+            cached = self._unit_cache.get(key)
+            if cached is not None and cached[0] == stored_hash:
+                return cached[1]
+            vec = entry.get("vector")
+            if not isinstance(vec, list) or not vec:
+                return None
+            unit = normalize_vector(vec)
+            if unit is None:
+                return None
+            self._unit_cache[key] = (stored_hash, unit)
+            return unit
 
     def set_vector(self, key: str, text: str, vector: Sequence[float]) -> bool:
         """Store a compact float32 vector in memory (call save() to persist)."""
         compact = _to_compact_float32_list(vector)
         if compact is None:
             return False
-        self._ensure_loaded()
-        digest = text_hash(text)
-        existing = self._items.get(key)
-        if existing and existing.get("text_hash") == digest and existing.get("vector") == compact:
-            return False
-        self._items[key] = {
-            "text_hash": digest,
-            "dims": len(compact),
-            "vector": compact,
-        }
-        return True
+        with self._lock:
+            self._ensure_loaded()
+            digest = text_hash(text)
+            existing = self._items.get(key)
+            if (
+                existing
+                and existing.get("text_hash") == digest
+                and existing.get("vector") == compact
+            ):
+                return False
+            self._items[key] = {
+                "text_hash": digest,
+                "dims": len(compact),
+                "vector": compact,
+            }
+            self._unit_cache.pop(key, None)
+            return True
 
     def remove_key(self, key: str) -> bool:
         """Remove a vector entry if present."""
-        self._ensure_loaded()
-        return self._items.pop(key, None) is not None
+        with self._lock:
+            self._ensure_loaded()
+            self._unit_cache.pop(key, None)
+            return self._items.pop(key, None) is not None
 
     def save(self) -> Path:
         """Atomically persist embeddings cache to disk."""
-        self._ensure_loaded()
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_name(f"{self.path.name}.tmp.{uuid4().hex}")
-        payload = {"version": 1, "items": self._items}
-        tmp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
-        tmp.replace(self.path)
-        return self.path
+        with self._lock:
+            self._ensure_loaded()
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_name(f"{self.path.name}.tmp.{uuid4().hex}")
+            payload = {"version": 1, "items": self._items}
+            tmp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+            tmp.replace(self.path)
+            return self.path
