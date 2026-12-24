@@ -110,6 +110,7 @@ def _format_time_local(dt: datetime) -> str:
 
 
 _DIR_PRUNE_LOCKS: dict[str, threading.Lock] = {}
+_DIR_DAILY_LOG_LOCKS: dict[str, threading.Lock] = {}
 _DIR_LOCKS_GUARD = threading.Lock()
 
 
@@ -121,6 +122,17 @@ def _get_dir_prune_lock(base_dir: Path) -> threading.Lock:
         if lock is None:
             lock = threading.Lock()
             _DIR_PRUNE_LOCKS[resolved] = lock
+        return lock
+
+
+def _get_dir_daily_log_lock(base_dir: Path) -> threading.Lock:
+    """Return a process-wide thread lock serializing daily Markdown log mutations per data dir."""
+    resolved = str(base_dir.resolve())
+    with _DIR_LOCKS_GUARD:
+        lock = _DIR_DAILY_LOG_LOCKS.get(resolved)
+        if lock is None:
+            lock = threading.Lock()
+            _DIR_DAILY_LOG_LOCKS[resolved] = lock
         return lock
 
 
@@ -187,6 +199,10 @@ class MemoryStore:
     @property
     def _prune_lock(self) -> threading.Lock:
         return _get_dir_prune_lock(self.base_dir)
+
+    @property
+    def _daily_log_lock(self) -> threading.Lock:
+        return _get_dir_daily_log_lock(self.base_dir)
 
     @property
     def embed_fn(self) -> EmbedFn | None:
@@ -286,11 +302,11 @@ class MemoryStore:
         """Persist a one-time marker indicating legacy daily-log migration is complete."""
         if self.legacy_migration_marker_path.exists():
             return
+        tmp = self.legacy_migration_marker_path.with_name(
+            f"{self.legacy_migration_marker_path.name}.tmp.{uuid4().hex}"
+        )
         try:
             self.memory_dir.mkdir(parents=True, exist_ok=True)
-            tmp = self.legacy_migration_marker_path.with_name(
-                f"{self.legacy_migration_marker_path.name}.tmp.{uuid4().hex}"
-            )
             tmp.write_text(
                 json.dumps(
                     {
@@ -303,6 +319,7 @@ class MemoryStore:
             )
             _atomic_replace_file(tmp, self.legacy_migration_marker_path)
         except Exception as exc:
+            tmp.unlink(missing_ok=True)
             logger.debug("Could not write legacy migration marker: %s", exc)
 
     def _allow_legacy_daily_log_fallback(self) -> bool:
@@ -1558,132 +1575,155 @@ class MemoryStore:
         if not target_sids:
             return {}
 
-        if backup_in_trash and self.trash_dir.is_dir():
-            for sid in target_sids:
-                (self.trash_dir / f"{sid}.daily.json").unlink(missing_ok=True)
+        with self._daily_log_lock:
+            if backup_in_trash and self.trash_dir.is_dir():
+                for sid in target_sids:
+                    (self.trash_dir / f"{sid}.daily.json").unlink(missing_ok=True)
 
-        if not self.memory_dir.is_dir():
-            return {}
+            if not self.memory_dir.is_dir():
+                return {}
 
-        pruned_by_session: dict[str, dict[str, list[str]]] = {}
-        day_files = sorted(
-            [p for p in self.memory_dir.glob("*.md") if _DAY_RE.fullmatch(p.stem)]
-        )
+            pruned_by_session: dict[str, dict[str, list[str]]] = {}
+            day_files = sorted(
+                [p for p in self.memory_dir.glob("*.md") if _DAY_RE.fullmatch(p.stem)]
+            )
 
-        for day_file in day_files:
-            day = day_file.stem
-            try:
-                content = day_file.read_text(encoding="utf-8")
-            except Exception as exc:
-                logger.warning("Error reading daily log %s during prune: %s", day_file, exc)
-                continue
-
-            matches = list(_HEADING_RE.finditer(content))
-            if not matches:
-                continue
-
-            preamble = content[: matches[0].start()]
-            kept_blocks: list[str] = []
-            file_modified = False
-
-            for idx, match in enumerate(matches):
-                end = matches[idx + 1].start() if idx + 1 < len(matches) else len(content)
-                sid = match.group("sid")
-                raw_block = content[match.start() : end].strip()
-                if sid in target_sids:
-                    pruned_by_session.setdefault(sid, {}).setdefault(day, []).append(raw_block)
-                    file_modified = True
-                else:
-                    kept_blocks.append(raw_block)
-
-            if not file_modified:
-                continue
-
-            preamble_stripped = preamble.strip()
-            try:
-                if kept_blocks:
-                    if preamble_stripped:
-                        new_content = (
-                            f"{preamble_stripped}\n\n" + "\n\n".join(kept_blocks) + "\n"
-                        )
-                    else:
-                        new_content = "\n\n".join(kept_blocks) + "\n"
-                    tmp_path = day_file.with_name(f"{day_file.name}.tmp.{uuid4().hex}")
-                    tmp_path.write_text(new_content, encoding="utf-8")
-                    _atomic_replace_file(tmp_path, day_file)
-                else:
-                    is_header_only = not preamble_stripped or bool(
-                        re.fullmatch(
-                            rf"#\s+Daily Log\s+[—-]\s+{re.escape(day)}",
-                            preamble_stripped,
-                        )
-                    )
-                    if is_header_only:
-                        day_file.unlink(missing_ok=True)
-                    else:
-                        tmp_path = day_file.with_name(f"{day_file.name}.tmp.{uuid4().hex}")
-                        tmp_path.write_text(preamble_stripped + "\n", encoding="utf-8")
-                        _atomic_replace_file(tmp_path, day_file)
-            except Exception as exc:
-                logger.warning("Error updating daily log %s during prune: %s", day_file, exc)
-
-        if backup_in_trash and pruned_by_session:
-            self.trash_dir.mkdir(parents=True, exist_ok=True)
-            for sid, days_map in pruned_by_session.items():
-                backup_path = self.trash_dir / f"{sid}.daily.json"
-                tmp_backup = backup_path.with_name(f"{sid}.daily.json.tmp.{uuid4().hex}")
+            for day_file in day_files:
+                day = day_file.stem
                 try:
-                    tmp_backup.write_text(
-                        json.dumps(
-                            {"session_id": sid, "days": days_map},
-                            ensure_ascii=False,
-                        ),
-                        encoding="utf-8",
-                    )
-                    _atomic_replace_file(tmp_backup, backup_path)
+                    content = day_file.read_text(encoding="utf-8")
                 except Exception as exc:
-                    logger.warning(
-                        "Could not write daily-log undo backup for session %s: %s", sid, exc
-                    )
+                    logger.warning("Error reading daily log %s during prune: %s", day_file, exc)
+                    continue
 
-        return pruned_by_session
+                matches = list(_HEADING_RE.finditer(content))
+                if not matches:
+                    continue
+
+                preamble = content[: matches[0].start()]
+                kept_blocks: list[str] = []
+                file_modified = False
+
+                for idx, match in enumerate(matches):
+                    end = matches[idx + 1].start() if idx + 1 < len(matches) else len(content)
+                    sid = match.group("sid")
+                    raw_block = content[match.start() : end].strip()
+                    if sid in target_sids:
+                        pruned_by_session.setdefault(sid, {}).setdefault(day, []).append(raw_block)
+                        file_modified = True
+                    else:
+                        kept_blocks.append(raw_block)
+
+                if not file_modified:
+                    continue
+
+                preamble_stripped = preamble.strip()
+                tmp_path: Path | None = None
+                try:
+                    if kept_blocks:
+                        if preamble_stripped:
+                            new_content = (
+                                f"{preamble_stripped}\n\n" + "\n\n".join(kept_blocks) + "\n"
+                            )
+                        else:
+                            new_content = "\n\n".join(kept_blocks) + "\n"
+                        tmp_path = day_file.with_name(f"{day_file.name}.tmp.{uuid4().hex}")
+                        tmp_path.write_text(new_content, encoding="utf-8")
+                        _atomic_replace_file(tmp_path, day_file)
+                    else:
+                        is_header_only = not preamble_stripped or bool(
+                            re.fullmatch(
+                                rf"#\s+Daily Log\s+[—–-]\s+{re.escape(day)}",
+                                preamble_stripped,
+                            )
+                        )
+                        if is_header_only:
+                            day_file.unlink(missing_ok=True)
+                        else:
+                            tmp_path = day_file.with_name(f"{day_file.name}.tmp.{uuid4().hex}")
+                            tmp_path.write_text(preamble_stripped + "\n", encoding="utf-8")
+                            _atomic_replace_file(tmp_path, day_file)
+                except Exception as exc:
+                    if tmp_path is not None:
+                        tmp_path.unlink(missing_ok=True)
+                    logger.warning("Error updating daily log %s during prune: %s", day_file, exc)
+
+            if backup_in_trash and pruned_by_session:
+                self.trash_dir.mkdir(parents=True, exist_ok=True)
+                for sid, days_map in pruned_by_session.items():
+                    backup_path = self.trash_dir / f"{sid}.daily.json"
+                    tmp_backup = backup_path.with_name(f"{sid}.daily.json.tmp.{uuid4().hex}")
+                    try:
+                        tmp_backup.write_text(
+                            json.dumps(
+                                {"session_id": sid, "days": days_map},
+                                ensure_ascii=False,
+                            ),
+                            encoding="utf-8",
+                        )
+                        _atomic_replace_file(tmp_backup, backup_path)
+                    except Exception as exc:
+                        tmp_backup.unlink(missing_ok=True)
+                        logger.warning(
+                            "Could not write daily-log undo backup for session %s: %s", sid, exc
+                        )
+
+            return pruned_by_session
 
     def _restore_daily_log_from_trash(self, session_id: str) -> bool:
         """Restore pruned daily-log block(s) for a session from trash atomically."""
         daily_backup = self.trash_dir / f"{session_id}.daily.json"
-        if not daily_backup.exists():
-            return False
-        try:
-            data = json.loads(daily_backup.read_text(encoding="utf-8"))
-            days_map = data.get("days")
-            if isinstance(days_map, dict):
-                self.memory_dir.mkdir(parents=True, exist_ok=True)
-                for day, raw_blocks in sorted(days_map.items()):
-                    if not isinstance(day, str) or not isinstance(raw_blocks, list):
-                        continue
-                    parse_day(day)
-                    blocks = [str(b).strip() for b in raw_blocks if str(b).strip()]
-                    if not blocks:
-                        continue
-                    day_path = self.memory_dir / f"{day}.md"
-                    if not day_path.exists():
-                        new_content = f"# Daily Log — {day}\n\n" + "\n\n".join(blocks) + "\n"
-                    else:
-                        current_text = day_path.read_text(encoding="utf-8")
-                        to_add = [b for b in blocks if b not in current_text]
-                        if not to_add:
+        with self._daily_log_lock:
+            if not daily_backup.exists():
+                return False
+            try:
+                data = json.loads(daily_backup.read_text(encoding="utf-8"))
+                days_map = data.get("days")
+                if isinstance(days_map, dict):
+                    self.memory_dir.mkdir(parents=True, exist_ok=True)
+                    for day, raw_blocks in sorted(days_map.items()):
+                        if not isinstance(day, str) or not isinstance(raw_blocks, list):
                             continue
-                        base = current_text.rstrip()
-                        prefix = f"{base}\n\n" if base else f"# Daily Log — {day}\n\n"
-                        new_content = prefix + "\n\n".join(to_add) + "\n"
-                    tmp_path = day_path.with_name(f"{day_path.name}.tmp.{uuid4().hex}")
-                    tmp_path.write_text(new_content, encoding="utf-8")
-                    _atomic_replace_file(tmp_path, day_path)
-            daily_backup.unlink(missing_ok=True)
-            return True
-        except Exception as exc:
-            logger.warning("Could not restore daily log for session %s: %s", session_id, exc)
-            return False
+                        parse_day(day)
+                        blocks = [str(b).strip() for b in raw_blocks if str(b).strip()]
+                        if not blocks:
+                            continue
+                        day_path = self.memory_dir / f"{day}.md"
+                        if not day_path.exists():
+                            new_content = (
+                                f"# Daily Log — {day}\n\n" + "\n\n".join(blocks) + "\n"
+                            )
+                        else:
+                            current_text = day_path.read_text(encoding="utf-8")
+                            existing_matches = list(_HEADING_RE.finditer(current_text))
+                            existing_blocks = {
+                                current_text[
+                                    m.start() : (
+                                        existing_matches[i + 1].start()
+                                        if i + 1 < len(existing_matches)
+                                        else len(current_text)
+                                    )
+                                ].strip()
+                                for i, m in enumerate(existing_matches)
+                            }
+                            to_add = [b for b in blocks if b not in existing_blocks]
+                            if not to_add:
+                                continue
+                            base = current_text.rstrip()
+                            prefix = f"{base}\n\n" if base else f"# Daily Log — {day}\n\n"
+                            new_content = prefix + "\n\n".join(to_add) + "\n"
+                        tmp_path = day_path.with_name(f"{day_path.name}.tmp.{uuid4().hex}")
+                        try:
+                            tmp_path.write_text(new_content, encoding="utf-8")
+                            _atomic_replace_file(tmp_path, day_path)
+                        except Exception:
+                            tmp_path.unlink(missing_ok=True)
+                            raise
+                daily_backup.unlink(missing_ok=True)
+                return True
+            except Exception as exc:
+                logger.warning("Could not restore daily log for session %s: %s", session_id, exc)
+                return False
 
     def delete_transcript(self, session_id: str, *, delete_episodes: bool = False) -> Path:
         """Soft delete a transcript into the trash folder, optionally deleting episode summary."""
@@ -1816,6 +1856,18 @@ class MemoryStore:
                     count += 1
                 except Exception as exc:
                     logger.warning("Could not purge trash file %s: %s", p, exc)
+
+        # Clean up any orphaned sidecar backups whose .jsonl no longer exists
+        for suffix in (".daily.json", ".episode.json", ".meta.json"):
+            for sidecar in list(self.trash_dir.glob(f"*{suffix}")):
+                sid = sidecar.name[: -len(suffix)]
+                if (self.trash_dir / f"{sid}.jsonl").exists():
+                    continue
+                try:
+                    if min_age_seconds <= 0 or (now - sidecar.stat().st_mtime) >= min_age_seconds:
+                        sidecar.unlink(missing_ok=True)
+                except Exception as exc:
+                    logger.warning("Could not purge orphan trash sidecar %s: %s", sidecar, exc)
         return count
 
     def prune_diagnostic_logs(
@@ -2205,18 +2257,19 @@ class MemoryStore:
         )
 
         path = self.daily_log_path(dt.date())
-        chunks: list[str] = []
-        if not path.exists():
-            chunks.append(f"# Daily Log — {dt.date().isoformat()}\n")
-
         time_label = dt.strftime("%H:%M:%S %Z").strip()
-        chunks.append(
+        turn_block = (
             f"\n## {time_label} (session `{session_id}`)\n\n"
             f"**User:** {user_text.strip()}\n\n"
             f"**Clea:** {assistant_text.strip()}\n"
         )
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write("".join(chunks))
+        with self._daily_log_lock:
+            chunks: list[str] = []
+            if not path.exists():
+                chunks.append(f"# Daily Log — {dt.date().isoformat()}\n")
+            chunks.append(turn_block)
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write("".join(chunks))
 
         return path
 

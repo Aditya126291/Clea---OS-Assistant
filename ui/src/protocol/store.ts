@@ -111,7 +111,7 @@ export interface CleaStoreState {
   postToActiveChat: (content: string, label?: string) => Promise<boolean>;
   clearError: () => void;
 
-  newSession: () => Promise<void>;
+  newSession: (options?: { preserveView?: boolean }) => Promise<void>;
   sendMessage: (text: string, image?: ChatImageAttachment) => Promise<void>;
   respondApproval: (approvalId: string, decision: ApprovalDecision) => Promise<void>;
 
@@ -761,21 +761,21 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
   },
   clearError: () => set({ lastError: null }),
 
-  newSession: async () => {
+  newSession: async (options) => {
     notifyChatFocus(null);
     writeStoredSessionId(null);
     const epoch = ++sessionEpoch;
-    set({
+    set((state) => ({
       sessionId: null,
       messages: [],
       selectedConversation: null,
       resumedSessionId: null,
       resumeLoading: false,
       resumeError: null,
-      activeView: "chat",
+      activeView: options?.preserveView ? state.activeView : "chat",
       sending: false,
       lastError: null,
-    });
+    }));
     if (!activeClient?.isConnected) return;
     try {
       const res = await activeClient.request("session.new", {});
@@ -941,6 +941,7 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
 
   openConversation: async (summary) => {
     if (!activeClient?.isConnected) return;
+    const epoch = ++sessionEpoch;
     notifyChatFocus(summary.session_id);
     set({
       activeView: "chat",
@@ -954,6 +955,7 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
       const res = await activeClient.request("conversation.resume", {
         session_id: summary.session_id,
       });
+      if (epoch !== sessionEpoch) return;
       const msgs: ChatMessage[] = mapTranscriptMessages(
         res.session_id,
         res.messages,
@@ -981,18 +983,20 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
             state.selectedConversation?.sessionId === summary.session_id
               ? null
               : state.selectedConversation,
-          resumeLoading: false,
+          resumeLoading: epoch === sessionEpoch ? false : state.resumeLoading,
         }));
         if (
-          get().sessionId === summary.session_id ||
-          get().resumedSessionId === summary.session_id
+          epoch === sessionEpoch &&
+          (get().sessionId === summary.session_id || get().resumedSessionId === summary.session_id)
         ) {
           void get().newSession();
         }
         void get().loadConversations({ trailing: true });
         void get().loadTranscripts({ trailing: true });
+        void get().loadMemory({ trailing: true });
         return;
       }
+      if (epoch !== sessionEpoch) return;
       set({
         resumeLoading: false,
         resumeError: message,
@@ -1008,11 +1012,13 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
   retryResume: async () => {
     const sid = get().resumedSessionId || get().sessionId;
     if (!sid || !activeClient?.isConnected) return;
+    const epoch = ++sessionEpoch;
     set({ resumeLoading: true, resumeError: null });
     try {
       const res = await activeClient.request("conversation.resume", {
         session_id: sid,
       });
+      if (epoch !== sessionEpoch) return;
       const msgs: ChatMessage[] = mapTranscriptMessages(
         res.session_id,
         res.messages,
@@ -1036,15 +1042,20 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
             state.selectedTranscript?.session_id === sid ? null : state.selectedTranscript,
           selectedConversation:
             state.selectedConversation?.sessionId === sid ? null : state.selectedConversation,
-          resumeLoading: false,
+          resumeLoading: epoch === sessionEpoch ? false : state.resumeLoading,
         }));
-        if (get().sessionId === sid || get().resumedSessionId === sid) {
+        if (
+          epoch === sessionEpoch &&
+          (get().sessionId === sid || get().resumedSessionId === sid)
+        ) {
           void get().newSession();
         }
         void get().loadConversations({ trailing: true });
         void get().loadTranscripts({ trailing: true });
+        void get().loadMemory({ trailing: true });
         return;
       }
+      if (epoch !== sessionEpoch) return;
       set({
         resumeLoading: false,
         resumeError: message,
@@ -1131,8 +1142,13 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
           state.selectedConversation?.sessionId === sessionId ? null : state.selectedConversation,
       }));
 
-      if (get().sessionId === sessionId || get().resumedSessionId === sessionId) {
-        void get().newSession();
+      const resumeErr = get().resumeError;
+      if (
+        get().sessionId === sessionId ||
+        get().resumedSessionId === sessionId ||
+        Boolean(resumeErr && resumeErr.includes(sessionId))
+      ) {
+        void get().newSession({ preserveView: true });
       }
 
       if (undoToastTimer) {
@@ -1166,8 +1182,13 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
             state.selectedConversation?.sessionId === sessionId ? null : state.selectedConversation,
           lastError: null,
         }));
-        if (get().sessionId === sessionId || get().resumedSessionId === sessionId) {
-          void get().newSession();
+        const resumeErr = get().resumeError;
+        if (
+          get().sessionId === sessionId ||
+          get().resumedSessionId === sessionId ||
+          Boolean(resumeErr && resumeErr.includes(sessionId))
+        ) {
+          void get().newSession({ preserveView: true });
         }
         void get().loadConversations({ trailing: true });
         void get().loadTranscripts({ trailing: true });
@@ -1190,7 +1211,14 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
         selectedTranscript: null,
         selectedConversation: null,
       });
-      void get().newSession();
+      if (
+        get().sessionId ||
+        get().resumedSessionId ||
+        get().resumeError ||
+        get().messages.length > 0
+      ) {
+        void get().newSession({ preserveView: true });
+      }
 
       if (undoToastTimer) {
         clearTimeout(undoToastTimer);
@@ -1426,8 +1454,19 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
     try {
       const res = await activeClient.request("transcripts.get", { session_id: sessionId });
       set({ selectedTranscript: res });
-    } catch {
-      set({ selectedTranscript: null });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (/not found/i.test(message)) {
+        set((state) => ({
+          selectedTranscript: null,
+          transcripts: state.transcripts.filter((t) => t.session_id !== sessionId),
+          conversations: state.conversations.filter((c) => c.session_id !== sessionId),
+        }));
+        void get().loadTranscripts({ trailing: true });
+        void get().loadConversations({ trailing: true });
+      } else {
+        set({ selectedTranscript: null });
+      }
     }
   },
 
@@ -1885,7 +1924,7 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
             selectedConversation: null,
           });
           if (get().sessionId || get().resumedSessionId || get().resumeError) {
-            void get().newSession();
+            void get().newSession({ preserveView: true });
           }
         } else if (d.session_ids && d.session_ids.length > 0) {
           const idSet = new Set(d.session_ids);
@@ -1903,8 +1942,13 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
           }));
           const current = get().sessionId;
           const resumed = get().resumedSessionId;
-          if ((current && idSet.has(current)) || (resumed && idSet.has(resumed))) {
-            void get().newSession();
+          const resumeErr = get().resumeError;
+          if (
+            (current && idSet.has(current)) ||
+            (resumed && idSet.has(resumed)) ||
+            Boolean(resumeErr && d.session_ids.some((id) => resumeErr.includes(id)))
+          ) {
+            void get().newSession({ preserveView: true });
           }
         }
         void get().loadConversations({ trailing: true });

@@ -519,6 +519,14 @@ describe("useCleaStore coalesceLoad trailing refresh", () => {
     expect(sock.sent.some((r) => r.method === "transcripts.list")).toBe(true);
     expect(sock.sent.some((r) => r.method === "memory.get")).toBe(true);
 
+    // Resolve step 1's in-flight coalesced loads before testing step 2
+    for (const r of sock.sent) {
+      if (r.method === "conversations.list") sock.respond(r.id, { conversations: [] });
+      else if (r.method === "transcripts.list") sock.respond(r.id, { transcripts: [] });
+      else if (r.method === "memory.get") sock.respond(r.id, { long_term: "", days: [] });
+    }
+    await flushMicrotasks();
+
     // 2. openConversation hits "not found" -> clears stale session instead of leaving resumeError stuck
     sock.sent.length = 0;
     const openPromise = useCleaStore.getState().openConversation({
@@ -538,6 +546,150 @@ describe("useCleaStore coalesceLoad trailing refresh", () => {
     const afterOpen = useCleaStore.getState();
     expect(afterOpen.resumeError).toBeNull();
     expect(afterOpen.resumedSessionId).toBeNull();
+    expect(sock.sent.some((r) => r.method === "session.new")).toBe(true);
+    expect(sock.sent.some((r) => r.method === "memory.get")).toBe(true);
+  });
+
+  it("preserves Memory view when deleting the active conversation, guards stale openConversation races, and prunes stale openTranscript on not found", async () => {
+    const sock = new DeferredSocket();
+    useCleaStore.getState().connect({
+      resolveConnection: async () => ({
+        ok: true,
+        info: { token: "tok", wsUrl: "ws://127.0.0.1:8765" },
+      }),
+      createWebSocket: () => sock,
+    });
+    await flushMicrotasks();
+    sock.open();
+    await flushMicrotasks();
+    for (const r of sock.sent) {
+      if (r.method === "conversations.list") sock.respond(r.id, { conversations: [] });
+    }
+    await flushMicrotasks();
+
+    // 1. User is viewing Memory when deleting the currently active sessionId -> stays on Memory
+    useCleaStore.setState({
+      activeView: "memory",
+      sessionId: "sess-active",
+      resumedSessionId: "sess-active",
+      conversations: [
+        {
+          session_id: "sess-active",
+          title: "Active",
+          turns: 1,
+          date: "2026-12-24",
+          last_time: "19:26",
+        },
+      ],
+      transcripts: [
+        {
+          session_id: "sess-active",
+          title: "Active",
+          started_at: "2026-12-24T19:26:00Z",
+          message_count: 2,
+        },
+      ],
+    });
+    sock.sent.length = 0;
+
+    const delPromise = useCleaStore.getState().deleteConversation("sess-active", false);
+    await flushMicrotasks();
+    const delReq = sock.sent.find((r) => r.method === "conversation.delete");
+    expect(delReq).toBeDefined();
+    sock.respond(delReq!.id, {
+      session_id: "sess-active",
+      deleted: true,
+      undo_window_seconds: 10,
+    });
+    await delPromise;
+    await flushMicrotasks();
+
+    expect(useCleaStore.getState().activeView).toBe("memory");
+    expect(useCleaStore.getState().conversations).toEqual([]);
+    expect(useCleaStore.getState().transcripts).toEqual([]);
+    expect(sock.sent.some((r) => r.method === "session.new")).toBe(true);
+    expect(sock.sent.some((r) => r.method === "memory.get")).toBe(true);
+
+    // Resolve step 1's in-flight coalesced loads so subsequent assertions observe fresh RPCs
+    for (const r of sock.sent) {
+      if (r.method === "conversations.list") sock.respond(r.id, { conversations: [] });
+      else if (r.method === "transcripts.list") sock.respond(r.id, { transcripts: [] });
+      else if (r.method === "memory.get") sock.respond(r.id, { long_term: "", days: [] });
+    }
+    await flushMicrotasks();
+
+    // 2. Stale openConversation rejection after switching to newSession must not clobber fresh state
+    sock.sent.length = 0;
+    const staleOpen = useCleaStore.getState().openConversation({
+      session_id: "sess-stale",
+      title: "Stale",
+      turns: 1,
+      date: "2026-12-24",
+      last_time: "19:26",
+    });
+    await flushMicrotasks();
+    const staleResumeReq = sock.sent.find((r) => r.method === "conversation.resume");
+    expect(staleResumeReq).toBeDefined();
+
+    // User clicks New Chat before staleResumeReq fails
+    const freshPromise = useCleaStore.getState().newSession();
+    await flushMicrotasks();
+    const newSessReq = sock.sent.find((r) => r.method === "session.new");
+    expect(newSessReq).toBeDefined();
+    sock.respond(newSessReq!.id, { session_id: "sess-brand-new" });
+    await freshPromise;
+
+    // Now the stale openConversation fails with a transient error
+    sock.respondError(staleResumeReq!.id, "Temporary daemon timeout");
+    await staleOpen;
+    await flushMicrotasks();
+
+    expect(useCleaStore.getState().sessionId).toBe("sess-brand-new");
+    expect(useCleaStore.getState().resumeError).toBeNull();
+
+    // 3. openTranscript hitting "not found" prunes stale row and triggers trailing refreshes
+    useCleaStore.setState({
+      transcripts: [
+        {
+          session_id: "sess-gone",
+          title: "Gone",
+          started_at: "2026-12-24T19:26:00Z",
+          message_count: 2,
+        },
+      ],
+      selectedTranscript: {
+        session_id: "sess-gone",
+        title: "Gone",
+        started_at: "2026-12-24T19:26:00Z",
+        messages: [],
+      },
+    });
+    sock.sent.length = 0;
+
+    const trPromise = useCleaStore.getState().openTranscript("sess-gone");
+    await flushMicrotasks();
+    const trReq = sock.sent.find((r) => r.method === "transcripts.get");
+    expect(trReq).toBeDefined();
+    sock.respondError(trReq!.id, "Transcript for session sess-gone not found.");
+    await trPromise;
+    await flushMicrotasks();
+
+    expect(useCleaStore.getState().transcripts).toEqual([]);
+    expect(useCleaStore.getState().selectedTranscript).toBeNull();
+    expect(sock.sent.some((r) => r.method === "transcripts.list")).toBe(true);
+    expect(sock.sent.some((r) => r.method === "conversations.list")).toBe(true);
+
+    // 4. conversation_deleted single-session clears stuck resumeError referencing deleted session
+    useCleaStore.setState({
+      sessionId: null,
+      resumedSessionId: null,
+      resumeError: "Conversation sess-errored not found.",
+    });
+    sock.sent.length = 0;
+    sock.emitEvent("conversation_deleted", { session_ids: ["sess-errored"], all: false });
+    await flushMicrotasks();
+
+    expect(useCleaStore.getState().resumeError).toBeNull();
     expect(sock.sent.some((r) => r.method === "session.new")).toBe(true);
   });
 });

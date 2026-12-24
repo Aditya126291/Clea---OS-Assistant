@@ -292,3 +292,113 @@ def test_true_legacy_store_without_transcripts_dir_migrates_once_only(tmp_path: 
     store2.ensure_initialized()
     assert store2.list_conversations() == []
     assert not store2.transcript_path("legacy_only").exists()
+
+
+def test_concurrent_append_daily_turn_and_delete_transcript_preserves_active_turns(
+    tmp_path: Path,
+) -> None:
+    """Concurrent append_daily_turn and delete_transcript on one day file must not lose turns."""
+    import threading
+
+    store = MemoryStore(base_dir=tmp_path)
+    store.ensure_initialized()
+    ts = datetime(2026, 12, 24, 10, 0, 0, tzinfo=UTC)
+
+    for i in range(25):
+        store.append_daily_turn(
+            session_id=f"del_{i}",
+            user_text=f"delete me {i}",
+            assistant_text=f"ok {i}",
+            now=ts,
+        )
+
+    errors: list[tuple[str, int, str]] = []
+
+    def writer() -> None:
+        for i in range(25):
+            try:
+                store.append_daily_turn(
+                    session_id="keep_sess",
+                    user_text=f"keep turn {i}",
+                    assistant_text=f"kept {i}",
+                    now=ts,
+                )
+            except Exception as exc:  # pragma: no cover - assertion catches failure
+                errors.append(("writer", i, repr(exc)))
+
+    def deleter() -> None:
+        for i in range(25):
+            try:
+                store.delete_transcript(f"del_{i}")
+            except Exception as exc:  # pragma: no cover - assertion catches failure
+                errors.append(("deleter", i, repr(exc)))
+
+    t1 = threading.Thread(target=writer)
+    t2 = threading.Thread(target=deleter)
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+
+    daily = store.read_daily_on("2026-12-24")
+    assert errors == []
+    for i in range(25):
+        assert f"keep turn {i}" in daily
+        assert f"(session `del_{i}`)" not in daily
+    store.close()
+
+
+def test_undo_daily_log_restore_ignores_quoted_substring_and_purge_cleans_orphans(
+    tmp_path: Path,
+) -> None:
+    """Undo must restore a session block even if another session quotes its text as a substring,
+    en-dash-only headers must be unlinked cleanly, and purge_trash must clean orphan sidecars."""
+    from clea.memory.store import _HEADING_RE
+
+    store = MemoryStore(base_dir=tmp_path)
+    store.ensure_initialized()
+    ts = datetime(2026, 12, 24, 10, 0, 0, tzinfo=UTC)
+
+    store.append_daily_turn(
+        session_id="sess_a",
+        user_text="Alpha question",
+        assistant_text="Alpha answer",
+        now=ts,
+    )
+    a_block = store.read_daily_on("2026-12-24").split("# Daily Log — 2026-12-24\n\n", 1)[1].strip()
+    store.append_daily_turn(
+        session_id="sess_c",
+        user_text="Contains raw text",
+        assistant_text=f"Prefix {a_block}",
+        now=ts,
+    )
+
+    store.delete_transcript("sess_a")
+    assert [m.group("sid") for m in _HEADING_RE.finditer(store.read_daily_on("2026-12-24"))] == [
+        "sess_c"
+    ]
+
+    store.undo_delete_transcript("sess_a")
+    sids_after_undo = [
+        m.group("sid") for m in _HEADING_RE.finditer(store.read_daily_on("2026-12-24"))
+    ]
+    assert sids_after_undo == ["sess_c", "sess_a"]
+
+    # En-dash header becomes empty after pruning -> file unlinked cleanly
+    day_endash = store.memory_dir / "2026-12-25.md"
+    day_endash.write_text("# Daily Log \u2013 2026-12-25\n", encoding="utf-8")
+    store.append_daily_turn(
+        session_id="sess_endash",
+        user_text="Solo",
+        assistant_text="Done",
+        now=datetime(2026, 12, 25, 11, 0, 0, tzinfo=UTC),
+    )
+    store.delete_transcript("sess_endash")
+    assert not day_endash.exists()
+
+    # Orphaned .daily.json sidecar in trash is cleaned up by purge_trash
+    orphan = store.trash_dir / "orphan_sess.daily.json"
+    orphan.write_text('{"session_id": "orphan_sess", "days": {}}', encoding="utf-8")
+    store.purge_trash(min_age_seconds=0.0)
+    assert not orphan.exists()
+    store.close()
