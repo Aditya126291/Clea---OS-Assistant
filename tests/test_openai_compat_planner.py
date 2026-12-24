@@ -2390,3 +2390,396 @@ async def test_task_planner_open_or_focus_app_failure_allows_open_url_fallback()
     assert res.steps_taken == 2
     assert "open_url" in captured_hint
     assert "Do NOT retry" in captured_hint
+
+
+# ---------------------------------------------------------------------------
+# 8. Cross-branch seam tests (WT1 OpenAI-compat planner x WT2 perf/anti-stuck)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_seam_parallel_prefetch_rejects_malformed_json_via_guard0(
+    tmp_path: Path,
+) -> None:
+    """Parallel read-only prefetch must NOT execute calls carrying _argument_parse_error."""
+    registry = ToolRegistry(audit_logger=AuditLogger(log_path=tmp_path / "audit.jsonl"))
+    executed: list[tuple[str, dict[str, Any]]] = []
+
+    def _search_files(**kwargs: Any) -> dict[str, Any]:
+        executed.append(("search_files", dict(kwargs)))
+        return {"ok": True, "matches": ["a.py"]}
+
+    def _read_clipboard(**kwargs: Any) -> dict[str, Any]:
+        executed.append(("read_clipboard", dict(kwargs)))
+        return {"ok": True, "text": "clip"}
+
+    registry.register(
+        name="search_files",
+        description="Search files",
+        risk_level=RiskLevel.READ_ONLY,
+        handler=_search_files,
+    )
+    registry.register(
+        name="read_clipboard",
+        description="Read clipboard",
+        risk_level=RiskLevel.READ_ONLY,
+        handler=_read_clipboard,
+    )
+
+    class _ScriptedParallelProvider(LLMProvider):
+        provider_name = "scripted"
+
+        def __init__(self) -> None:
+            self.calls: list[list[Message]] = []
+            self._turn = 0
+
+        @property
+        def model_name(self) -> str:
+            return "scripted-seam"
+
+        async def stream_turn(
+            self,
+            *,
+            messages: list[Message],
+            tools: list[Any],
+            system_prompt: str,
+            response_format: dict[str, Any] | None = None,
+        ):
+            self.calls.append([m.model_copy() for m in messages])
+            self._turn += 1
+            if self._turn == 1:
+                yield StreamChunk(
+                    type="tool_call",
+                    tool_call=ToolCall(
+                        id="c_ok",
+                        name="read_clipboard",
+                        arguments={},
+                    ),
+                )
+                yield StreamChunk(
+                    type="tool_call",
+                    tool_call=ToolCall(
+                        id="c_bad",
+                        name="search_files",
+                        arguments={"_argument_parse_error": "Expecting property name"},
+                    ),
+                )
+                yield StreamChunk(type="done")
+                return
+            yield StreamChunk(type="text_delta", text="Handled malformed call.")
+            yield StreamChunk(type="done")
+
+    provider = _ScriptedParallelProvider()
+    planner = TaskPlanner(registry=registry, provider=provider, max_steps=6)
+    await planner.run_task("Read clipboard and search files")
+
+    assert [name for name, _ in executed] == ["read_clipboard"]
+    tool_msgs = {m.tool_call_id: m for m in provider.calls[-1] if m.role == "tool"}
+    bad_payload = json.loads(tool_msgs["c_bad"].content)
+    assert bad_payload["ok"] is False
+    assert bad_payload["error"] == "malformed_tool_call_arguments"
+    assert tool_msgs["c_bad"].is_error is True
+
+
+@pytest.mark.asyncio
+async def test_seam_compact_repeated_ui_snapshot_turn2_escalate_turn3_soft_block_turn4_abort(
+    tmp_path: Path,
+) -> None:
+    """Compact planner: Turn 2 escalates + streaks, Turn 3 soft-blocks, Turn 4 aborts."""
+    registry = ToolRegistry(audit_logger=AuditLogger(log_path=tmp_path / "audit.jsonl"))
+    snap_calls = 0
+
+    def _ui_snapshot(app_name: str = "", include_ocr: bool = False) -> dict[str, Any]:
+        nonlocal snap_calls
+        snap_calls += 1
+        return {
+            "ok": True,
+            "source": "uia_com",
+            "app": app_name or "Notes",
+            "window_title": "Notes",
+            "elements": [
+                {"ref": f"e{i}", "role": "button", "name": f"Action {i}"} for i in range(1, 12)
+            ],
+        }
+
+    registry.register(
+        name="ui_snapshot",
+        description="Snapshot UI",
+        risk_level=RiskLevel.READ_ONLY,
+        handler=_ui_snapshot,
+    )
+
+    captured_turns: list[list[dict[str, Any]]] = []
+    turn = 0
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal turn
+        turn += 1
+        body = json.loads(request.content.decode("utf-8"))
+        captured_turns.append(body["messages"])
+        return _json_response(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": f"snap_{turn}",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "ui_snapshot",
+                                        "arguments": json.dumps({"app_name": "Notes"}),
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ]
+            }
+        )
+
+    provider = OpenAICompatProvider(
+        base_url="http://127.0.0.1:11434/v1",
+        model="qwen3.5:4b",
+        reasoning_effort="none",
+        transport=httpx.MockTransport(_handler),
+    )
+    planner = TaskPlanner(
+        registry=registry, provider=provider, max_steps=8, max_consecutive_noops=2
+    )
+    res = await planner.run_task("Click missing icon in Notes")
+
+    assert res.ok is False
+    assert res.abort_reason == "consecutive_noop_loop"
+    assert snap_calls == 2  # Turn 1 & Turn 2 ran; Turn 3 soft-blocked; Turn 4 hard-aborted
+    assert turn == 4
+
+    # Turn 3 sees Turn 1 superseded (before compaction) and Turn 2 carrying both hints
+    turn3_tools = [m for m in captured_turns[2] if m["role"] == "tool"]
+    snap1_after_turn2 = json.loads(turn3_tools[0]["content"])
+    assert snap1_after_turn2["superseded"] is True
+    assert snap1_after_turn2["status"] == "superseded_snapshot"
+    snap2_payload = json.loads(turn3_tools[1]["content"])
+    assert snap2_payload["escalation_required"] == "locate_visual_target"
+    assert snap2_payload["no_progress_snapshot_streak"] == 2
+
+    # Turn 4 request sees Turn 3 soft-blocked without invoking the handler
+    turn4_tools = [m for m in captured_turns[3] if m["role"] == "tool"]
+    snap3_payload = json.loads(turn4_tools[-1]["content"])
+    assert snap3_payload["status"] == "blocked_repeated_snapshot"
+
+
+@pytest.mark.asyncio
+async def test_seam_include_ocr_downgrade_escalates_while_upgrade_with_new_elements_does_not(
+    tmp_path: Path,
+) -> None:
+    """include_ocr True->False escalates; False->True with new elements does not."""
+    registry = ToolRegistry(audit_logger=AuditLogger(log_path=tmp_path / "audit.jsonl"))
+
+    def _ui_snapshot(app_name: str = "", include_ocr: bool = False) -> dict[str, Any]:
+        base = [{"ref": "e1", "role": "button", "name": "Menu"}]
+        if include_ocr:
+            return {
+                "ok": True,
+                "source": "uia_com",
+                "app": app_name or "Player",
+                "window_title": "Player",
+                "ocr_element_count": 1,
+                "elements": [*base, {"ref": "o1", "role": "text", "name": "Play"}],
+            }
+        return {
+            "ok": True,
+            "source": "uia_com",
+            "app": app_name or "Player",
+            "window_title": "Player",
+            "ocr_element_count": 0,
+            "elements": base,
+        }
+
+    registry.register(
+        name="ui_snapshot",
+        description="Snapshot UI",
+        risk_level=RiskLevel.READ_ONLY,
+        handler=_ui_snapshot,
+    )
+
+    async def _run_sequence(first_ocr: bool, second_ocr: bool) -> dict[str, Any]:
+        seen_second: dict[str, Any] = {}
+        turn = 0
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            nonlocal turn
+            turn += 1
+            body = json.loads(request.content.decode("utf-8"))
+            if turn == 3:
+                tool_msgs = [m for m in body["messages"] if m["role"] == "tool"]
+                seen_second.update(json.loads(tool_msgs[-1]["content"]))
+                return _json_response(
+                    {"choices": [{"message": {"role": "assistant", "content": "Done."}}]}
+                )
+            inc = first_ocr if turn == 1 else second_ocr
+            return _json_response(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": f"ocr_{turn}",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "ui_snapshot",
+                                            "arguments": json.dumps(
+                                                {"app_name": "Player", "include_ocr": inc}
+                                            ),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                }
+            )
+
+        provider = OpenAICompatProvider(
+            base_url="http://127.0.0.1:11434/v1",
+            model="qwen3.5:4b",
+            reasoning_effort="none",
+            transport=httpx.MockTransport(_handler),
+        )
+        planner = TaskPlanner(registry=registry, provider=provider, max_steps=6)
+        await planner.run_task("Inspect Player controls")
+        return seen_second
+
+    downgrade_snap2 = await _run_sequence(True, False)
+    assert downgrade_snap2.get("escalation_required") == "locate_visual_target"
+
+    upgrade_snap2 = await _run_sequence(False, True)
+    assert "escalation_required" not in upgrade_snap2
+
+
+@pytest.mark.asyncio
+async def test_seam_non_compact_supersedes_small_and_large_snapshots_without_ok_false_wipe(
+    tmp_path: Path,
+) -> None:
+    """Non-compact planner supersedes small & large snapshots while ignoring ok=False."""
+    registry = ToolRegistry(audit_logger=AuditLogger(log_path=tmp_path / "audit.jsonl"))
+    call_num = 0
+
+    def _ui_snapshot(app_name: str = "") -> dict[str, Any]:
+        nonlocal call_num
+        call_num += 1
+        if call_num == 1:
+            # Small snapshot (< 400 chars)
+            return {
+                "ok": True,
+                "window_title": "Small View",
+                "elements": [{"ref": "e1", "name": "OK"}],
+            }
+        if call_num == 2:
+            # Large snapshot (> 400 chars)
+            return {
+                "ok": True,
+                "window_title": "Large View",
+                "elements": [
+                    {"ref": f"e{i}", "name": f"Control Item Number {i}"} for i in range(1, 20)
+                ],
+            }
+        if call_num == 3:
+            # Failed ok=False snapshot — must NOT supersede call 2
+            return {"ok": False, "error": "window_temporarily_unavailable"}
+        return {
+            "ok": True,
+            "window_title": "Final View",
+            "elements": [{"ref": "e1", "name": "Done"}],
+        }
+
+    registry.register(
+        name="ui_snapshot",
+        description="Snapshot UI",
+        risk_level=RiskLevel.READ_ONLY,
+        handler=_ui_snapshot,
+    )
+
+    class _NonCompactProvider(LLMProvider):
+        provider_name = "gemini"
+
+        def __init__(self) -> None:
+            self.calls: list[list[Message]] = []
+            self._turn = 0
+
+        @property
+        def model_name(self) -> str:
+            return "gemini-seam-mock"
+
+        async def stream_turn(
+            self,
+            *,
+            messages: list[Message],
+            tools: list[Any],
+            system_prompt: str,
+            response_format: dict[str, Any] | None = None,
+        ):
+            self.calls.append([m.model_copy() for m in messages])
+            self._turn += 1
+            if self._turn <= 4:
+                yield StreamChunk(
+                    type="tool_call",
+                    tool_call=ToolCall(
+                        id=f"nc_{self._turn}",
+                        name="ui_snapshot",
+                        arguments={"app_name": f"Win{self._turn}"},
+                    ),
+                )
+                yield StreamChunk(type="done")
+                return
+            yield StreamChunk(type="text_delta", text="Inspected views.")
+            yield StreamChunk(type="done")
+
+    provider = _NonCompactProvider()
+    planner = TaskPlanner(registry=registry, provider=provider, max_steps=8)
+    await planner.run_task("Inspect windows")
+
+    # After Turn 3 (ok=False), Turn 2's large snapshot must still be intact (not wiped!)
+    turn4_tools = {m.tool_call_id: m for m in provider.calls[3] if m.role == "tool"}
+    snap1_after_t3 = json.loads(turn4_tools["nc_1"].content)
+    assert snap1_after_t3["status"] == "superseded_snapshot"
+    assert snap1_after_t3["superseded"] is True
+    assert snap1_after_t3["window_title"] == "Small View"
+    snap2_after_t3 = json.loads(turn4_tools["nc_2"].content)
+    assert "elements" in snap2_after_t3
+    assert snap2_after_t3.get("superseded") is not True
+
+    # After Turn 4 (ok=True), Turn 2's large snapshot is now superseded with both markers
+    final_tools = {m.tool_call_id: m for m in provider.calls[-1] if m.role == "tool"}
+    snap2_final = json.loads(final_tools["nc_2"].content)
+    assert snap2_final["status"] == "superseded_snapshot"
+    assert snap2_final["superseded"] is True
+    assert snap2_final["window_title"] == "Large View"
+    assert snap2_final["element_count"] == 19
+    snap4_final = json.loads(final_tools["nc_4"].content)
+    assert "elements" in snap4_final
+
+
+def test_seam_fact_bank_reconciler_caches_hardened_required_fields(tmp_path: Path) -> None:
+    """FactBankReconciler caches WT1's hardened ADD/UPDATE required fields."""
+    from clea.memory.database import MemoryDatabase
+    from clea.memory.facts import FactBankReconciler
+
+    FactBankReconciler._CACHED_RESPONSE_FORMAT = None
+    db = MemoryDatabase(tmp_path / "facts.db")
+    try:
+        reconciler = FactBankReconciler(db=db, provider=_DummyProvider())
+        kw1 = reconciler._get_response_format_kwargs()
+        kw2 = reconciler._get_response_format_kwargs()
+        assert kw1["response_format"] is kw2["response_format"]
+        assert kw1["response_format"] is FactBankReconciler._CACHED_RESPONSE_FORMAT
+        decision_schema = kw1["response_format"]["schema"]["properties"]["decisions"]["items"]
+        required = set(decision_schema.get("required") or [])
+        assert {"operation", "category", "fact_key", "fact_text"}.issubset(required)
+    finally:
+        db.close()

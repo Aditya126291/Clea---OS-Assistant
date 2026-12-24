@@ -6,6 +6,7 @@ bounded timeout. Never exposes or runs mutating Git flags or commands.
 
 from __future__ import annotations
 
+import concurrent.futures
 import os
 import subprocess
 from collections.abc import Callable
@@ -184,24 +185,43 @@ def inspect_git_workspace(
     """Inspect a Git repository or worktree strictly via read-only commands."""
     repo_dir = resolve_git_repo_path(repo_path, default_root=default_root)
 
-    branch_out = _run_git(repo_dir, ["rev-parse", "--abbrev-ref", "HEAD"], run_fn=run_fn)
-    branch = branch_out.strip() or "HEAD"
+    commands: list[tuple[str, list[str]]] = [
+        ("branch", ["rev-parse", "--abbrev-ref", "HEAD"]),
+        ("status", ["status", "--short", "--branch"]),
+        ("worktree", ["worktree", "list", "--porcelain"]),
+        ("log", ["log", "-n", "5", "--oneline"]),
+    ]
+    if include_diff:
+        diff_args = ["diff", "--stat"] if diff_stat_only else ["diff"]
+        commands.append(("diff", diff_args))
 
-    status_out = _run_git(repo_dir, ["status", "--short", "--branch"], run_fn=run_fn)
-    status_clean_text = status_out.rstrip("\r\n")
+    outputs: dict[str, str] = {}
+    if run_fn is None:
+        # Execute independent read-only git subcommands concurrently to cut Windows spawn latency.
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=len(commands), thread_name_prefix="clea-git"
+        ) as pool:
+            futs = {
+                key: pool.submit(_run_git, repo_dir, args, run_fn=None) for key, args in commands
+            }
+            for key, fut in futs.items():
+                outputs[key] = fut.result()
+    else:
+        for key, args in commands:
+            outputs[key] = _run_git(repo_dir, args, run_fn=run_fn)
+
+    branch = outputs["branch"].strip() or "HEAD"
+
+    status_clean_text = outputs["status"].rstrip("\r\n")
     staged, unstaged, untracked = _parse_status_lines(status_clean_text)
 
-    worktree_out = _run_git(repo_dir, ["worktree", "list", "--porcelain"], run_fn=run_fn)
-    worktrees = _parse_worktree_porcelain(worktree_out)
-
-    log_out = _run_git(repo_dir, ["log", "-n", "5", "--oneline"], run_fn=run_fn)
-    recent_commits = _parse_recent_commits(log_out)
+    worktrees = _parse_worktree_porcelain(outputs["worktree"])
+    recent_commits = _parse_recent_commits(outputs["log"])
 
     diff_text: str | None = None
     diff_truncated = False
     if include_diff:
-        diff_args = ["diff", "--stat"] if diff_stat_only else ["diff"]
-        raw_diff = _run_git(repo_dir, diff_args, run_fn=run_fn).rstrip("\r\n")
+        raw_diff = outputs["diff"].rstrip("\r\n")
         if not diff_stat_only and len(raw_diff) > MAX_DIFF_CHARS:
             diff_text = raw_diff[:MAX_DIFF_CHARS]
             diff_truncated = True

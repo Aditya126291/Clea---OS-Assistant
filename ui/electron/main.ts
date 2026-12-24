@@ -113,14 +113,15 @@ function registerCsp(): void {
 }
 
 function registerAppProtocol(): void {
+  const activeRendererDir = resolveActiveRendererDir(RENDERER_DIR, DIST_RENDERER_DIR);
   protocol.handle("clea-app", async (request) => {
-    const activeRendererDir = resolveActiveRendererDir(RENDERER_DIR, DIST_RENDERER_DIR);
     const resolved = resolveRendererAssetPath(activeRendererDir, request.url);
     if (!resolved) {
       return new Response("Forbidden", { status: 403 });
     }
     try {
-      if (!fs.statSync(resolved).isFile()) {
+      const stat = await fs.promises.stat(resolved);
+      if (!stat.isFile()) {
         return new Response("Not Found", { status: 404 });
       }
     } catch {

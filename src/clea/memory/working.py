@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from clea.providers.base import LLMProvider, Message
@@ -24,6 +25,144 @@ WORKING_SUMMARY_SYSTEM_PROMPT = (
     "no meaningful exchange, write a single literal sentence describing only what was actually "
     "said (or return an empty response)."
 )
+
+
+_SNAPSHOT_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "ui_snapshot",
+        "os.ui_snapshot",
+        "inspect_ui_elements",
+        "os.inspect_ui_elements",
+    }
+)
+
+
+def compact_superseded_ui_artifacts(
+    messages: list[Message],
+    *,
+    keep_latest_snapshots: int = 1,
+    keep_latest_images: int = 1,
+    min_snapshot_chars: int = 400,
+) -> int:
+    """Compact superseded UI element snapshots and stale tool images in-place.
+
+    Keeps the most recent ``keep_latest_snapshots`` snapshot tool results and the most
+    recent ``keep_latest_images`` image-bearing tool messages intact so the model always
+    sees fresh refs and the latest visual state without re-sending stale payloads on
+    every round of a multi-step turn or task.
+    """
+    compacted = 0
+    seen_snapshots = 0
+    seen_images = 0
+
+    for msg in reversed(messages):
+        if msg.role != "tool":
+            continue
+
+        # 1. Drop superseded image bytes from older tool messages (e.g. inspect_screen)
+        if msg.image_bytes:
+            seen_images += 1
+            if seen_images > keep_latest_images:
+                msg.image_bytes = None
+                msg.image_mime_type = None
+                msg._image_b64_cache = None
+                content = msg.content or ""
+                marker = "[Earlier screenshot dropped; re-call inspect_screen if needed]"
+                if marker not in content:
+                    msg.content = f"{content}\n{marker}".strip() if content else marker
+                compacted += 1
+
+        # 2. Compact superseded ui_snapshot / inspect_ui_elements payloads
+        if msg.artifact_expired or msg.is_error:
+            continue
+        tool_name = (msg.tool_name or "").strip().lower()
+        if tool_name not in _SNAPSHOT_TOOL_NAMES:
+            continue
+
+        raw = msg.content or ""
+        try:
+            parsed = json.loads(raw) if raw else None
+        except Exception:
+            parsed = None
+
+        if isinstance(parsed, dict) and (parsed.get("ok") is False or parsed.get("is_error")):
+            continue
+
+        seen_snapshots += 1
+        if seen_snapshots <= keep_latest_snapshots:
+            continue
+
+        if len(raw) <= min_snapshot_chars:
+            continue
+
+        stub: dict[str, Any] | None = None
+        if isinstance(parsed, dict):
+            nested_snap = (
+                parsed.get("snapshot") if isinstance(parsed.get("snapshot"), dict) else None
+            )
+            source = nested_snap if nested_snap is not None else parsed
+            has_bulk = (
+                isinstance(parsed.get("elements"), list)
+                or isinstance(parsed.get("ocr_elements"), list)
+                or isinstance(parsed.get("items"), list)
+                or nested_snap is not None
+            )
+            if has_bulk:
+                elements = (
+                    parsed.get("elements")
+                    if isinstance(parsed.get("elements"), list)
+                    else source.get("elements")
+                )
+                ocr_elements = (
+                    parsed.get("ocr_elements")
+                    if isinstance(parsed.get("ocr_elements"), list)
+                    else source.get("ocr_elements")
+                )
+                items = (
+                    parsed.get("items")
+                    if isinstance(parsed.get("items"), list)
+                    else source.get("items")
+                )
+                elem_count = parsed.get("element_count")
+                if elem_count is None:
+                    elem_count = source.get("element_count")
+                if elem_count is None:
+                    if isinstance(elements, list):
+                        elem_count = len(elements)
+                    elif isinstance(items, list):
+                        elem_count = len(items)
+                stub = {"status": "superseded_snapshot", "superseded": True}
+                for key in (
+                    "ok",
+                    "mode",
+                    "window_title",
+                    "title",
+                    "active_window",
+                    "url",
+                    "page_url",
+                    "app_name",
+                    "process_name",
+                ):
+                    val = parsed.get(key)
+                    if val in (None, "") and nested_snap is not None:
+                        val = nested_snap.get(key)
+                    if val not in (None, ""):
+                        stub[key] = val
+                if elem_count is not None:
+                    stub["element_count"] = elem_count
+                if isinstance(ocr_elements, list):
+                    stub["ocr_count"] = len(ocr_elements)
+                stub["note"] = (
+                    "Superseded by a newer snapshot; refs are invalidated. "
+                    "Use the latest snapshot or call ui_snapshot()."
+                )
+
+        if stub is not None:
+            msg.content = json.dumps(stub, ensure_ascii=False)
+            msg.artifact_expired = True
+            compacted += 1
+
+    return compacted
 
 
 class WorkingMemoryManager:
@@ -55,10 +194,11 @@ class WorkingMemoryManager:
         turn_number: int,
         ttl_turns: int | None = None,
     ) -> bool:
-        """Tag oversized tool output messages with turn index and expiration TTL."""
+        """Tag oversized or image-bearing tool output messages with turn index and TTL."""
         if msg.role != "tool" or msg.artifact_expired:
             return False
-        if len(msg.content or "") <= self.artifact_char_threshold:
+        has_image = bool(msg.image_bytes)
+        if not has_image and len(msg.content or "") <= self.artifact_char_threshold:
             return False
         msg.turn_index = int(turn_number)
         msg.artifact_ttl_turns = (
@@ -67,13 +207,14 @@ class WorkingMemoryManager:
         return True
 
     def expire_artifacts(self, messages: list[Message], *, current_turn: int) -> int:
-        """Replace expired large tool artifacts with compact placeholders."""
+        """Replace expired large or image-bearing tool artifacts with compact placeholders."""
         expired_count = 0
         for msg in messages:
             if msg.role != "tool" or msg.artifact_expired or msg.turn_index is None:
                 continue
             is_tagged_artifact = (
                 msg.artifact_ttl_turns is not None
+                or bool(msg.image_bytes)
                 or len(msg.content or "") > self.artifact_char_threshold
             )
             if not is_tagged_artifact:
@@ -89,6 +230,9 @@ class WorkingMemoryManager:
                     f"[Expired tool artifact: {tool_label} from turn {msg.turn_index} "
                     f"\u2014 re-run if current state needed]"
                 )
+                msg.image_bytes = None
+                msg.image_mime_type = None
+                msg._image_b64_cache = None
                 msg.artifact_expired = True
                 expired_count += 1
         return expired_count

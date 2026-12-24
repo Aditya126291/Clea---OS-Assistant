@@ -328,33 +328,40 @@ class FactBankReconciler:
             )
         self.llm_timeout_seconds = max(0.05, resolved_timeout)
 
+    _CACHED_RESPONSE_FORMAT: dict[str, Any] | None = None
+
+    @classmethod
+    def _build_reconciliation_response_format(cls) -> dict[str, Any]:
+        if cls._CACHED_RESPONSE_FORMAT is None:
+            schema = _inline_schema_defs(ReconciliationBatch.model_json_schema())
+            # Ensure structured-output models (including local Ollama json_schema samplers)
+            # always emit category, fact_key, and fact_text rather than omitting them on UPDATE.
+            decision_schema = (
+                schema.get("properties", {}).get("decisions", {}).get("items")
+                if isinstance(schema, dict)
+                else None
+            )
+            if isinstance(decision_schema, dict):
+                req = list(decision_schema.get("required") or [])
+                for field_name in ("operation", "category", "fact_key", "fact_text"):
+                    if field_name not in req:
+                        req.append(field_name)
+                decision_schema["required"] = req
+            cls._CACHED_RESPONSE_FORMAT = {
+                "type": "text",
+                "mime_type": "application/json",
+                "schema": schema,
+            }
+        return cls._CACHED_RESPONSE_FORMAT
+
     def _get_response_format_kwargs(self) -> dict[str, Any]:
         if self.provider is None:
             return {}
-        schema = _inline_schema_defs(ReconciliationBatch.model_json_schema())
-        # Ensure structured-output models (including local Ollama json_schema samplers)
-        # always emit category, fact_key, and fact_text rather than omitting them on UPDATE.
-        decision_schema = (
-            schema.get("properties", {}).get("decisions", {}).get("items")
-            if isinstance(schema, dict)
-            else None
-        )
-        if isinstance(decision_schema, dict):
-            req = list(decision_schema.get("required") or [])
-            for field_name in ("operation", "category", "fact_key", "fact_text"):
-                if field_name not in req:
-                    req.append(field_name)
-            decision_schema["required"] = req
-        response_format = {
-            "type": "text",
-            "mime_type": "application/json",
-            "schema": schema,
-        }
         sig = inspect.signature(self.provider.stream_turn)
         if "response_format" in sig.parameters or any(
             p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
         ):
-            return {"response_format": response_format}
+            return {"response_format": self._build_reconciliation_response_format()}
         return {}
 
     async def _call_llm_reconciler(

@@ -6,7 +6,7 @@ from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 from clea.tools.registry import ToolDefinition
 
@@ -34,6 +34,7 @@ class Message(BaseModel):
     turn_index: int | None = Field(default=None, exclude=True)
     artifact_ttl_turns: int | None = Field(default=None, exclude=True)
     artifact_expired: bool = Field(default=False, exclude=True)
+    _image_b64_cache: tuple[int, str] | None = PrivateAttr(default=None)
 
 
 class TokenUsage(BaseModel):

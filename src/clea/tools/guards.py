@@ -8,13 +8,11 @@ side effects in unit tests.
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import ctypes
 import importlib
 import logging
 import sys
-import threading
 import time
 from collections.abc import Callable
 from ctypes import wintypes
@@ -165,8 +163,7 @@ class PreconditionFailedError(RuntimeError):
                 message = f"No target window available{step_desc}."
             elif reason == "window_closed":
                 message = (
-                    f"Target window closed{step_desc}: {expected_title!r} "
-                    f"(hwnd={expected_hwnd})."
+                    f"Target window closed{step_desc}: {expected_title!r} (hwnd={expected_hwnd})."
                 )
             elif reason == "window_minimized":
                 message = (
@@ -479,11 +476,7 @@ def apply_verification_metadata(
     )
     existing_scope = out.get("verification_scope")
     existing_verified = out.get("goal_verified")
-    if (
-        isinstance(existing_scope, str)
-        and existing_scope
-        and isinstance(existing_verified, bool)
-    ):
+    if isinstance(existing_scope, str) and existing_scope and isinstance(existing_verified, bool):
         status_norm = str(out.get("status") or "").strip().lower()
         is_failed_outcome = (
             out.get("ok", out.get("success", True)) is False
@@ -852,9 +845,7 @@ class Win32FocusPreconditionBackend:
     def get_monitor_work_area(self, hwnd: int) -> tuple[int, int, int, int] | None:
         if not hwnd or hwnd <= 0 or self._user32 is None:
             return None
-        if hasattr(self._user32, "MonitorFromWindow") and hasattr(
-            self._user32, "GetMonitorInfoW"
-        ):
+        if hasattr(self._user32, "MonitorFromWindow") and hasattr(self._user32, "GetMonitorInfoW"):
             try:
                 h_monitor = self._user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
                 if h_monitor:
@@ -988,12 +979,16 @@ class Win32FocusPreconditionBackend:
                 return True
             exp_owner = self.get_root_owner_hwnd(exp_int)
             act_owner = self.get_root_owner_hwnd(act_int)
-            if exp_owner and act_owner and (
-                exp_owner == act_owner
-                or exp_owner == act_int
-                or act_owner == exp_int
-                or exp_owner == act_root
-                or act_owner == exp_root
+            if (
+                exp_owner
+                and act_owner
+                and (
+                    exp_owner == act_owner
+                    or exp_owner == act_int
+                    or act_owner == exp_int
+                    or exp_owner == act_root
+                    or act_owner == exp_root
+                )
             ):
                 return True
 
@@ -1100,9 +1095,7 @@ class Win32FocusPreconditionBackend:
         if not hwnd or hwnd <= 0 or self._user32 is None:
             return []
         bounds = (
-            target_bounds
-            if target_bounds is not None
-            else self.get_extended_frame_bounds(hwnd)
+            target_bounds if target_bounds is not None else self.get_extended_frame_bounds(hwnd)
         )
         if bounds is None:
             return []
@@ -1414,26 +1407,65 @@ class WinRTMediaVerificationBackend:
         module_loader: Callable[[str], Any] | None = None,
     ) -> None:
         self._module_loader = module_loader or importlib.import_module
+        self._cached_control_mod: Any = None
+        self._control_mod_checked: bool = False
+        self._cached_manager: Any = None
 
     def _import_control_module(self) -> Any | None:
+        use_cache = self._module_loader is importlib.import_module
+        if use_cache and self._control_mod_checked:
+            return self._cached_control_mod
         try:
-            return self._module_loader("winrt.windows.media.control")
+            mod = self._module_loader("winrt.windows.media.control")
+            if use_cache:
+                self._cached_control_mod = mod
+                self._control_mod_checked = True
+            return mod
         except ImportError:
+            if use_cache:
+                self._cached_control_mod = None
+                self._control_mod_checked = True
             return None
         except Exception as exc:
             logger.debug("WinRT media control import failed: %s", exc)
             return None
 
     async def _query_session_async(self, control_mod: Any) -> MediaSessionState:
+        use_cache = self._module_loader is importlib.import_module
         mgr_cls = control_mod.GlobalSystemMediaTransportControlsSessionManager
-        manager = await mgr_cls.request_async()
+        used_cached_manager = False
+        manager = self._cached_manager if use_cache else None
+        if manager is not None:
+            used_cached_manager = True
+        else:
+            manager = await mgr_cls.request_async()
+            if use_cache and manager is not None:
+                self._cached_manager = manager
         if manager is None:
             return MediaSessionState(
                 playback_status="unavailable",
                 available=True,
                 error="no_media_session",
             )
-        session = manager.get_current_session()
+        try:
+            session = manager.get_current_session()
+        except Exception:
+            if use_cache and used_cached_manager:
+                # Cached COM proxy became stale (e.g., broker restart): re-acquire once.
+                self._cached_manager = None
+                manager = await mgr_cls.request_async()
+                if manager is None:
+                    return MediaSessionState(
+                        playback_status="unavailable",
+                        available=True,
+                        error="no_media_session",
+                    )
+                self._cached_manager = manager
+                session = manager.get_current_session()
+            else:
+                if use_cache:
+                    self._cached_manager = None
+                raise
         if session is None:
             return MediaSessionState(
                 playback_status="unavailable",
@@ -1475,79 +1507,26 @@ class WinRTMediaVerificationBackend:
             )
 
         bounded_timeout = max(0.05, float(timeout_s))
+        from clea.tools.winrt_loop import run_on_winrt_loop
 
-        async def _runner() -> MediaSessionState:
-            return await asyncio.wait_for(
-                self._query_session_async(control_mod),
-                timeout=bounded_timeout,
-            )
-
-        in_running_loop = False
         try:
-            asyncio.get_running_loop()
-            in_running_loop = True
-        except RuntimeError:
-            in_running_loop = False
-
-        if not in_running_loop:
-            try:
-                return asyncio.run(_runner())
-            except TimeoutError:
-                return MediaSessionState(
-                    playback_status="unavailable",
-                    available=True,
-                    error="winrt_timeout",
-                )
-            except Exception as exc:
-                logger.debug("WinRT media query failed: %s", exc)
-                return MediaSessionState(
-                    playback_status="unavailable",
-                    available=True,
-                    error=f"winrt_error:{exc}",
-                )
-
-        result_box: list[MediaSessionState] = []
-        error_box: list[BaseException] = []
-
-        def _thread_target() -> None:
-            try:
-                result_box.append(asyncio.run(_runner()))
-            except BaseException as exc:  # pragma: no cover - defensive thread boundary
-                error_box.append(exc)
-
-        worker = threading.Thread(
-            target=_thread_target,
-            name="clea-winrt-media-probe",
-            daemon=True,
-        )
-        worker.start()
-        worker.join(timeout=bounded_timeout + 0.1)
-        if worker.is_alive():
+            return run_on_winrt_loop(
+                lambda: self._query_session_async(control_mod),
+                timeout_s=bounded_timeout,
+            )
+        except TimeoutError:
             return MediaSessionState(
                 playback_status="unavailable",
                 available=True,
                 error="winrt_timeout",
             )
-        if error_box:
-            err = error_box[0]
-            if isinstance(err, TimeoutError | asyncio.TimeoutError):
-                return MediaSessionState(
-                    playback_status="unavailable",
-                    available=True,
-                    error="winrt_timeout",
-                )
+        except Exception as exc:
+            logger.debug("WinRT media query failed: %s", exc)
             return MediaSessionState(
                 playback_status="unavailable",
                 available=True,
-                error=f"winrt_error:{err}",
+                error=f"winrt_error:{exc}",
             )
-        if result_box:
-            return result_box[0]
-        return MediaSessionState(
-            playback_status="unavailable",
-            available=True,
-            error="no_media_session",
-        )
 
 
 # ---------------------------------------------------------------------------
@@ -1733,9 +1712,7 @@ class ActionVerifier:
             if now >= deadline:
                 elapsed_ms = max(0.0, (now - start) * 1000.0)
                 final_status = (
-                    "unavailable"
-                    if last_session.playback_status == "unavailable"
-                    else "timeout"
+                    "unavailable" if last_session.playback_status == "unavailable" else "timeout"
                 )
                 return VerificationOutcome(
                     verified=False,
@@ -1979,9 +1956,7 @@ class ActionVerifier:
                     status="timeout",
                     reason=last_reason,
                     actual_status=(
-                        "occluded"
-                        if occluded
-                        else ("minimized" if last_minimized else "mismatch")
+                        "occluded" if occluded else ("minimized" if last_minimized else "mismatch")
                     ),
                     actual_bounds=last_bounds,
                     expected_bounds=last_expected_rect,

@@ -23,6 +23,10 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from clea.config import build_planner_provider, load_planner_config
+from clea.core.circuit_breaker import (
+    should_escalate_view_unchanged,
+    snapshot_progress_signature,
+)
 from clea.core.protocol import (
     TaskProgressData,
     TaskRunResult,
@@ -31,6 +35,7 @@ from clea.core.protocol import (
 )
 from clea.mcp.host import McpClientHost
 from clea.mcp.router import DEFAULT_MAX_MCP_TOOLS
+from clea.memory.working import compact_superseded_ui_artifacts
 from clea.providers.base import LLMProvider, Message, ToolCall
 from clea.providers.openai_compat import is_localhost_url
 from clea.tools.registry import AuditLogger, ToolDefinition, ToolRegistry
@@ -279,13 +284,14 @@ _PLANNER_SYSTEM_PROMPT = (
     "CleaDaemon.\n"
     "## Grounded Escalation Ladder (STRICT ORDER)\n"
     "1. **Tier 0 — MCP Tools (`<server>__<tool>`):** Whenever a matching MCP tool is available "
-    "in your tool list, ALWAYS prefer calling it directly first (~200 ms deterministic execution "
-    "with zero fragile GUI clicks).\n"
+    "in your tool list, ALWAYS prefer calling it directly first (~200 ms deterministic execution, "
+    "zero fragile GUI clicks).\n"
     "2. **Tier 1 — Browser DOM (`b#`):** For websites or web services, call `open_url` directly "
     "first (do not try `open_or_focus_app` for websites), then `ui_snapshot` -> `ui_act` / "
     "`ui_batch` on `b#` refs.\n"
     "3. **Tier 2 — COM UIA (`e#`):** For native Windows desktop apps, use `open_or_focus_app` / "
-    "`manage_window` / `system_control` / `ui_snapshot` -> `ui_act` / `ui_batch` on `e#` refs.\n"
+    "`manage_window` / `system_control` / `control_system` / `ui_snapshot` -> `ui_act` / "
+    "`ui_batch` on `e#` refs.\n"
     "4. **Tier 3a — WinRT OCR (`o#`):** `ui_snapshot` automatically returns clickable OCR text "
     "refs (`o1..oN`) on `chrome_only` or sparse (<5 interactive controls) windows; act on them "
     "via `ui_act(ref='o#', ...)` or `ui_batch`.\n"
@@ -293,15 +299,21 @@ _PLANNER_SYSTEM_PROMPT = (
     "`view_changed: false`, OR your target (such as an icon-only / unlabeled button) is missing "
     "from `ui_snapshot` elements, IMMEDIATELY call "
     "`locate_visual_target(target_description, app_name?, action='click' | 'locate')` (`v#`).\n"
-    "## Hard Safety & Grounding Rules\n"
+    "## Speed, Grounding & Anti-Loop Rules\n"
+    "- **Act immediately on Step 1:** Skip exploratory `ui_snapshot` when a direct tool "
+    "(`open_url`, `open_or_focus_app`, `manage_window`, `system_control`, `control_system`, "
+    "`control_media_volume`, `save_clipboard_to_file`, or an MCP tool) accomplishes the goal "
+    "directly.\n"
+    "- **Parallelize & batch:** Emit independent read-only calls together in one turn, and group "
+    "deterministic micro-sequences (<= 6 steps, e.g. click -> type -> press Enter) into ONE "
+    "`ui_batch` call instead of separate round-trips.\n"
     "- NEVER guess raw pixel coordinates. `click_at` / `double_click` / `right_click` are "
     "forbidden; every click MUST target a grounded ref (`b#`, `e#`, `o#`, or `v#`).\n"
     "- NEVER call `ui_snapshot` twice in a row without an intervening action; if the target is "
     "not listed in the snapshot elements, escalate immediately to `locate_visual_target`.\n"
-    "- Batch short deterministic micro-sequences (<= 6 steps) with `ui_batch` when appropriate.\n"
-    "- NEVER repeat the same failing or `view_changed: false` action twice in a row—escalate "
-    "to `locate_visual_target` (`v#`), try a different grounded strategy, or stop and explain "
-    "what blocked progress.\n"
+    "- On `stale_ref: true`, call `ui_snapshot` once to refresh refs rather than retrying the "
+    "stale ref. NEVER repeat the same failing or `view_changed: false` action twice in a row—"
+    "escalate to `locate_visual_target` (`v#`), switch grounded strategy, or stop honestly.\n"
     "- NEVER claim success unless the tool output proves `goal_verified: true`. Return ONE "
     "concise, plain-English summary sentence suitable for spoken confirmation."
 )
@@ -324,6 +336,8 @@ _COMPACT_PLANNER_SYSTEM_PROMPT = (
     "Hard rules:\n"
     "- Never use raw coordinates (`click_at`) or blind `type_text` without targeting a "
     "grounded ref (`b#`/`e#`/`o#`/`v#`).\n"
+    "- On `stale_ref: true`, call `ui_snapshot` once to refresh refs instead of retrying the "
+    "stale ref.\n"
     "- Never repeat `ui_snapshot` twice in a row, and never repeat a failing/`view_changed: false` "
     "action—escalate to `locate_visual_target` or stop.\n"
     "- If `open_or_focus_app` fails because an app is not installed/unavailable, STOP "
@@ -630,7 +644,7 @@ def _target_fingerprint(tool_name: str, arguments: dict[str, Any]) -> str:
         return str(arguments.get("url") or "").strip().lower()
     if tool_name == "ui_snapshot":
         app = str(arguments.get("app_name") or "").strip().lower()
-        inc_ocr = arguments.get("include_ocr")
+        inc_ocr = bool(arguments.get("include_ocr"))
         return f"snap:{app}:{inc_ocr}"
     if tool_name == "open_or_focus_app":
         app = str(arguments.get("app_name") or "").strip().lower()
@@ -817,7 +831,7 @@ def _compact_older_tool_result_content(raw_content: str) -> str:
         return raw_content[:160] + "..." if len(raw_content) > 163 else raw_content
     if not isinstance(data, dict):
         return raw_content[:160] + "..." if len(raw_content) > 163 else raw_content
-    if data.get("superseded") is True:
+    if data.get("superseded") is True or data.get("status") == "superseded_snapshot":
         return raw_content
 
     compact: dict[str, Any] = {}
@@ -934,8 +948,10 @@ def _compact_history_for_small_context(
         if (
             msg.tool_name == "ui_snapshot"
             and not msg.is_error
+            and not msg.artifact_expired
             and '"superseded":true' not in msg.content
             and '"superseded": true' not in msg.content
+            and '"superseded_snapshot"' not in msg.content
         ):
             latest_live_snapshot_idx = idx
             break
@@ -1101,6 +1117,43 @@ class TaskPlanner:
         self._max_mcp_tools = max(1, min(DEFAULT_MAX_MCP_TOOLS, int(max_mcp_tools)))
         self._max_consecutive_noops = max(1, int(max_consecutive_noops))
         self._active_tasks: dict[str, _RunningTask] = {}
+        self._sanitized_registry_cache_key: tuple[tuple[str, int], ...] | None = None
+        self._sanitized_registry_cache_refs: tuple[ToolDefinition, ...] = ()
+        self._sanitized_registry_cache_tools: list[ToolDefinition] = []
+
+    def _get_sanitized_registry_tools(self) -> list[ToolDefinition]:
+        reg_defs = self._registry.list_definitions()
+        cache_key = tuple((d.name, id(d)) for d in reg_defs)
+        if self._sanitized_registry_cache_key == cache_key:
+            return self._sanitized_registry_cache_tools
+        registry_by_name = {d.name: d for d in reg_defs}
+        sanitized: list[ToolDefinition] = []
+        for allowed_name in _PLANNER_REGISTRY_ALLOWLIST:
+            defn = registry_by_name.get(allowed_name)
+            if defn is not None:
+                sanitized.append(_sanitize_tool_definition_for_planner(defn))
+        self._sanitized_registry_cache_key = cache_key
+        # Retain strong refs so Python GC cannot recycle id(d) into a false cache hit.
+        self._sanitized_registry_cache_refs = tuple(reg_defs)
+        self._sanitized_registry_cache_tools = sanitized
+        return sanitized
+
+    def _is_parallel_safe_call(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        *,
+        is_mcp: bool,
+    ) -> bool:
+        """Return True if a tool call is strictly read-only and safe for concurrent execution."""
+        if is_mcp and self._mcp_host is not None:
+            info = self._mcp_host.get_tool(tool_name)
+            return info is not None and info.risk_tier == "read_only"
+        if tool_name in {"read_clipboard", "search_files", "inspect_git_workspace"}:
+            return True
+        if tool_name == "manage_file":
+            return str(arguments.get("action") or "").strip().lower() in {"read", "info", "list"}
+        return False
 
     @property
     def model_name(self) -> str:
@@ -1129,24 +1182,25 @@ class TaskPlanner:
         if self._mcp_host is not None:
             selected_mcp = self._mcp_host.select_tools_for_goal(goal, max_tools=self._max_mcp_tools)
             for info in selected_mcp:
-                td = info.to_tool_definition()
+                td = (
+                    self._mcp_host.get_tool_definition(info.qualified_name)
+                    or info.to_tool_definition()
+                )
                 if td.name not in seen:
                     tools.append(td)
                     seen.add(td.name)
 
-        # Tier 1..3b: Grounded desktop/browser/local tools from ToolRegistry
-        registry_by_name = {d.name: d for d in self._registry.list_definitions()}
+        # Tier 1..3b: Grounded desktop/browser/local tools from ToolRegistry (cached)
+        sanitized_tools = self._get_sanitized_registry_tools()
+        sanitized_by_name = {d.name: d for d in sanitized_tools}
         selected_local = _select_registry_allowlist_for_goal(
             goal,
-            registry_by_name,
+            sanitized_by_name,
             compact_routing=self._uses_compact_tool_routing(),
         )
-        for allowed_name in _PLANNER_REGISTRY_ALLOWLIST:
-            if allowed_name not in selected_local:
-                continue
-            defn = registry_by_name.get(allowed_name)
-            if defn is not None and defn.name not in seen:
-                tools.append(_sanitize_tool_definition_for_planner(defn))
+        for defn in sanitized_tools:
+            if defn.name in selected_local and defn.name not in seen:
+                tools.append(defn)
                 seen.add(defn.name)
 
         return tools
@@ -1288,11 +1342,15 @@ class TaskPlanner:
         last_snapshot_key: str | None = None
         last_snapshot_app: str | None = None
         last_snapshot_include_ocr: bool | None = None
-        last_snapshot_sig: str | None = None
+        last_snapshot_state_sig: str | None = None
         pending_ui_action: tuple[str, str, str, bool] | None = None
         unchanged_action_cycle_counts: dict[tuple[str, str, str], int] = {}
         consecutive_unchanged_cycles = 0
         noop_target_counts: dict[tuple[str, str], int] = {}
+        readonly_failure_counts: dict[tuple[str, str], int] = {}
+        last_snapshot_progress_sig: tuple[Any, ...] | None = None
+        consecutive_identical_snapshots = 0
+        soft_blocked_snapshot_warned = False
         any_tool_called = False
         any_mutating_called = False
         last_mutating_verified = False
@@ -1449,7 +1507,11 @@ class TaskPlanner:
                 )
             )
 
-            for call in tool_calls:
+            # Execute tool calls, dynamically batching ANY contiguous run of >= 2 strictly
+            # read-only, parallel-safe calls concurrently (preserving exact order & guards).
+            prefetched_results: dict[int, tuple[dict[str, Any], bool, str]] = {}
+
+            for call_idx, call in enumerate(tool_calls):
                 if running.cancel_event.is_set():
                     return await self._finish_cancelled(running)
 
@@ -1480,6 +1542,62 @@ class TaskPlanner:
                     )
                     return res
 
+                if call_idx not in prefetched_results and (call_idx + 1) < len(tool_calls):
+                    remaining_budget = step_budget - running.steps_taken
+                    if remaining_budget >= 2:
+                        run_indices: list[tuple[int, ToolCall, dict[str, Any], bool]] = []
+                        seen_keys_in_run: dict[tuple[str, str], int] = {}
+                        budget_cursor = remaining_budget
+                        for scan_idx in range(call_idx, len(tool_calls)):
+                            if budget_cursor <= 0:
+                                break
+                            cand = tool_calls[scan_idx]
+                            cand_args = dict(cand.arguments or {})
+                            cand_mcp = self._mcp_host is not None and self._mcp_host.is_mcp_tool(
+                                cand.name
+                            )
+                            cand_key = _target_fingerprint(cand.name, cand_args)
+                            pair_key = (cand.name, cand_key)
+                            in_run = seen_keys_in_run.get(pair_key, 0)
+                            if (
+                                "_argument_parse_error" not in cand_args
+                                and self._is_parallel_safe_call(
+                                    cand.name, cand_args, is_mcp=cand_mcp
+                                )
+                                and _validate_grounded_tool_call(cand.name, cand_args) is None
+                                and (noop_target_counts.get(pair_key, 0) + in_run)
+                                < self._max_consecutive_noops
+                                and (readonly_failure_counts.get(pair_key, 0) + in_run)
+                                < self._max_consecutive_noops
+                            ):
+                                run_indices.append((scan_idx, cand, cand_args, cand_mcp))
+                                seen_keys_in_run[pair_key] = in_run + 1
+                                budget_cursor -= 1
+                            else:
+                                break
+                        if len(run_indices) >= 2:
+                            try:
+                                gathered = await asyncio.gather(
+                                    *(
+                                        self._execute_tool_call(c.name, c_args, is_mcp=c_mcp)
+                                        for _, c, c_args, c_mcp in run_indices
+                                    )
+                                )
+                            except asyncio.CancelledError:
+                                if running.cancel_event.is_set():
+                                    return await self._finish_cancelled(running)
+                                raise
+                            if running.cancel_event.is_set():
+                                return await self._finish_cancelled(running)
+                            for (orig_i, c, c_args, c_mcp), (res_d, res_err) in zip(
+                                run_indices, gathered, strict=True
+                            ):
+                                prefetched_results[orig_i] = (
+                                    res_d,
+                                    res_err,
+                                    _classify_tier(c.name, c_args, res_d, is_mcp=c_mcp),
+                                )
+
                 running.steps_taken += 1
                 any_tool_called = True
                 call_args = dict(call.arguments or {})
@@ -1488,6 +1606,7 @@ class TaskPlanner:
 
                 # Guard 0: Reject malformed tool-call JSON arguments before invoking handler
                 rejection: dict[str, Any] | None = None
+                soft_blocked_snapshot = False
                 if "_argument_parse_error" in call_args:
                     rejection = {
                         "ok": False,
@@ -1542,6 +1661,56 @@ class TaskPlanner:
                         )
                     )
                     return res
+                elif (
+                    readonly_failure_counts.get((call.name, target_key), 0)
+                    >= self._max_consecutive_noops
+                ):
+                    result_dict = {
+                        "ok": False,
+                        "status": "blocked_repeated_failure",
+                        "error": (
+                            f"Read-only tool '{call.name}' already failed "
+                            f"{self._max_consecutive_noops} times with the same target."
+                        ),
+                        "hint": (
+                            "Do NOT repeat the same failing read-only call. Adjust arguments, "
+                            "try a different tool, or report the blocker honestly."
+                        ),
+                    }
+                    is_error = True
+                    tier = "mcp" if is_mcp else "os_direct"
+                elif (
+                    call.name == "ui_snapshot"
+                    and not soft_blocked_snapshot_warned
+                    and consecutive_identical_snapshots >= self._max_consecutive_noops
+                    and last_snapshot_progress_sig is not None
+                    and last_snapshot_progress_sig[:3]
+                    == (
+                        str(call_args.get("app_name") or "").strip().lower(),
+                        bool(call_args.get("include_ocr")),
+                        bool(call_args.get("interactive_only")),
+                    )
+                ):
+                    soft_blocked_snapshot = True
+                    soft_blocked_snapshot_warned = True
+                    result_dict = {
+                        "ok": False,
+                        "status": "blocked_repeated_snapshot",
+                        "error": (
+                            f"ui_snapshot() returned identical state "
+                            f"{consecutive_identical_snapshots} times with no intervening action."
+                        ),
+                        "hint": (
+                            "Do NOT call ui_snapshot() again. Act on an existing ref "
+                            "(b#/e#/o#), escalate to locate_visual_target(), navigate via "
+                            "open_url(), or report the blocker honestly."
+                        ),
+                    }
+                    is_error = True
+                    tier = "os_direct"
+                elif call_idx in prefetched_results:
+                    result_dict, is_error, tier = prefetched_results[call_idx]
+                    _record_tier(tier)
                 else:
                     try:
                         result_dict, is_error = await self._execute_tool_call(
@@ -1563,8 +1732,16 @@ class TaskPlanner:
                     and str(call_args.get("action") or "").strip().lower()
                     in {"list", "inspect_layout", "layout"}
                 )
+                mcp_tool_info = (
+                    self._mcp_host.get_tool(call.name)
+                    if (is_mcp and self._mcp_host is not None)
+                    else None
+                )
+                is_readonly_mcp = (
+                    mcp_tool_info is not None and mcp_tool_info.risk_tier == "read_only"
+                )
                 is_mutating = not readonly_subaction and (
-                    is_mcp
+                    (is_mcp and not is_readonly_mcp)
                     or (call.name in _MUTATING_DESKTOP_TOOLS)
                     or (
                         call.name == "locate_visual_target"
@@ -1618,11 +1795,25 @@ class TaskPlanner:
 
                     last_mutating_verified = step_verified
                 else:
+                    if is_mcp and not any_mutating_called:
+                        last_verification_scope = "mcp"
                     last_readonly_ok = (
                         not is_error
                         and result_dict.get("ok") is not False
                         and result_dict.get("found") is not False
+                        and not result_dict.get("is_error")
                     )
+                    if not last_readonly_ok and not soft_blocked_snapshot:
+                        ro_fail_count = readonly_failure_counts.get((call.name, target_key), 0) + 1
+                        readonly_failure_counts[(call.name, target_key)] = ro_fail_count
+                        if ro_fail_count >= 2 and "anti_loop_hint" not in result_dict:
+                            result_dict = dict(result_dict)
+                            result_dict["anti_loop_hint"] = (
+                                f"Read-only tool '{call.name}' failed {ro_fail_count} times for "
+                                "this target. Pivot strategy immediately."
+                            )
+                    elif last_readonly_ok:
+                        readonly_failure_counts.pop((call.name, target_key), None)
 
                 # Track back-to-back identical ui_snapshot calls with no intervening action
                 # AND unchanged ui_snapshot cycles after a UI-mutating action.
@@ -1630,7 +1821,7 @@ class TaskPlanner:
                 unchanged_cycle_noop = False
                 unchanged_cycle_abort = False
                 if call.name == "ui_snapshot" and not is_error and result_dict.get("ok") is True:
-                    snap_sig = _snapshot_state_signature(result_dict)
+                    snap_state_sig = _snapshot_state_signature(result_dict)
                     snap_app = (
                         str(
                             call_args.get("app_name")
@@ -1652,13 +1843,16 @@ class TaskPlanner:
                     upgraded_ocr_changed = (
                         last_snapshot_include_ocr is False
                         and snap_inc_ocr is True
-                        and last_snapshot_sig is not None
-                        and snap_sig != last_snapshot_sig
+                        and last_snapshot_state_sig is not None
+                        and snap_state_sig != last_snapshot_state_sig
                     )
                     if consecutive_snapshots >= 1 and (
                         last_snapshot_key == target_key
                         or (
-                            (last_snapshot_sig == snap_sig or last_snapshot_app == snap_app)
+                            (
+                                last_snapshot_state_sig == snap_state_sig
+                                or last_snapshot_app == snap_app
+                            )
                             and not upgraded_ocr_changed
                         )
                     ):
@@ -1683,8 +1877,8 @@ class TaskPlanner:
                     if pending_ui_action is not None:
                         act_name, act_target, pre_sig, act_was_noop = pending_ui_action
                         pending_ui_action = None
-                        if snap_sig == pre_sig:
-                            cycle_key = (act_name, act_target, snap_sig)
+                        if snap_state_sig == pre_sig:
+                            cycle_key = (act_name, act_target, snap_state_sig)
                             unchanged_action_cycle_counts[cycle_key] = (
                                 unchanged_action_cycle_counts.get(cycle_key, 0) + 1
                             )
@@ -1716,12 +1910,51 @@ class TaskPlanner:
                         else:
                             consecutive_unchanged_cycles = 0
 
-                    last_snapshot_sig = snap_sig
-                else:
+                    last_snapshot_state_sig = snap_state_sig
+                elif not soft_blocked_snapshot:
                     consecutive_snapshots = 0
                     last_snapshot_key = None
                     last_snapshot_app = None
                     last_snapshot_include_ocr = None
+
+                # Track consecutive identical no-progress ui_snapshot spins
+                if call.name == "ui_snapshot" and not soft_blocked_snapshot:
+                    snap_progress_sig = (
+                        snapshot_progress_signature(call_args, result_dict)
+                        if not is_error
+                        else None
+                    )
+                    if (
+                        snap_progress_sig is not None
+                        and snap_progress_sig == last_snapshot_progress_sig
+                    ):
+                        consecutive_identical_snapshots += 1
+                        if (
+                            consecutive_identical_snapshots >= 2
+                            and "anti_loop_hint" not in result_dict
+                        ):
+                            result_dict = dict(result_dict)
+                            result_dict["no_progress_snapshot_streak"] = (
+                                consecutive_identical_snapshots
+                            )
+                            result_dict["anti_loop_hint"] = (
+                                "ui_snapshot returned identical state twice with no intervening "
+                                "action. Do NOT call ui_snapshot again—act on an existing ref "
+                                "(b#/e#/o#), escalate to locate_visual_target, navigate via "
+                                "open_url, or report the blocker."
+                            )
+                    elif snap_progress_sig is not None:
+                        last_snapshot_progress_sig = snap_progress_sig
+                        consecutive_identical_snapshots = 1
+                        soft_blocked_snapshot_warned = False
+                    else:
+                        last_snapshot_progress_sig = None
+                        consecutive_identical_snapshots = 0
+                        soft_blocked_snapshot_warned = False
+                elif is_mutating or call.name == "locate_visual_target":
+                    last_snapshot_progress_sig = None
+                    consecutive_identical_snapshots = 0
+                    soft_blocked_snapshot_warned = False
 
                 tool_failed = (
                     is_error
@@ -1729,9 +1962,9 @@ class TaskPlanner:
                     or (call.name == "locate_visual_target" and result_dict.get("found") is False)
                 )
                 is_repeated_unchanged_action = (
-                    last_snapshot_sig is not None
+                    last_snapshot_state_sig is not None
                     and unchanged_action_cycle_counts.get(
-                        (call.name, target_key, last_snapshot_sig), 0
+                        (call.name, target_key, last_snapshot_state_sig), 0
                     )
                     > 0
                 )
@@ -1766,8 +1999,17 @@ class TaskPlanner:
                         and result_dict.get("goal_verified") is True
                     )
                 )
-                if is_ui_state_mutating and rejection is None and last_snapshot_sig is not None:
-                    pending_ui_action = (call.name, target_key, last_snapshot_sig, step_is_noop)
+                if (
+                    is_ui_state_mutating
+                    and rejection is None
+                    and last_snapshot_state_sig is not None
+                ):
+                    pending_ui_action = (
+                        call.name,
+                        target_key,
+                        last_snapshot_state_sig,
+                        step_is_noop,
+                    )
                 elif (
                     call.name
                     in {"open_url", "open_or_focus_app", "manage_window", "locate_visual_target"}
@@ -1805,12 +2047,20 @@ class TaskPlanner:
                         or result_dict.get("hint")
                         or f"{call.name}({target_key}) produced no observed change"
                     )
-                    # Guide immediate escalation to locate_visual_target on view_changed=False
-                    if (
-                        call.name in {"ui_act", "ui_batch"}
-                        and result_dict.get("view_changed") is False
-                        and "escalation_required" not in result_dict
-                    ):
+                    # Guide recovery: stale_ref -> ui_snapshot;
+                    # view_changed=False -> locate_visual_target
+                    is_stale_ref_err = bool(
+                        result_dict.get("stale_ref") is True
+                        or str(result_dict.get("status") or "").strip().lower()
+                        in {"stale_ref", "stale_bounds"}
+                    )
+                    if is_stale_ref_err and "recovery_hint" not in result_dict:
+                        result_dict = dict(result_dict)
+                        result_dict["recovery_hint"] = (
+                            "UI ref is stale because the view or window changed. Call "
+                            "ui_snapshot() once to get fresh refs, then act on the fresh ref."
+                        )
+                    elif should_escalate_view_unchanged(call.name, call_args, result_dict):
                         result_dict = dict(result_dict)
                         result_dict["escalation_required"] = "locate_visual_target"
                         if result_dict.get("name"):
@@ -1822,12 +2072,17 @@ class TaskPlanner:
                         )
 
                     # Hard anti-loop break after >= max_consecutive_noops
-                    if unchanged_cycle_abort or (
-                        consecutive_noops >= self._max_consecutive_noops
-                        and (
-                            noop_target_counts.get((call.name, target_key), 0)
-                            >= self._max_consecutive_noops
-                            or consecutive_noops > self._max_consecutive_noops
+                    # (skip once on Turn 3 soft-block so the model gets the blocked warning;
+                    # Turn 4 then trips Guard 2 / hard-abort if ignored).
+                    if not soft_blocked_snapshot and (
+                        unchanged_cycle_abort
+                        or (
+                            consecutive_noops >= self._max_consecutive_noops
+                            and (
+                                noop_target_counts.get((call.name, target_key), 0)
+                                >= self._max_consecutive_noops
+                                or consecutive_noops > self._max_consecutive_noops
+                            )
                         )
                     ):
                         abort_summary = (
@@ -1879,24 +2134,6 @@ class TaskPlanner:
                     )
                 )
 
-                # Supersede earlier ui_snapshot payloads once a fresh snapshot succeeds
-                # so stale element trees do not bloat small local contexts or cause stale refs.
-                if call.name == "ui_snapshot" and not is_error and result_dict.get("ok") is True:
-                    superseded_content = (
-                        '{"ok":true,"superseded":true}'
-                        if compact_context
-                        else (
-                            '{"ok": true, "superseded": true, '
-                            '"note": "Replaced by newer ui_snapshot; '
-                            'use refs from the latest snapshot only."}'
-                        )
-                    )
-                    for idx, prev_msg in enumerate(messages):
-                        if prev_msg.role == "tool" and prev_msg.tool_name == "ui_snapshot":
-                            messages[idx] = prev_msg.model_copy(
-                                update={"content": superseded_content}
-                            )
-
                 serialized_result = (
                     _compact_tool_result_for_context(
                         result_dict,
@@ -1920,6 +2157,48 @@ class TaskPlanner:
                         is_error=is_error,
                     )
                 )
+
+                # Unified snapshot superseding (immediately after appending a successful
+                # ui_snapshot, before small-context history compaction can strip elements).
+                if call.name == "ui_snapshot" and not is_error and result_dict.get("ok") is True:
+                    if compact_context:
+                        superseded_content = (
+                            '{"ok":true,"superseded":true,"status":"superseded_snapshot"}'
+                        )
+                        for idx in range(len(messages) - 1):
+                            prev_msg = messages[idx]
+                            if (
+                                prev_msg.role == "tool"
+                                and prev_msg.tool_name == "ui_snapshot"
+                                and not prev_msg.is_error
+                                and not prev_msg.artifact_expired
+                            ):
+                                try:
+                                    prev_parsed = json.loads(prev_msg.content or "")
+                                except Exception:
+                                    prev_parsed = None
+                                if isinstance(prev_parsed, dict) and (
+                                    prev_parsed.get("ok") is False or prev_parsed.get("is_error")
+                                ):
+                                    continue
+                                messages[idx] = prev_msg.model_copy(
+                                    update={
+                                        "content": superseded_content,
+                                        "artifact_expired": True,
+                                    }
+                                )
+                        compact_superseded_ui_artifacts(
+                            messages,
+                            keep_latest_snapshots=1,
+                            keep_latest_images=1,
+                        )
+                    else:
+                        compact_superseded_ui_artifacts(
+                            messages,
+                            keep_latest_snapshots=1,
+                            keep_latest_images=1,
+                            min_snapshot_chars=0,
+                        )
 
                 if running.cancel_event.is_set():
                     return await self._finish_cancelled(running)

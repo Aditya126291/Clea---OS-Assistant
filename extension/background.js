@@ -516,7 +516,8 @@ async function waitForTabSettlement(tabId, opts = {}) {
     if (remaining <= 0) {
       return { url: lastUrl, title: lastTitle };
     }
-    await new Promise((resolve) => setTimeout(resolve, Math.min(80, remaining)));
+    const stepDelay = poll < 3 ? 25 : poll < 8 ? 45 : 80;
+    await new Promise((resolve) => setTimeout(resolve, Math.min(stepDelay, remaining)));
   }
 }
 
@@ -636,28 +637,40 @@ function domSnapshotInPage(options) {
     }
   }
 
-  function isElementVisible(el, win) {
-    if (!el || el.nodeType !== 1) return false;
-    if (el.hidden || el.hasAttribute("inert")) return false;
-    if (el.getAttribute("aria-hidden") === "true") return false;
-    let style = null;
-    try {
-      style = win.getComputedStyle(el);
-    } catch {
-      return false;
+  const SKIP_TAGS = new Set([
+    "script",
+    "style",
+    "noscript",
+    "template",
+    "path",
+    "meta",
+    "link",
+  ]);
+
+  function getVisibleRect(el, win, computedStyle) {
+    if (!el || el.nodeType !== 1) return null;
+    if (el.hidden || el.hasAttribute("inert")) return null;
+    if (el.getAttribute("aria-hidden") === "true") return null;
+    let style = computedStyle || null;
+    if (!style) {
+      try {
+        style = win.getComputedStyle(el);
+      } catch {
+        return null;
+      }
     }
-    if (!style) return false;
+    if (!style) return null;
     if (style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse") {
-      return false;
+      return null;
     }
     if (parseFloat(style.opacity || "1") === 0) {
-      return false;
+      return null;
     }
     const rect = el.getBoundingClientRect();
     if (!rect || rect.width <= 0 || rect.height <= 0) {
-      return false;
+      return null;
     }
-    return true;
+    return rect;
   }
 
   function isContentEditableEl(node) {
@@ -878,7 +891,7 @@ function domSnapshotInPage(options) {
       if (!el || el.nodeType !== 1) continue;
 
       const tag = (el.tagName || "").toLowerCase();
-      if (["script", "style", "noscript", "template", "path", "meta", "link"].includes(tag)) {
+      if (SKIP_TAGS.has(tag)) {
         continue;
       }
       if (tag === "svg" && !el.getAttribute("role")) {
@@ -887,8 +900,9 @@ function domSnapshotInPage(options) {
       if (el.hidden || el.getAttribute("aria-hidden") === "true" || el.hasAttribute("inert")) {
         continue;
       }
+      let st = null;
       try {
-        const st = win.getComputedStyle(el);
+        st = win.getComputedStyle(el);
         if (st && st.display === "none") {
           continue;
         }
@@ -925,7 +939,8 @@ function domSnapshotInPage(options) {
       const role = inferRole(el);
       if (!role) continue;
       if (interactiveOnly && !INTERACTIVE_ROLES.has(role)) continue;
-      if (!isElementVisible(el, win)) continue;
+      const rect = getVisibleRect(el, win, st);
+      if (!rect) continue;
 
       const disabled = isElementDisabled(el);
       if (interactiveOnly && disabled) continue;
@@ -948,7 +963,6 @@ function domSnapshotInPage(options) {
         continue;
       }
 
-      const rect = el.getBoundingClientRect();
       const href = tag === "a" ? (el.href || el.getAttribute("href") || null) : null;
       const checked = extractChecked(el, role);
       const focused = activeEl === el;

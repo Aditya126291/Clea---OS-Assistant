@@ -7,6 +7,7 @@ import logging
 import re
 import sqlite3
 import threading
+import weakref
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -45,6 +46,7 @@ SYNTHETIC_EPISODIC_SESSION_IDS: frozenset[str] = frozenset({"voice_companion"})
 def is_synthetic_episodic_session(session_id: str | None) -> bool:
     """Return True if session_id is a synthetic UI container that must not be indexed."""
     return (session_id or "").strip().lower() in SYNTHETIC_EPISODIC_SESSION_IDS
+
 
 _CATEGORY_ALIASES: dict[str, FactCategory] = {
     "preference": "preference",
@@ -192,6 +194,16 @@ class MemoryFactRecord(BaseModel):
     updated_at: str = ""
 
 
+def _close_sqlite_conn_quietly(conn_box: list[sqlite3.Connection | None]) -> None:
+    conn = conn_box[0]
+    conn_box[0] = None
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 class MemoryDatabase:
     """Thread-safe SQLite WAL store for Tier 2 episodic sessions and Tier 3 facts."""
 
@@ -200,28 +212,77 @@ class MemoryDatabase:
         self._lock = threading.RLock()
         self._schema_ensured = False
         self._wal_configured = False
+        self._conn_box: list[sqlite3.Connection | None] = [None]
+        self._mutation_version: int = 0
+        self._finalizer = weakref.finalize(self, _close_sqlite_conn_quietly, self._conn_box)
+
+    def _open_persistent_conn_locked(self) -> sqlite3.Connection:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        need_wal = not self._wal_configured or not self.db_path.exists()
+        conn = sqlite3.connect(str(self.db_path), timeout=5.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA busy_timeout=5000;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA foreign_keys=ON;")
+            conn.execute("PRAGMA temp_store=MEMORY;")
+            conn.execute("PRAGMA cache_size=-8000;")
+            if need_wal:
+                conn.execute("PRAGMA journal_mode=WAL;")
+                self._wal_configured = True
+        except Exception:
+            conn.close()
+            raise
+        self._conn_box[0] = conn
+        return conn
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
         with self._lock:
-            self.db_path.parent.mkdir(parents=True, exist_ok=True)
-            need_wal = not self._wal_configured or not self.db_path.exists()
-            conn = sqlite3.connect(str(self.db_path), timeout=5.0, check_same_thread=False)
-            conn.row_factory = sqlite3.Row
+            conn = self._conn_box[0]
+            if conn is not None and not self.db_path.exists():
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                self._conn_box[0] = None
+                conn = None
+                self._schema_ensured = False
+                self._wal_configured = False
+            if conn is None:
+                conn = self._open_persistent_conn_locked()
+            changes_before = conn.total_changes
             try:
-                conn.execute("PRAGMA busy_timeout=5000;")
-                conn.execute("PRAGMA synchronous=NORMAL;")
-                conn.execute("PRAGMA foreign_keys=ON;")
-                if need_wal:
-                    conn.execute("PRAGMA journal_mode=WAL;")
-                    self._wal_configured = True
                 yield conn
-                conn.commit()
-            except Exception:
-                conn.rollback()
+                if conn.in_transaction:
+                    conn.commit()
+                if conn.total_changes != changes_before:
+                    self._mutation_version += 1
+            except sqlite3.ProgrammingError:
+                # Handle unexpectedly closed connection cleanly
+                self._conn_box[0] = None
                 raise
-            finally:
-                conn.close()
+            except Exception:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+
+    def get_cache_signature(self) -> tuple[int, int, int, int, int]:
+        """Return a fast cache signature covering internal and external DB mutations."""
+        if not self.db_path.exists():
+            return (self._mutation_version, 0, 0, 0, 0)
+        try:
+            st = self.db_path.stat()
+            db_mtime, db_size = st.st_mtime_ns, st.st_size
+        except OSError:
+            return (self._mutation_version, 0, 0, 0, 0)
+        wal_path = Path(f"{self.db_path}-wal")
+        try:
+            wst = wal_path.stat()
+            wal_mtime, wal_size = wst.st_mtime_ns, wst.st_size
+        except OSError:
+            wal_mtime, wal_size = 0, 0
+        return (self._mutation_version, db_mtime, db_size, wal_mtime, wal_size)
 
     def ensure_schema(self) -> None:
         """Create Tier 2 and Tier 3 tables, FTS5 virtual table, triggers, and indexes."""
@@ -330,15 +391,37 @@ class MemoryDatabase:
             self.ensure_schema()
 
     def close(self) -> None:
-        """Checkpoint WAL if database exists; connections are short-lived per call."""
+        """Checkpoint WAL and close the persistent SQLite connection cleanly."""
         with self._lock:
+            conn = self._conn_box[0]
+            if conn is not None:
+                try:
+                    if self.db_path.exists():
+                        conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                except Exception as exc:
+                    logger.debug("WAL checkpoint on close skipped for %s: %s", self.db_path, exc)
+                finally:
+                    self._conn_box[0] = None
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                return
             if not self.db_path.exists():
                 return
             try:
-                with self._connect() as conn:
-                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                with self._connect() as tmp_conn:
+                    tmp_conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
             except Exception as exc:
                 logger.debug("WAL checkpoint on close skipped for %s: %s", self.db_path, exc)
+            finally:
+                c = self._conn_box[0]
+                self._conn_box[0] = None
+                if c is not None:
+                    try:
+                        c.close()
+                    except Exception:
+                        pass
 
     # --- Tier 2: Episodic Sessions + FTS5 ---
 
@@ -526,15 +609,13 @@ class MemoryDatabase:
         params: list[Any] = []
         for term in terms[:8]:
             like_pat = f"%{term}%"
-            clauses.append(
-                "(LOWER(title) LIKE ? OR LOWER(summary) LIKE ? OR LOWER(topics) LIKE ?)"
-            )
+            clauses.append("(LOWER(title) LIKE ? OR LOWER(summary) LIKE ? OR LOWER(topics) LIKE ?)")
             params.extend([like_pat, like_pat, like_pat])
 
         sql = f"""
             SELECT session_id, surface, started_at, ended_at, title, summary, topics, updated_at
             FROM episodic_sessions
-            WHERE ({' OR '.join(clauses)})
+            WHERE ({" OR ".join(clauses)})
         """
         if surface is not None:
             sql += " AND surface = ?"
@@ -686,9 +767,7 @@ class MemoryDatabase:
                 normalize_fact_category(category) if category is not None else existing["category"]
             )
             resolved_key = (
-                fact_key.strip()
-                if fact_key and fact_key.strip()
-                else str(existing["fact_key"])
+                fact_key.strip() if fact_key and fact_key.strip() else str(existing["fact_key"])
             )
             resolved_id = (
                 new_fact_id.strip()

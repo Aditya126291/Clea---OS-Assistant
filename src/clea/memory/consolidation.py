@@ -7,6 +7,7 @@ JSON schemas, enforcing safety filters, and maintaining consolidation state.
 from __future__ import annotations
 
 import asyncio
+import copy
 import inspect
 import json
 import logging
@@ -347,6 +348,8 @@ class ConsolidationManager:
         self.voice_companion_debounce_seconds = VOICE_COMPANION_DEBOUNCE_SECONDS
         self._in_flight_sessions: set[str] = set()
         self._session_locks: dict[str, asyncio.Lock] = {}
+        self._state_cache: tuple[tuple[int, int], dict[str, Any]] | None = None
+        self._pending_cache: tuple[tuple[int, int], dict[str, Any]] | None = None
 
     @staticmethod
     def _is_voice_companion(session_id: str, resolved_sid: str | None = None) -> bool:
@@ -465,13 +468,23 @@ class ConsolidationManager:
         return not self.is_consolidated(session_id)
 
     def load_pending(self) -> dict[str, Any]:
-        """Load pending sessions state file."""
-        if not self.pending_file.exists():
-            return {"sessions": {}}
+        """Load pending sessions state file with mtime+size caching."""
         try:
-            return json.loads(self.pending_file.read_text(encoding="utf-8"))
-        except Exception:
+            st = self.pending_file.stat()
+        except OSError:
+            self._pending_cache = None
             return {"sessions": {}}
+        sig = (st.st_mtime_ns, st.st_size)
+        cached = self._pending_cache
+        if cached is not None and cached[0] == sig:
+            return copy.deepcopy(cached[1])
+        try:
+            data = json.loads(self.pending_file.read_text(encoding="utf-8"))
+        except Exception:
+            self._pending_cache = None
+            return {"sessions": {}}
+        self._pending_cache = (sig, copy.deepcopy(data))
+        return data
 
     def save_pending(self, data: dict[str, Any]) -> None:
         """Atomically save pending sessions state."""
@@ -479,15 +492,30 @@ class ConsolidationManager:
         tmp = self.pending_file.with_name(f"pending_sessions.tmp.{uuid4().hex}")
         tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
         _atomic_replace_file(tmp, self.pending_file)
+        try:
+            st = self.pending_file.stat()
+            self._pending_cache = ((st.st_mtime_ns, st.st_size), copy.deepcopy(data))
+        except OSError:
+            self._pending_cache = None
 
     def load_state(self) -> dict[str, Any]:
-        """Load state tracking consolidated sessions."""
-        if not self.state_file.exists():
-            return {"last_consolidated_at": None, "sessions": {}}
+        """Load state tracking consolidated sessions with mtime+size caching."""
         try:
-            return json.loads(self.state_file.read_text(encoding="utf-8"))
-        except Exception:
+            st = self.state_file.stat()
+        except OSError:
+            self._state_cache = None
             return {"last_consolidated_at": None, "sessions": {}}
+        sig = (st.st_mtime_ns, st.st_size)
+        cached = self._state_cache
+        if cached is not None and cached[0] == sig:
+            return copy.deepcopy(cached[1])
+        try:
+            data = json.loads(self.state_file.read_text(encoding="utf-8"))
+        except Exception:
+            self._state_cache = None
+            return {"last_consolidated_at": None, "sessions": {}}
+        self._state_cache = (sig, copy.deepcopy(data))
+        return data
 
     def save_state(self, state: dict[str, Any]) -> None:
         """Atomically save consolidation state."""
@@ -495,6 +523,11 @@ class ConsolidationManager:
         tmp = self.state_file.with_name(f"consolidation_state.tmp.{uuid4().hex}")
         tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
         _atomic_replace_file(tmp, self.state_file)
+        try:
+            st = self.state_file.stat()
+            self._state_cache = ((st.st_mtime_ns, st.st_size), copy.deepcopy(state))
+        except OSError:
+            self._state_cache = None
 
     def _is_voice_call_covered_by_companion(
         self,
@@ -571,28 +604,34 @@ class ConsolidationManager:
             return self._is_voice_call_covered_by_companion(session_id, resolved_sid, sessions)
         return False
 
+    _CACHED_RESPONSE_FORMAT: dict[str, Any] | None = None
+
+    @classmethod
+    def _build_consolidation_response_format(cls) -> dict[str, Any]:
+        if cls._CACHED_RESPONSE_FORMAT is None:
+            schema = ConsolidationOutput.model_json_schema()
+            # Flatten $defs into inline schema for flat OpenAPI 3.0 / Gemini compatibility
+            defs = schema.pop("$defs", {})
+            if defs and "operations" in schema.get("properties", {}):
+                op_def = defs.get("ConsolidationOperation")
+                if op_def and schema["properties"]["operations"].get("items") == {
+                    "$ref": "#/$defs/ConsolidationOperation"
+                }:
+                    schema["properties"]["operations"]["items"] = op_def
+            cls._CACHED_RESPONSE_FORMAT = {
+                "type": "text",
+                "mime_type": "application/json",
+                "schema": schema,
+            }
+        return cls._CACHED_RESPONSE_FORMAT
+
     def _get_response_format_kwargs(self) -> dict[str, Any]:
         """Build schema-constrained response format if supported by provider."""
-        schema = ConsolidationOutput.model_json_schema()
-        # Flatten $defs into inline schema for flat OpenAPI 3.0 / Gemini compatibility
-        defs = schema.pop("$defs", {})
-        if defs and "operations" in schema.get("properties", {}):
-            op_def = defs.get("ConsolidationOperation")
-            if op_def and schema["properties"]["operations"].get("items") == {
-                "$ref": "#/$defs/ConsolidationOperation"
-            }:
-                schema["properties"]["operations"]["items"] = op_def
-
-        response_format = {
-            "type": "text",
-            "mime_type": "application/json",
-            "schema": schema,
-        }
         sig = inspect.signature(self.provider.stream_turn)
         if "response_format" in sig.parameters or any(
             p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
         ):
-            return {"response_format": response_format}
+            return {"response_format": self._build_consolidation_response_format()}
         return {}
 
     async def _collect_stream_text(

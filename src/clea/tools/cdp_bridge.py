@@ -459,8 +459,7 @@ def _default_devtools_port_paths(
 ) -> list[Path]:
     """Return ordered native DevToolsActivePort paths (Chrome -> Edge -> Brave)."""
     return [
-        path
-        for path, _ in _default_devtools_port_entries(env, preferred_browser=preferred_browser)
+        path for path, _ in _default_devtools_port_entries(env, preferred_browser=preferred_browser)
     ]
 
 
@@ -773,6 +772,8 @@ class CDPBridge:
         self._last_ws_url: str | None = None
         self._last_snapshot_transport: str | None = None
         self._last_cdp_snapshot_monotonic: float = 0.0
+        self._legacy_http_negative_until: float = 0.0
+        self._legacy_http_negative_ttl_s: float = 5.0
 
         # Persistent browser-level WebSocket pool (lazily opened & reused per loop/browser)
         self._state_lock = threading.RLock()
@@ -962,13 +963,24 @@ class CDPBridge:
         url_clean = base_or_version_url.strip().rstrip("/")
         if not url_clean.endswith("/json/version"):
             url_clean = f"{url_clean}/json/version"
+        is_default_live_legacy = (
+            self._http_json_fetcher is None
+            and not self._has_pinned_endpoint()
+            and url_clean == self._legacy_version_url.strip().rstrip("/")
+        )
+        if is_default_live_legacy and time.monotonic() < self._legacy_http_negative_until:
+            return None
         data = await asyncio.to_thread(fetcher, url_clean, self._connect_timeout)
         if isinstance(data, dict):
+            if is_default_live_legacy:
+                self._legacy_http_negative_until = 0.0
             if not _http_version_matches_browser(data, preferred_browser):
                 return None
             ws_u = data.get("webSocketDebuggerUrl")
             if isinstance(ws_u, str) and ws_u.startswith(("ws://", "wss://")):
                 return ws_u
+        elif is_default_live_legacy:
+            self._legacy_http_negative_until = time.monotonic() + self._legacy_http_negative_ttl_s
         return None
 
     async def _discover_ws_candidates(
@@ -1038,9 +1050,7 @@ class CDPBridge:
         """Return ordered candidate browser WebSocket URLs without connecting yet."""
         return [
             url
-            for url, _ in await self._discover_ws_candidates(
-                preferred_browser=preferred_browser
-            )
+            for url, _ in await self._discover_ws_candidates(preferred_browser=preferred_browser)
         ]
 
     async def _try_connect_ws(
@@ -1255,9 +1265,7 @@ class CDPBridge:
             # If an open generic connection (e.g. legacy 9222) already matches the first
             # candidate URL for preferred_browser on this loop, reuse it instead of reconnecting.
             if generic_candidates and req_browser is not None:
-                candidates = await self._discover_ws_candidates(
-                    preferred_browser=preferred_browser
-                )
+                candidates = await self._discover_ws_candidates(preferred_browser=preferred_browser)
                 if candidates:
                     first_url = candidates[0][0]
                     with self._state_lock:
@@ -1414,11 +1422,7 @@ class CDPBridge:
             ):
                 with contextlib.suppress(Exception):
                     asyncio.run_coroutine_threadsafe(conn.close(), bg_loop).result(timeout=2.0)
-            elif (
-                conn_loop is not None
-                and not conn_loop.is_closed()
-                and conn_loop.is_running()
-            ):
+            elif conn_loop is not None and not conn_loop.is_closed() and conn_loop.is_running():
                 try:
                     running_loop = asyncio.get_running_loop()
                 except RuntimeError:
@@ -1795,9 +1799,7 @@ class CDPBridge:
                     return []
             except ExtensionCommandError as exc:
                 self._last_transport = "mv3_extension"
-                logger.debug(
-                    "Extension list_tabs command error (%s); keeping MV3 transport.", exc
-                )
+                logger.debug("Extension list_tabs command error (%s); keeping MV3 transport.", exc)
                 return []
 
         async def _op(
@@ -2186,7 +2188,8 @@ class CDPBridge:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return last_url, last_title
-            await asyncio.sleep(min(0.08, remaining))
+            poll_step = 0.025 if poll_idx == 1 else (0.04 if poll_idx == 2 else 0.08)
+            await asyncio.sleep(min(poll_step, remaining))
 
     async def _restore_if_minimized(self, conn: _CDPConnection, target: CDPTargetInfo) -> None:
         if target.window_id is not None and target.window_state == "minimized":
@@ -2243,9 +2246,7 @@ class CDPBridge:
                         "goal_verified": False,
                     }
 
-        async def _op(
-            conn: _CDPConnection, mark_mutated: Callable[[], None]
-        ) -> dict[str, Any]:
+        async def _op(conn: _CDPConnection, mark_mutated: Callable[[], None]) -> dict[str, Any]:
             session_id = ""
             try:
                 targets = await self._list_targets_on_conn(conn, url_hint=url)
@@ -2435,9 +2436,7 @@ class CDPBridge:
                         "error": str(exc),
                     }
 
-        async def _op(
-            conn: _CDPConnection, _mark_mutated: Callable[[], None]
-        ) -> dict[str, Any]:
+        async def _op(conn: _CDPConnection, _mark_mutated: Callable[[], None]) -> dict[str, Any]:
             chosen: CDPTargetInfo | None = None
             if target_id:
                 matched_only = await self._list_targets_on_conn(conn, only_target_id=target_id)
@@ -2595,9 +2594,7 @@ class CDPBridge:
             restricted_res is not None and target_id and str(target_id).strip().isdigit()
         )
 
-        async def _op(
-            conn: _CDPConnection, _mark_mutated: Callable[[], None]
-        ) -> dict[str, Any]:
+        async def _op(conn: _CDPConnection, _mark_mutated: Callable[[], None]) -> dict[str, Any]:
             session_id = ""
             try:
                 chosen: CDPTargetInfo | None = None
@@ -2892,12 +2889,7 @@ class CDPBridge:
         should_use_extension = (
             ext is not None
             and not cdp_owns_latest
-            and (
-                ext_owns_latest
-                or act_norm in ext_extra_actions
-                or ext_has_ref
-                or cached is None
-            )
+            and (ext_owns_latest or act_norm in ext_extra_actions or ext_has_ref or cached is None)
         )
         if should_use_extension and ext is not None:
             try:
@@ -2977,9 +2969,7 @@ class CDPBridge:
         text = eff_text
         resolved_target_id = target_id or cached.target_id
 
-        async def _op(
-            conn: _CDPConnection, mark_mutated: Callable[[], None]
-        ) -> dict[str, Any]:
+        async def _op(conn: _CDPConnection, mark_mutated: Callable[[], None]) -> dict[str, Any]:
             session_id = ""
             try:
                 with contextlib.suppress(CDPCommandError, TimeoutError):
@@ -3298,16 +3288,12 @@ class CDPBridge:
             restricted_res is not None and target_id and str(target_id).strip().isdigit()
         )
 
-        async def _op(
-            conn: _CDPConnection, mark_mutated: Callable[[], None]
-        ) -> dict[str, Any]:
+        async def _op(conn: _CDPConnection, mark_mutated: Callable[[], None]) -> dict[str, Any]:
             session_id = ""
             try:
                 chosen: CDPTargetInfo | None = None
                 if target_id and not skip_numeric_only_lookup:
-                    matched_only = await self._list_targets_on_conn(
-                        conn, only_target_id=target_id
-                    )
+                    matched_only = await self._list_targets_on_conn(conn, only_target_id=target_id)
                     if matched_only:
                         chosen = matched_only[0]
                 if chosen is None:
@@ -3561,9 +3547,7 @@ class CDPBridge:
 
         limit = max(200, min(50000, int(max_chars)))
 
-        async def _op(
-            conn: _CDPConnection, _mark_mutated: Callable[[], None]
-        ) -> dict[str, Any]:
+        async def _op(conn: _CDPConnection, _mark_mutated: Callable[[], None]) -> dict[str, Any]:
             session_id = ""
             try:
                 chosen: CDPTargetInfo | None = None
