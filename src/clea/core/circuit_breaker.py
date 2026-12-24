@@ -878,10 +878,15 @@ _NON_CLICK_UI_ACTIONS: frozenset[str] = frozenset(
         "hover",
         "focus",
         "wait",
+        "wait_ms",
+        "press",
         "press_keys",
         "hotkey",
         "move",
         "drag",
+        "open_url",
+        "navigate_back",
+        "navigate_forward",
     }
 )
 

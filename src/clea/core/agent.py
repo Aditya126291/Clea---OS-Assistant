@@ -923,6 +923,22 @@ class AgentLoop:
         return self._tool_risk_level(call.name, call.arguments) == "read_only"
 
     @staticmethod
+    def _is_media_key_spec(args: dict[str, Any]) -> bool:
+        raw_keys = args.get("keys") if args.get("keys") is not None else args.get("key")
+        if isinstance(raw_keys, (list, tuple)):
+            raw_parts = [str(k) for k in raw_keys]
+        elif raw_keys is not None:
+            raw_parts = [str(raw_keys)]
+        else:
+            raw_parts = []
+        media_tokens = {"media", "play", "pause", "next", "prev", "stop", "space", "enter"}
+        for part in raw_parts:
+            tokens = [tok for tok in re.split(r"[^a-z0-9]+", part.strip().lower()) if tok]
+            if any(tok in media_tokens for tok in tokens):
+                return True
+        return False
+
+    @staticmethod
     def _should_include_media_for_call(call_name: str, arguments: dict[str, Any] | None) -> bool:
         """Return True only when an action can plausibly change GSMTC media playback state."""
         norm = (call_name or "").strip().lower()
@@ -934,14 +950,18 @@ class AgentLoop:
             return is_custom_protocol_uri(raw_url)
         if norm in {"gui_action", "os.gui_action"}:
             action = str(args.get("action") or "").strip().lower()
-            if action in {"type_text", "scroll", "move", "drag", "wait"}:
+            if action in {
+                "type_text",
+                "scroll",
+                "move",
+                "drag",
+                "wait",
+                "navigate_back",
+                "navigate_forward",
+            }:
                 return False
             if action == "press_keys":
-                key = str(args.get("key") or args.get("keys") or "").strip().lower()
-                return any(
-                    tok in key
-                    for tok in ("media", "play", "pause", "next", "prev", "stop", "space", "enter")
-                )
+                return AgentLoop._is_media_key_spec(args)
             return True
         if norm in {"ui_act", "os.ui_act"}:
             action = str(args.get("action") or "").strip().lower()
@@ -951,12 +971,45 @@ class AgentLoop:
         if norm in {"ui_batch", "os.ui_batch"}:
             steps = args.get("steps")
             if isinstance(steps, list) and steps:
-                non_media = {"type", "set_value", "clear", "scroll", "focus", "hover"}
-                return any(
-                    isinstance(s, dict)
-                    and str(s.get("action") or "").strip().lower() not in non_media
-                    for s in steps
-                )
+                non_media = {
+                    "type",
+                    "type_text",
+                    "set_value",
+                    "clear",
+                    "scroll",
+                    "focus",
+                    "hover",
+                    "wait",
+                    "wait_ms",
+                    "move",
+                    "drag",
+                    "navigate_back",
+                    "navigate_forward",
+                }
+                for step in steps:
+                    if not isinstance(step, dict):
+                        continue
+                    op = str(step.get("op") or "").strip().lower()
+                    gui_act = str(step.get("gui_action") or "").strip().lower()
+                    action = str(step.get("action") or "").strip().lower()
+                    if op in {"", "ui_act", "act"}:
+                        effective = action or "click"
+                    elif op == "gui_action":
+                        effective = gui_act or action or "click"
+                    else:
+                        effective = op
+                    if effective == "open_url":
+                        raw_url = str(step.get("url") or step.get("target") or "").strip()
+                        if is_custom_protocol_uri(raw_url):
+                            return True
+                        continue
+                    if effective == "press_keys":
+                        if AgentLoop._is_media_key_spec(step):
+                            return True
+                        continue
+                    if effective not in non_media:
+                        return True
+                return False
             return True
         if norm in {"locate_visual_target", "os.locate_visual_target"}:
             action = str(args.get("action") or "locate").strip().lower()

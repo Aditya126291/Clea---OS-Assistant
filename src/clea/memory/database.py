@@ -259,8 +259,17 @@ class MemoryDatabase:
                 if conn.total_changes != changes_before:
                     self._mutation_version += 1
             except sqlite3.ProgrammingError:
-                # Handle unexpectedly closed connection cleanly
+                # Roll back and close any open handle cleanly before resetting the box.
+                try:
+                    if conn.in_transaction:
+                        conn.rollback()
+                except Exception:
+                    pass
                 self._conn_box[0] = None
+                try:
+                    conn.close()
+                except Exception:
+                    pass
                 raise
             except Exception:
                 if conn.in_transaction:
@@ -402,12 +411,16 @@ class MemoryDatabase:
                     logger.debug("WAL checkpoint on close skipped for %s: %s", self.db_path, exc)
                 finally:
                     self._conn_box[0] = None
+                    self._schema_ensured = False
+                    self._wal_configured = False
                     try:
                         conn.close()
                     except Exception:
                         pass
                 return
             if not self.db_path.exists():
+                self._schema_ensured = False
+                self._wal_configured = False
                 return
             try:
                 with self._connect() as tmp_conn:
@@ -417,6 +430,8 @@ class MemoryDatabase:
             finally:
                 c = self._conn_box[0]
                 self._conn_box[0] = None
+                self._schema_ensured = False
+                self._wal_configured = False
                 if c is not None:
                     try:
                         c.close()

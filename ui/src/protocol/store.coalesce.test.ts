@@ -199,4 +199,47 @@ describe("useCleaStore coalesceLoad trailing refresh", () => {
 
     expect(useCleaStore.getState().conversations).toEqual([]);
   });
+
+  it("executes a trailing conversations.list refresh when conversation_deleted event arrives mid-flight", async () => {
+    const sock = new DeferredSocket();
+    useCleaStore.getState().connect({
+      resolveConnection: async () => ({
+        ok: true,
+        info: { token: "tok", wsUrl: "ws://127.0.0.1:8765" },
+      }),
+      createWebSocket: () => sock,
+    });
+    await flushMicrotasks();
+    sock.open();
+    await flushMicrotasks();
+
+    const initialConvReq = sock.sent.find((r) => r.method === "conversations.list");
+    expect(initialConvReq).toBeDefined();
+
+    // Another window/client deletes a conversation while initial conversations.list is in flight
+    sock.emitEvent("conversation_deleted", { session_ids: ["sess-remote"] });
+    await flushMicrotasks();
+
+    // Initial stale conversations.list resolves containing sess-remote
+    sock.respond(initialConvReq!.id, {
+      conversations: [
+        {
+          session_id: "sess-remote",
+          title: "Remote",
+          turns: 1,
+          date: "2026-01-01",
+          last_time: "10:00",
+        },
+      ],
+    });
+    await flushMicrotasks();
+
+    // Trailing conversations.list MUST fire so sess-remote does not linger
+    const convReqs = sock.sent.filter((r) => r.method === "conversations.list");
+    expect(convReqs).toHaveLength(2);
+    sock.respond(convReqs[1].id, { conversations: [] });
+    await flushMicrotasks();
+
+    expect(useCleaStore.getState().conversations).toEqual([]);
+  });
 });

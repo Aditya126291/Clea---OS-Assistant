@@ -626,9 +626,9 @@ class CleaDaemon:
             with contextlib.suppress(Exception):
                 self.artifact_store.prune_expired()
 
-        await asyncio.to_thread(_startup_storage_init)
         self._instance_lock.acquire(host=self.host, port=self.port)
         try:
+            await asyncio.to_thread(_startup_storage_init)
             self._server = await serve(
                 self._handle_connection,
                 self.host,
@@ -674,6 +674,8 @@ class CleaDaemon:
                 self._server.close()
                 await self._server.wait_closed()
                 self._server = None
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(self.agent.memory.close)
             self._instance_lock.release()
             raise
         logger.info("Clea daemon listening on ws://%s:%d", self.host, self.bound_port)

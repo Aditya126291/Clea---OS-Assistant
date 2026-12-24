@@ -2950,3 +2950,291 @@ async def test_daemon_runs_conversations_list_and_get_off_event_loop(
         memory.get_conversation = orig_get_conv  # type: ignore[method-assign]
         await daemon.stop()
         memory.close()
+
+
+def test_memory_database_programming_error_rolls_back_and_close_resets_schema_flags(
+    tmp_path: Path,
+) -> None:
+    """ProgrammingError on open conn rolls back/closes cleanly; close() resets schema flags."""
+    import sqlite3
+
+    db_path = tmp_path / "memory.db"
+    db = MemoryDatabase(db_path)
+    try:
+        db.ensure_schema()
+        db.add_fact("User likes clean shutdowns", category="preference")
+
+        with pytest.raises(sqlite3.ProgrammingError):
+            with db._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("SELECT * FROM memory_facts WHERE id = ?", ("a", "extra_bind"))
+        assert db._conn_box[0] is None
+
+        # Next operation opens a fresh WAL connection without stuck write locks
+        facts = db.list_facts()
+        assert len(facts) == 1
+
+        # Close resets _schema_ensured/_wal_configured so externally replaced empty DB self-heals
+        db.close()
+        assert db._schema_ensured is False
+        assert db._wal_configured is False
+        db_path.unlink()
+        sqlite3.connect(str(db_path)).close()
+
+        assert db.list_facts() == []
+        with db._connect() as conn:
+            mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
+            assert str(mode).lower() == "wal"
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_daemon_start_acquires_lock_before_storage_and_closes_memory_on_bind_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Lock-first startup avoids touching live storage, and bind failure closes SQLite handles."""
+    from clea.core import auth
+    from clea.core import daemon as daemon_mod
+    from clea.core.daemon import build_daemon
+
+    # 1. Second daemon fails lock acquire BEFORE ensure_initialized opens memory.db
+    first = build_daemon(
+        host="127.0.0.1",
+        port=0,
+        provider=_ScriptedProvider([]),
+        memory=MemoryStore(base_dir=tmp_path),
+    )
+    await first.start()
+    try:
+        second_mem = MemoryStore(base_dir=tmp_path)
+        second = build_daemon(
+            host="127.0.0.1",
+            port=0,
+            provider=_ScriptedProvider([]),
+            memory=second_mem,
+        )
+        with pytest.raises(auth.DaemonAlreadyRunningError):
+            await second.start()
+        assert second_mem.memory_db._conn_box[0] is None
+    finally:
+        await first.stop()
+
+    # 2. Bind failure after storage init closes memory_db cleanly
+    bind_dir = tmp_path / "bind_fail"
+    mem = MemoryStore(base_dir=bind_dir)
+    d_fail = build_daemon(
+        host="127.0.0.1",
+        port=0,
+        provider=_ScriptedProvider([]),
+        memory=mem,
+    )
+
+    async def _boom_serve(*_args: Any, **_kwargs: Any) -> Any:
+        raise OSError("Simulated port already in use")
+
+    monkeypatch.setattr(daemon_mod, "serve", _boom_serve)
+    with pytest.raises(OSError, match="Simulated port already in use"):
+        await d_fail.start()
+    assert mem.memory_db._conn_box[0] is None
+
+
+@pytest.mark.asyncio
+async def test_consolidation_cache_thread_safety_and_async_memory_status_offload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent load/save never clobbers fresh state, and memory RPCs offload status calls."""
+    import websockets
+
+    from clea.core.daemon import build_daemon
+    from clea.memory.consolidation import ConsolidationManager
+
+    mem = MemoryStore(base_dir=tmp_path)
+    mem.ensure_initialized()
+    mgr = ConsolidationManager(memory=mem, provider=_ScriptedProvider([]))
+    mgr.save_state({"last_consolidated_at": "2026-01-01T00:00:00Z", "sessions": {}})
+    mgr.save_pending({"sessions": {}})
+
+    # Simulate stale read racing a newer save_state via generation guard
+    real_read_text = Path.read_text
+    raced = {"done": False}
+
+    def _racing_read_text(path_self: Path, *args: Any, **kwargs: Any) -> str:
+        text = real_read_text(path_self, *args, **kwargs)
+        if path_self == mgr.state_file and not raced["done"]:
+            raced["done"] = True
+            mgr.save_state(
+                {
+                    "last_consolidated_at": "2026-12-24T12:00:00Z",
+                    "sessions": {"s1": {"status": "completed"}},
+                }
+            )
+        return text
+
+    mgr._state_cache = None
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "read_text", _racing_read_text)
+        _ = mgr.load_state()
+    latest = mgr.load_state()
+    assert latest["last_consolidated_at"] == "2026-12-24T12:00:00Z"
+    assert "s1" in latest["sessions"]
+
+    # Verify memory.get, memory.facts, memory.status run get_status/get_detailed_status off-loop
+    daemon = build_daemon(
+        host="127.0.0.1",
+        port=0,
+        provider=_ScriptedProvider([]),
+        memory=mem,
+    )
+    event_loop_tid = threading.get_ident()
+    seen_tids: dict[str, int] = {}
+    orig_status = daemon.consolidation.get_status
+    orig_detailed = daemon.consolidation.get_detailed_status
+
+    def _tracked_status() -> tuple[str | None, str | None]:
+        seen_tids["get_status"] = threading.get_ident()
+        return orig_status()
+
+    def _tracked_detailed() -> dict[str, Any]:
+        seen_tids["get_detailed_status"] = threading.get_ident()
+        return orig_detailed()
+
+    daemon.consolidation.get_status = _tracked_status  # type: ignore[method-assign]
+    daemon.consolidation.get_detailed_status = _tracked_detailed  # type: ignore[method-assign]
+    await daemon.start()
+    try:
+        uri = f"ws://127.0.0.1:{daemon.bound_port}"
+        subprotocols = ["clea.v1", f"clea.token.{daemon.token}"]
+        async with websockets.connect(uri, subprotocols=subprotocols) as ws:
+            for req_id, method in (
+                ("m1", "memory.get"),
+                ("m2", "memory.facts"),
+                ("m3", "memory.status"),
+            ):
+                await ws.send(json.dumps({"frame_type": "request", "id": req_id, "method": method}))
+                resp = json.loads(await asyncio.wait_for(ws.recv(), timeout=2.0))
+                assert resp["ok"] is True
+        assert seen_tids["get_status"] != event_loop_tid
+        assert seen_tids["get_detailed_status"] != event_loop_tid
+    finally:
+        await daemon.stop()
+
+
+@pytest.mark.asyncio
+async def test_winrt_media_backend_retry_failure_does_not_cache_broken_manager() -> None:
+    """WinRTMediaVerificationBackend must not cache a retry manager if get_current_session fails."""
+    import importlib
+
+    from clea.tools.guards import WinRTMediaVerificationBackend
+
+    class _StaleManager:
+        def get_current_session(self) -> Any:
+            raise RuntimeError("stale broker proxy")
+
+    class _BrokenRetryManager:
+        def get_current_session(self) -> Any:
+            raise RuntimeError("retry broker failed")
+
+    class _FakeMgrCls:
+        @staticmethod
+        async def request_async() -> Any:
+            return _BrokenRetryManager()
+
+    class _FakeControlMod:
+        GlobalSystemMediaTransportControlsSessionManager = _FakeMgrCls
+
+    backend = WinRTMediaVerificationBackend(module_loader=importlib.import_module)
+    backend._cached_manager = _StaleManager()
+
+    with pytest.raises(RuntimeError, match="retry broker failed"):
+        await backend._query_session_async(_FakeControlMod())
+    assert backend._cached_manager is None
+
+
+def test_should_escalate_view_unchanged_and_media_helper_cover_ui_batch_ops_and_keys() -> None:
+    """Verify ui_batch op/gui_action escalation checks and press_keys/wait GSMTC filtering."""
+    from clea.core.circuit_breaker import should_escalate_view_unchanged
+
+    # Non-click ui_batch ops must NOT escalate to visual grounding
+    for steps in (
+        [{"op": "wait_ms", "ms": 200}],
+        [{"op": "wait", "seconds": 0.2}],
+        [{"op": "type_text", "text": "hello"}],
+        [{"op": "scroll", "delta": -3}],
+        [{"op": "gui_action", "gui_action": "scroll", "delta": -2}],
+        [{"op": "ui_act", "ref": "e1", "action": "press", "key": "Enter"}],
+        [{"op": "open_url", "url": "https://example.com"}],
+    ):
+        assert (
+            should_escalate_view_unchanged(
+                "ui_batch",
+                {"steps": steps},
+                {"ok": True, "view_changed": False},
+            )
+            is False
+        ), f"Unexpected escalation for {steps}"
+
+    # Click-like ui_batch steps MUST escalate
+    assert (
+        should_escalate_view_unchanged(
+            "ui_batch",
+            {
+                "steps": [
+                    {"op": "wait_ms", "ms": 100},
+                    {"op": "ui_act", "ref": "e1", "action": "click"},
+                ]
+            },
+            {"ok": True, "view_changed": False},
+        )
+        is True
+    )
+
+    # AgentLoop._should_include_media_for_call for press_keys, wait, and ui_batch ops
+    assert AgentLoop._should_include_media_for_call("gui_action", {"action": "wait"}) is False
+    assert (
+        AgentLoop._should_include_media_for_call(
+            "gui_action", {"action": "press_keys", "keys": ["ctrl", "c"]}
+        )
+        is False
+    )
+    assert (
+        AgentLoop._should_include_media_for_call(
+            "gui_action", {"action": "press_keys", "keys": ["backspace"]}
+        )
+        is False
+    )
+    assert (
+        AgentLoop._should_include_media_for_call(
+            "gui_action", {"action": "press_keys", "keys": ["space"]}
+        )
+        is True
+    )
+    assert (
+        AgentLoop._should_include_media_for_call(
+            "gui_action", {"action": "press_keys", "keys": ["media_play_pause"]}
+        )
+        is True
+    )
+    assert (
+        AgentLoop._should_include_media_for_call(
+            "ui_batch",
+            {
+                "steps": [
+                    {"op": "wait_ms", "ms": 200},
+                    {"op": "scroll", "delta": -3},
+                    {"op": "gui_action", "gui_action": "type_text", "text": "hello"},
+                    {"op": "press_keys", "keys": ["ctrl", "a"]},
+                ]
+            },
+        )
+        is False
+    )
+    assert (
+        AgentLoop._should_include_media_for_call(
+            "ui_batch",
+            {"steps": [{"op": "press_keys", "keys": ["media_next"]}]},
+        )
+        is True
+    )

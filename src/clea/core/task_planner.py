@@ -2118,6 +2118,13 @@ class TaskPlanner:
                     # MUST NOT reset consecutive_noops, preventing ui_act <-> ui_snapshot loops.
                     if call.name != "ui_snapshot" and not is_repeated_unchanged_action:
                         consecutive_noops = 0
+                        if is_mutating or call.name == "locate_visual_target":
+                            for k in [key for key in noop_target_counts if key[0] == "ui_snapshot"]:
+                                noop_target_counts.pop(k, None)
+                            for k in [
+                                key for key in readonly_failure_counts if key[0] == "ui_snapshot"
+                            ]:
+                                readonly_failure_counts.pop(k, None)
 
                 await self._emit_progress(
                     TaskProgressData(

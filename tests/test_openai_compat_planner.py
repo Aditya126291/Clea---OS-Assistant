@@ -2783,3 +2783,145 @@ def test_seam_fact_bank_reconciler_caches_hardened_required_fields(tmp_path: Pat
         assert {"operation", "category", "fact_key", "fact_text"}.issubset(required)
     finally:
         db.close()
+
+
+@pytest.mark.asyncio
+async def test_seam_soft_blocked_snapshot_allows_recovery_and_subsequent_snapshot(
+    tmp_path: Path,
+) -> None:
+    """After Turn 3 soft-block, obeying with a successful ui_act lets Turn 5 ui_snapshot run."""
+    registry = ToolRegistry(audit_logger=AuditLogger(log_path=tmp_path / "audit.jsonl"))
+    state = {"clicked": False, "snap_calls": 0}
+
+    def _ui_snapshot(app_name: str = "") -> dict[str, Any]:
+        state["snap_calls"] += 1
+        if state["clicked"]:
+            return {
+                "ok": True,
+                "source": "uia_com",
+                "app": app_name or "Notes",
+                "window_title": "Notes - Save Dialog",
+                "elements": [{"ref": "e9", "role": "button", "name": "Save"}],
+            }
+        return {
+            "ok": True,
+            "source": "uia_com",
+            "app": app_name or "Notes",
+            "window_title": "Notes",
+            "elements": [{"ref": "e1", "role": "button", "name": "Open"}],
+        }
+
+    def _ui_act(ref: str = "", action: str = "click") -> dict[str, Any]:
+        state["clicked"] = True
+        return {
+            "ok": True,
+            "ref": ref,
+            "action": action,
+            "view_changed": True,
+            "goal_verified": True,
+        }
+
+    registry.register(
+        name="ui_snapshot",
+        description="Snapshot UI",
+        risk_level=RiskLevel.READ_ONLY,
+        handler=_ui_snapshot,
+    )
+    registry.register(
+        name="ui_act",
+        description="Act on UI",
+        risk_level=RiskLevel.REVERSIBLE,
+        handler=_ui_act,
+    )
+
+    class _RecoveringProvider(LLMProvider):
+        provider_name = "mock"
+
+        def __init__(self) -> None:
+            self._turn = 0
+            self.seen_tool_payloads: list[dict[str, Any]] = []
+
+        @property
+        def model_name(self) -> str:
+            return "mock-recover"
+
+        async def stream_turn(
+            self,
+            *,
+            messages: list[Message],
+            tools: list[Any],
+            system_prompt: str,
+            response_format: dict[str, Any] | None = None,
+        ):
+            self._turn += 1
+            if messages and messages[-1].role == "tool":
+                self.seen_tool_payloads.append(json.loads(messages[-1].content))
+            if self._turn in (1, 2, 3, 5):
+                yield StreamChunk(
+                    type="tool_call",
+                    tool_call=ToolCall(
+                        id=f"c{self._turn}",
+                        name="ui_snapshot",
+                        arguments={"app_name": "Notes"},
+                    ),
+                )
+            elif self._turn == 4:
+                yield StreamChunk(
+                    type="tool_call",
+                    tool_call=ToolCall(
+                        id="c4",
+                        name="ui_act",
+                        arguments={"ref": "e1", "action": "click"},
+                    ),
+                )
+            else:
+                yield StreamChunk(type="text_delta", text="Opened Save dialog.")
+            yield StreamChunk(type="done")
+
+    provider = _RecoveringProvider()
+    planner = TaskPlanner(
+        registry=registry,
+        provider=provider,
+        max_steps=8,
+        max_consecutive_noops=2,
+    )
+    res = await planner.run_task("Open the save dialog in Notes")
+
+    assert res.ok is True
+    assert res.status == "succeeded"
+    assert res.goal_verified is True
+    assert res.abort_reason is None
+    assert state["snap_calls"] == 3  # Turns 1, 2, and 5 (Turn 3 soft-blocked)
+    assert provider.seen_tool_payloads[2]["status"] == "blocked_repeated_snapshot"
+    assert provider.seen_tool_payloads[-1]["window_title"] == "Notes - Save Dialog"
+
+
+def test_openai_compat_reuses_message_image_b64_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_to_openai_messages caches base64 encoding on Message._image_b64_cache."""
+    import base64
+
+    from clea.providers.openai_compat import _to_openai_messages
+
+    encode_calls = 0
+    real_b64encode = base64.b64encode
+
+    def _counting_b64encode(data: bytes) -> bytes:
+        nonlocal encode_calls
+        encode_calls += 1
+        return real_b64encode(data)
+
+    monkeypatch.setattr(base64, "b64encode", _counting_b64encode)
+
+    msg = Message(
+        role="user",
+        content="Describe this",
+        image_bytes=b"\x89PNG\r\n\x1a\nfake",
+        image_mime_type="image/png",
+    )
+    wire1 = _to_openai_messages([msg], "sys")
+    wire2 = _to_openai_messages([msg], "sys")
+
+    assert encode_calls == 1
+    assert wire1 == wire2
+    assert msg._image_b64_cache is not None
+    assert wire1[1]["content"][1]["image_url"]["url"].startswith("data:image/png;base64,")

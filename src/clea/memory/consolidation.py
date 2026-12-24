@@ -352,6 +352,8 @@ class ConsolidationManager:
         self._cache_lock = threading.Lock()
         self._state_cache: tuple[tuple[int, int], dict[str, Any]] | None = None
         self._pending_cache: tuple[tuple[int, int], dict[str, Any]] | None = None
+        self._state_cache_gen: int = 0
+        self._pending_cache_gen: int = 0
 
     @staticmethod
     def _is_voice_companion(session_id: str, resolved_sid: str | None = None) -> bool:
@@ -471,25 +473,31 @@ class ConsolidationManager:
 
     def load_pending(self) -> dict[str, Any]:
         """Load pending sessions state file with mtime+size caching."""
+        with self._cache_lock:
+            gen_before = self._pending_cache_gen
         try:
             st = self.pending_file.stat()
         except OSError:
             with self._cache_lock:
-                self._pending_cache = None
+                if self._pending_cache_gen == gen_before:
+                    self._pending_cache = None
             return {"sessions": {}}
         sig = (st.st_mtime_ns, st.st_size)
         with self._cache_lock:
             cached = self._pending_cache
             if cached is not None and cached[0] == sig:
                 return copy.deepcopy(cached[1])
+            gen_before = self._pending_cache_gen
         try:
             data = json.loads(self.pending_file.read_text(encoding="utf-8"))
         except Exception:
             with self._cache_lock:
-                self._pending_cache = None
+                if self._pending_cache_gen == gen_before:
+                    self._pending_cache = None
             return {"sessions": {}}
         with self._cache_lock:
-            self._pending_cache = (sig, copy.deepcopy(data))
+            if self._pending_cache_gen == gen_before:
+                self._pending_cache = (sig, copy.deepcopy(data))
         return data
 
     def save_pending(self, data: dict[str, Any]) -> None:
@@ -501,32 +509,40 @@ class ConsolidationManager:
         try:
             st = self.pending_file.stat()
             with self._cache_lock:
+                self._pending_cache_gen += 1
                 self._pending_cache = ((st.st_mtime_ns, st.st_size), copy.deepcopy(data))
         except OSError:
             with self._cache_lock:
+                self._pending_cache_gen += 1
                 self._pending_cache = None
 
     def load_state(self) -> dict[str, Any]:
         """Load state tracking consolidated sessions with mtime+size caching."""
+        with self._cache_lock:
+            gen_before = self._state_cache_gen
         try:
             st = self.state_file.stat()
         except OSError:
             with self._cache_lock:
-                self._state_cache = None
+                if self._state_cache_gen == gen_before:
+                    self._state_cache = None
             return {"last_consolidated_at": None, "sessions": {}}
         sig = (st.st_mtime_ns, st.st_size)
         with self._cache_lock:
             cached = self._state_cache
             if cached is not None and cached[0] == sig:
                 return copy.deepcopy(cached[1])
+            gen_before = self._state_cache_gen
         try:
             data = json.loads(self.state_file.read_text(encoding="utf-8"))
         except Exception:
             with self._cache_lock:
-                self._state_cache = None
+                if self._state_cache_gen == gen_before:
+                    self._state_cache = None
             return {"last_consolidated_at": None, "sessions": {}}
         with self._cache_lock:
-            self._state_cache = (sig, copy.deepcopy(data))
+            if self._state_cache_gen == gen_before:
+                self._state_cache = (sig, copy.deepcopy(data))
         return data
 
     def save_state(self, state: dict[str, Any]) -> None:
@@ -538,9 +554,11 @@ class ConsolidationManager:
         try:
             st = self.state_file.stat()
             with self._cache_lock:
+                self._state_cache_gen += 1
                 self._state_cache = ((st.st_mtime_ns, st.st_size), copy.deepcopy(state))
         except OSError:
             with self._cache_lock:
+                self._state_cache_gen += 1
                 self._state_cache = None
 
     def _is_voice_call_covered_by_companion(
