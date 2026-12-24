@@ -18,7 +18,8 @@ import inspect
 import json
 import logging
 import re
-from collections.abc import Awaitable, Callable
+import time
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -36,7 +37,7 @@ from clea.core.protocol import (
 from clea.mcp.host import McpClientHost
 from clea.mcp.router import DEFAULT_MAX_MCP_TOOLS
 from clea.memory.working import compact_superseded_ui_artifacts
-from clea.providers.base import LLMProvider, Message, ToolCall
+from clea.providers.base import LLMProvider, Message, TokenUsage, ToolCall
 from clea.providers.openai_compat import is_localhost_url
 from clea.tools.registry import AuditLogger, ToolDefinition, ToolRegistry
 
@@ -203,6 +204,11 @@ _PLANNER_OPTIONAL_TOOL_GROUPS: tuple[tuple[frozenset[str], frozenset[str]], ...]
 )
 
 _GOAL_TOKEN_RE = re.compile(r"[a-z0-9]+", re.IGNORECASE)
+_URL_OR_DOMAIN_RE = re.compile(
+    r"(?:https?://\S+|\bwww\.\S+|\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\."
+    r"(?:com|org|net|io|gov|edu|co|dev|ai|app|tv|gg|me|uk|in|de|fr|jp|ca|au|xyz|info|site)\b)",
+    re.IGNORECASE,
+)
 _FILE_EXT_OR_PATH_RE = re.compile(
     r"(?:[a-z]:\\|/[a-z0-9_.-]+/|\.[a-z0-9]{2,5}\b)",
     re.IGNORECASE,
@@ -233,7 +239,8 @@ def _select_registry_allowlist_for_goal(
     for tool_group, keywords in _PLANNER_OPTIONAL_TOOL_GROUPS:
         if tokens & keywords:
             selected.update(tool_group)
-    if _FILE_EXT_OR_PATH_RE.search(goal):
+    goal_without_urls = _URL_OR_DOMAIN_RE.sub(" ", goal)
+    if _FILE_EXT_OR_PATH_RE.search(goal_without_urls):
         selected.update(_FILE_TOOL_GROUP)
     if _TIME_EXPR_RE.search(goal):
         selected.update(_TIMER_TOOL_GROUP)
@@ -381,12 +388,22 @@ def _sanitize_tool_definition_for_planner(defn: ToolDefinition) -> ToolDefinitio
         return ToolDefinition(
             name=defn.name,
             description=(
-                "Perform keyboard input (type_text, press_keys), scroll, wait, browser history "
-                "(navigate_back/navigate_forward), or grounded CDP ref actions (ref='b#'). "
-                "Raw coordinate clicks (click_at) are forbidden—use "
-                "ui_act(ref='b#'|'e#'|'o#'|'v#') or locate_visual_target instead."
+                "Keyboard input (type_text, press_keys), scroll, wait, browser history, or "
+                "grounded ref='b#' actions. Raw click_at is forbidden; use ui_act."
             ),
             input_schema=schema,
+            risk_level=defn.risk_level,
+            auto_approve=defn.auto_approve,
+        )
+
+    if defn.name == "locate_visual_target":
+        return ToolDefinition(
+            name=defn.name,
+            description=(
+                "Visually locate an icon or unlabeled control and return ref 'v#'; pass "
+                "action='click' to click it immediately."
+            ),
+            input_schema=defn.input_schema,
             risk_level=defn.risk_level,
             auto_approve=defn.auto_approve,
         )
@@ -437,6 +454,49 @@ def _sanitize_tool_definition_for_planner(defn: ToolDefinition) -> ToolDefinitio
         )
 
     return defn
+
+
+def _normalize_grounded_ref(raw_ref: Any) -> Any:
+    """Normalize local-model ref quirks like '@b1' or ' e2 ' into canonical 'b1'/'e2'."""
+    if not isinstance(raw_ref, str):
+        return raw_ref
+    stripped = raw_ref.strip()
+    candidate = stripped.lstrip("@")
+    if candidate != raw_ref and _GROUNDED_REF_RE.match(candidate):
+        return candidate
+    return raw_ref
+
+
+def _normalize_grounded_tool_args(
+    tool_name: str,
+    arguments: dict[str, Any],
+) -> dict[str, Any]:
+    """Normalize grounded ref strings in ``arguments`` without mutating invalid refs."""
+    if tool_name in {"ui_act", "gui_action"} and "ref" in arguments:
+        norm_ref = _normalize_grounded_ref(arguments.get("ref"))
+        if norm_ref != arguments.get("ref"):
+            updated = dict(arguments)
+            updated["ref"] = norm_ref
+            return updated
+        return arguments
+    if tool_name == "ui_batch" and isinstance(arguments.get("steps"), list):
+        changed = False
+        new_steps: list[Any] = []
+        for step in arguments["steps"]:
+            if isinstance(step, dict) and "ref" in step:
+                norm_ref = _normalize_grounded_ref(step.get("ref"))
+                if norm_ref != step.get("ref"):
+                    step_copy = dict(step)
+                    step_copy["ref"] = norm_ref
+                    new_steps.append(step_copy)
+                    changed = True
+                    continue
+            new_steps.append(step)
+        if changed:
+            updated = dict(arguments)
+            updated["steps"] = new_steps
+            return updated
+    return arguments
 
 
 def _validate_grounded_tool_call(
@@ -1396,6 +1456,8 @@ class TaskPlanner:
             text_parts: list[str] = []
             tool_calls: list[ToolCall] = []
             thought_sig: str | None = None
+            hop_usage: TokenUsage | None = None
+            hop_start = time.perf_counter()
 
             try:
                 async for chunk in provider.stream_turn(
@@ -1409,8 +1471,11 @@ class TaskPlanner:
                         text_parts.append(chunk.text)
                     elif chunk.type == "tool_call" and chunk.tool_call is not None:
                         tool_calls.append(chunk.tool_call)
-                    elif chunk.type == "done" and chunk.thought_signature:
-                        thought_sig = chunk.thought_signature
+                    elif chunk.type == "done":
+                        if chunk.thought_signature:
+                            thought_sig = chunk.thought_signature
+                        if chunk.usage is not None:
+                            hop_usage = chunk.usage
             except asyncio.CancelledError:
                 if running.cancel_event.is_set():
                     return await self._finish_cancelled(running)
@@ -1441,6 +1506,24 @@ class TaskPlanner:
                     )
                 )
                 return res
+            finally:
+                hop_ms = (time.perf_counter() - hop_start) * 1000.0
+                logger.info(
+                    "task_planner_call task_id=%s provider=%s model=%s hop=%d tools=%d "
+                    "tool_calls=%d duration_ms=%.1f input_tokens=%s output_tokens=%s "
+                    "thought_tokens=%s cached_tokens=%s",
+                    tid,
+                    getattr(provider, "provider_name", "unknown"),
+                    provider.model_name,
+                    _hop + 1,
+                    len(tools),
+                    len(tool_calls),
+                    hop_ms,
+                    hop_usage.input_tokens if hop_usage else None,
+                    hop_usage.output_tokens if hop_usage else None,
+                    hop_usage.thought_tokens if hop_usage else None,
+                    hop_usage.cached_tokens if hop_usage else None,
+                )
 
             assistant_text = "".join(text_parts).strip()
 
@@ -1552,7 +1635,10 @@ class TaskPlanner:
                             if budget_cursor <= 0:
                                 break
                             cand = tool_calls[scan_idx]
-                            cand_args = dict(cand.arguments or {})
+                            cand_args = _normalize_grounded_tool_args(
+                                cand.name,
+                                dict(cand.arguments or {}),
+                            )
                             cand_mcp = self._mcp_host is not None and self._mcp_host.is_mcp_tool(
                                 cand.name
                             )
@@ -1579,7 +1665,12 @@ class TaskPlanner:
                             try:
                                 gathered = await asyncio.gather(
                                     *(
-                                        self._execute_tool_call(c.name, c_args, is_mcp=c_mcp)
+                                        self._execute_tool_call(
+                                            c.name,
+                                            c_args,
+                                            is_mcp=c_mcp,
+                                            available_tools=[t.name for t in tools],
+                                        )
                                         for _, c, c_args, c_mcp in run_indices
                                     )
                                 )
@@ -1600,7 +1691,7 @@ class TaskPlanner:
 
                 running.steps_taken += 1
                 any_tool_called = True
-                call_args = dict(call.arguments or {})
+                call_args = _normalize_grounded_tool_args(call.name, dict(call.arguments or {}))
                 target_key = _target_fingerprint(call.name, call_args)
                 is_mcp = self._mcp_host is not None and self._mcp_host.is_mcp_tool(call.name)
 
@@ -1714,7 +1805,10 @@ class TaskPlanner:
                 else:
                     try:
                         result_dict, is_error = await self._execute_tool_call(
-                            call.name, call_args, is_mcp=is_mcp
+                            call.name,
+                            call_args,
+                            is_mcp=is_mcp,
+                            available_tools=[t.name for t in tools],
                         )
                     except asyncio.CancelledError:
                         if running.cancel_event.is_set():
@@ -2247,16 +2341,21 @@ class TaskPlanner:
         arguments: dict[str, Any],
         *,
         is_mcp: bool,
+        available_tools: Sequence[str] | None = None,
     ) -> tuple[dict[str, Any], bool]:
         if is_mcp and self._mcp_host is not None:
             res = await self._mcp_host.call_tool(tool_name, arguments)
             return res, not bool(res.get("ok"))
 
         if tool_name not in _PLANNER_REGISTRY_ALLOWLIST_SET:
+            hint = "Use only declared tools from your tool list."
+            if available_tools:
+                hint = f"Use one of the available tools: {', '.join(available_tools)}."
             return (
                 {
                     "ok": False,
                     "error": f"Tool '{tool_name}' is not allowed in TaskPlanner.",
+                    "hint": hint,
                     "goal_verified": False,
                     "verification_scope": "dispatch_only",
                 },
