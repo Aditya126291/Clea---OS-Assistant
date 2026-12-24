@@ -48,7 +48,9 @@ export function Sidebar() {
   const deleteConversation = useCleaStore((s) => s.deleteConversation);
   const deleteAllConversations = useCleaStore((s) => s.deleteAllConversations);
   const newSession = useCleaStore((s) => s.newSession);
-  const tasks = useCleaStore((s) => s.tasks);
+  const runningTaskCount = useCleaStore((s) =>
+    s.tasks.reduce((count, t) => count + (t.status === "running" ? 1 : 0), 0),
+  );
   const callOverlayOpen = useCleaStore((s) => s.callOverlayOpen);
   const callState = useCleaStore((s) => s.callState);
   const voiceState = useCleaStore((s) => s.voiceState);
@@ -71,8 +73,6 @@ export function Sidebar() {
   const [deleteAllConfirmation, setDeleteAllConfirmation] = useState("");
 
   const { preference, cycleTheme } = useTheme();
-
-  const runningTaskCount = tasks.filter((t) => t.status === "running").length;
 
   useEffect(() => {
     const handleDocumentClick = () => {

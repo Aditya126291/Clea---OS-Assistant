@@ -9,7 +9,6 @@ or when Windows OCR language packs are unavailable.
 
 from __future__ import annotations
 
-import asyncio
 import atexit
 import contextlib
 import gc
@@ -282,45 +281,13 @@ class WinRTOcrBackend:
         return engine is not None
 
     def _run_recognize_sync(self, engine: Any, software_bitmap: Any) -> Any:
-        """Await WinRT OcrEngine.recognize_async safely inside or outside an event loop."""
+        """Await WinRT OcrEngine.recognize_async on the persistent WinRT worker loop."""
+        from clea.tools.winrt_loop import run_on_winrt_loop
 
-        async def _runner() -> Any:
-            return await asyncio.wait_for(
-                engine.recognize_async(software_bitmap),
-                timeout=self._timeout_s,
-            )
-
-        in_running_loop = False
-        try:
-            asyncio.get_running_loop()
-            in_running_loop = True
-        except RuntimeError:
-            in_running_loop = False
-
-        if not in_running_loop:
-            return asyncio.run(_runner())
-
-        result_box: list[Any] = []
-        error_box: list[BaseException] = []
-
-        def _thread_target() -> None:
-            try:
-                result_box.append(asyncio.run(_runner()))
-            except BaseException as exc:  # pragma: no cover - defensive thread boundary
-                error_box.append(exc)
-
-        worker = threading.Thread(
-            target=_thread_target,
-            name="clea-winrt-ocr",
-            daemon=True,
+        return run_on_winrt_loop(
+            lambda: engine.recognize_async(software_bitmap),
+            timeout_s=self._timeout_s,
         )
-        worker.start()
-        worker.join(timeout=self._timeout_s + 0.2)
-        if worker.is_alive():
-            raise TimeoutError("WinRT OCR worker timed out")
-        if error_box:
-            raise error_box[0]
-        return result_box[0] if result_box else None
 
     def recognize_bgra(
         self,
@@ -377,9 +344,7 @@ class WinRTOcrBackend:
                 latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
             )
 
-        bmp_bytes = (
-            bgra_bytes[:expected_bytes] if len(bgra_bytes) > expected_bytes else bgra_bytes
-        )
+        bmp_bytes = bgra_bytes[:expected_bytes] if len(bgra_bytes) > expected_bytes else bgra_bytes
         bmp_w = eff_w
         bmp_h = eff_h
         max_dim = self._get_max_image_dimension(engine)
@@ -391,9 +356,7 @@ class WinRTOcrBackend:
                 from PIL import Image
 
                 resample = getattr(getattr(Image, "Resampling", Image), "BILINEAR", 2)
-                pil_img = Image.frombuffer(
-                    "RGBA", (eff_w, eff_h), bmp_bytes, "raw", "BGRA", 0, 1
-                )
+                pil_img = Image.frombuffer("RGBA", (eff_w, eff_h), bmp_bytes, "raw", "BGRA", 0, 1)
                 resized = pil_img.resize((bmp_w, bmp_h), resample=resample)
                 bmp_bytes = resized.tobytes("raw", "BGRA")
             except Exception as exc:

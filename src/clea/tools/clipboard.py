@@ -11,6 +11,7 @@ import logging
 import re
 import struct
 import sys
+import threading
 import time
 import urllib.parse
 import webbrowser
@@ -284,16 +285,14 @@ def _decode_registered_png(raw_bytes: bytes) -> tuple[bytes | None, tuple[int, i
             if img.format == "PNG":
                 return trimmed, dims
             buf = io.BytesIO()
-            img.save(buf, format="PNG")
+            img.save(buf, format="PNG", compress_level=1)
             return buf.getvalue(), dims
     except Exception as exc:
         logger.warning("Failed decoding registered PNG clipboard bytes: %s", exc)
         return None, None
 
 
-def _decode_hbitmap_to_png(
-    hbitmap: Any, gdi32: Any
-) -> tuple[bytes | None, tuple[int, int] | None]:
+def _decode_hbitmap_to_png(hbitmap: Any, gdi32: Any) -> tuple[bytes | None, tuple[int, int] | None]:
     """Decode a Win32 CF_BITMAP HBITMAP into lossless PNG bytes via GDI GetDIBits."""
     if not hbitmap or not gdi32:
         return None, None
@@ -342,7 +341,13 @@ def _decode_hbitmap_to_png(
 
             raw_bytes = bytes(buf)
             # 24-bit/BGRX GDI bitmaps leave every alpha byte at 0x00; promote to opaque RGBA.
-            if raw_bytes[3::4] == b"\x00" * (w * h):
+            try:
+                import numpy as np
+
+                alpha_all_zero = not bool(np.frombuffer(raw_bytes, dtype=np.uint8)[3::4].any())
+            except Exception:
+                alpha_all_zero = not any(memoryview(raw_bytes)[3::4])
+            if alpha_all_zero:
                 img = Image.frombuffer("RGB", (w, h), raw_bytes, "raw", "BGRX", 0, 1).convert(
                     "RGBA"
                 )
@@ -350,7 +355,7 @@ def _decode_hbitmap_to_png(
                 img = Image.frombuffer("RGBA", (w, h), raw_bytes, "raw", "BGRA", 0, 1)
 
             out = io.BytesIO()
-            img.save(out, format="PNG")
+            img.save(out, format="PNG", compress_level=1)
             return out.getvalue(), (w, h)
         finally:
             with contextlib.suppress(Exception):
@@ -377,15 +382,13 @@ def _convert_dib_to_png(dib_bytes: bytes) -> tuple[bytes | None, tuple[int, int]
         # BITMAPINFOHEADER (biSize == 40) with BI_BITFIELDS (3) appends 3 DWORD masks (12 bytes)
         # before pixel data. V4 (108) and V5 (124) headers already embed masks inside biSize.
         masks_bytes = 12 if (bi_size == 40 and compression == 3) else 0
-        palette_entries = (
-            clr_used if clr_used > 0 else ((1 << bit_count) if bit_count <= 8 else 0)
-        )
+        palette_entries = clr_used if clr_used > 0 else ((1 << bit_count) if bit_count <= 8 else 0)
         off_bits = 14 + bi_size + masks_bytes + (palette_entries * 4)
 
         bmp_header = struct.pack("<2sIHHI", b"BM", 14 + len(dib_bytes), 0, 0, off_bits)
         with Image.open(io.BytesIO(bmp_header + dib_bytes)) as img:
             buf = io.BytesIO()
-            img.save(buf, format="PNG")
+            img.save(buf, format="PNG", compress_level=1)
             return buf.getvalue(), img.size
     except Exception as exc:
         logger.warning("Failed converting CF_DIB/CF_DIBV5 bytes to PNG: %s", exc, exc_info=True)
@@ -413,6 +416,25 @@ _CLIPBOARD_HISTORY_EXCLUSION_FORMATS = (
 )
 
 
+_CLIPBOARD_DLL_LOCK = threading.Lock()
+_CACHED_CLIPBOARD_DLLS: tuple[Any, Any, Any, Any] | None = None
+
+
+def _get_default_clipboard_dlls() -> tuple[Any, Any, Any, Any]:
+    global _CACHED_CLIPBOARD_DLLS
+    if _CACHED_CLIPBOARD_DLLS is not None:
+        return _CACHED_CLIPBOARD_DLLS
+    with _CLIPBOARD_DLL_LOCK:
+        if _CACHED_CLIPBOARD_DLLS is None:
+            u32 = ctypes.WinDLL("user32", use_last_error=True)
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            s32 = ctypes.WinDLL("shell32", use_last_error=True)
+            g32 = ctypes.WinDLL("gdi32", use_last_error=True)
+            _configure_win32_signatures(u32, k32, s32, g32)
+            _CACHED_CLIPBOARD_DLLS = (u32, k32, s32, g32)
+        return _CACHED_CLIPBOARD_DLLS
+
+
 class Win32ClipboardBackend:
     """Win32 ctypes implementation with lock contention retries and priority format detection."""
 
@@ -423,11 +445,19 @@ class Win32ClipboardBackend:
         shell32: Any = None,
         gdi32: Any = None,
     ) -> None:
+        self._exclusion_format_ids_cache: dict[str, int] | None = None
         if sys.platform == "win32":
-            self._user32 = user32 or ctypes.WinDLL("user32", use_last_error=True)
-            self._kernel32 = kernel32 or ctypes.WinDLL("kernel32", use_last_error=True)
-            self._shell32 = shell32 or ctypes.WinDLL("shell32", use_last_error=True)
-            self._gdi32 = gdi32 or ctypes.WinDLL("gdi32", use_last_error=True)
+            all_default = user32 is None and kernel32 is None and shell32 is None and gdi32 is None
+            if all_default:
+                self._user32, self._kernel32, self._shell32, self._gdi32 = (
+                    _get_default_clipboard_dlls()
+                )
+                return
+            d_u32, d_k32, d_s32, d_g32 = _get_default_clipboard_dlls()
+            self._user32 = user32 or d_u32
+            self._kernel32 = kernel32 or d_k32
+            self._shell32 = shell32 or d_s32
+            self._gdi32 = gdi32 or d_g32
         else:
             self._user32 = user32
             self._kernel32 = kernel32
@@ -609,7 +639,7 @@ class Win32ClipboardBackend:
                 grabbed = ImageGrab.grabclipboard()
                 if isinstance(grabbed, Image.Image):
                     buf = io.BytesIO()
-                    grabbed.save(buf, format="PNG")
+                    grabbed.save(buf, format="PNG", compress_level=1)
                     png_bytes = buf.getvalue()
                     return ClipboardSnapshot(
                         kind="image",
@@ -653,6 +683,8 @@ class Win32ClipboardBackend:
 
     def _get_exclusion_format_ids(self) -> dict[str, int]:
         """Resolve Win32 registered format IDs used to hide transient writes from Win+V."""
+        if self._exclusion_format_ids_cache is not None:
+            return dict(self._exclusion_format_ids_cache)
         if not self._user32 or not hasattr(self._user32, "RegisterClipboardFormatW"):
             return {}
         out: dict[str, int] = {}
@@ -661,6 +693,7 @@ class Win32ClipboardBackend:
                 fmt_id = self._user32.RegisterClipboardFormatW(name)
                 if isinstance(fmt_id, int) and fmt_id > 0:
                     out[name] = fmt_id
+        self._exclusion_format_ids_cache = dict(out)
         return out
 
     def _set_raw_format_locked(self, fmt_id: int, raw_bytes: bytes) -> bool:
@@ -1531,11 +1564,8 @@ def register_clipboard_tools(
     registry.register(
         name="save_clipboard_to_file",
         description=(
-            "Directly save the current Windows clipboard content (text, URLs, code, or image "
-            "screenshot) to a file on Desktop or Documents with auto-detected extension "
-            "(.json, .py, .md, .txt, .png) and collision-safe naming. Always invoke this tool "
-            "directly whenever the user asks to save their clipboard or copied item to a file "
-            "(e.g., 'save my clipboard to desktop', 'save what I copied as youtube_url.txt')."
+            "Save Windows clipboard content (text, URL, code, or image) to Desktop or Documents "
+            "with auto-detected extension and collision-safe naming."
         ),
         input_schema={
             "type": "object",
@@ -1562,11 +1592,9 @@ def register_clipboard_tools(
     registry.register(
         name="open_path_or_url",
         description=(
-            "Open a saved local file (e.g., on Desktop or Documents, or the most recently saved "
-            "clipboard file) or an explicit http/https URL (provided or extracted from the "
-            "clipboard) using Windows default application / browser. For opening services that "
-            "may be installed as native/Store/PWA apps (e.g. YouTube, Spotify, WhatsApp), prefer "
-            "open_or_focus_app first unless the user explicitly asked for the browser/web URL."
+            "Open a local file (Desktop/Documents/last saved) or http/https URL (explicit or from "
+            "clipboard) via the OS default app. Prefer open_or_focus_app for installed desktop/"
+            "Store/PWA apps unless a browser URL was explicitly requested."
         ),
         input_schema={
             "type": "object",

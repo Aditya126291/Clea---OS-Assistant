@@ -181,6 +181,8 @@ class McpClientHost:
 
         self._runtimes: dict[str, _ServerRuntime] = {}
         self._tools: dict[str, McpToolInfo] = {}
+        self._tools_tuple: tuple[McpToolInfo, ...] = ()
+        self._tool_defs_cache: dict[str, ToolDefinition] = {}
         self._started: bool = False
 
     @property
@@ -409,6 +411,8 @@ class McpClientHost:
             runtime.status.error = None
             for info in tools:
                 self._tools[info.qualified_name] = info
+                self._tool_defs_cache[info.qualified_name] = info.to_tool_definition()
+            self._tools_tuple = tuple(self._tools.values())
             logger.info(
                 "MCP server '%s' (%s) connected with %d tool(s).",
                 cfg.name,
@@ -430,6 +434,8 @@ class McpClientHost:
         )
         self._runtimes.clear()
         self._tools.clear()
+        self._tools_tuple = ()
+        self._tool_defs_cache.clear()
 
         for cfg in configs:
             status = McpServerStatus(
@@ -485,6 +491,8 @@ class McpClientHost:
             await asyncio.gather(*(_close_one(rt) for rt in runtimes), return_exceptions=True)
 
         self._tools.clear()
+        self._tools_tuple = ()
+        self._tool_defs_cache.clear()
         self._started = False
 
     def list_servers(self) -> list[dict[str, Any]]:
@@ -506,6 +514,18 @@ class McpClientHost:
             return server_name in self._runtimes
         return False
 
+    def get_tool_definition(self, qualified_name: str) -> ToolDefinition | None:
+        """Return a cached ToolDefinition for *qualified_name* (stable schema identity)."""
+        cached = self._tool_defs_cache.get(qualified_name)
+        if cached is not None:
+            return cached
+        info = self._tools.get(qualified_name)
+        if info is None:
+            return None
+        td = info.to_tool_definition()
+        self._tool_defs_cache[qualified_name] = td
+        return td
+
     def select_tools_for_goal(
         self,
         goal: str,
@@ -513,7 +533,7 @@ class McpClientHost:
         max_tools: int = DEFAULT_MAX_MCP_TOOLS,
     ) -> list[McpToolInfo]:
         """Dynamically select up to ``max_tools`` cached MCP tools relevant to ``goal``."""
-        return select_tools_for_goal(goal, list(self._tools.values()), max_tools=max_tools)
+        return select_tools_for_goal(goal, self._tools_tuple, max_tools=max_tools)
 
     async def call_tool(
         self,

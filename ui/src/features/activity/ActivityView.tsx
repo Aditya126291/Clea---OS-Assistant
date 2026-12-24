@@ -8,6 +8,7 @@ import {
   Sparkles,
   XCircle,
 } from "lucide-react";
+import { memo, useMemo } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -25,7 +26,7 @@ function formatLocalTime(isoStr?: string | null): string {
   }
 }
 
-function TaskCard({ task }: { task: TaskStatusData }) {
+const TaskCard = memo(function TaskCard({ task }: { task: TaskStatusData }) {
   const badgeVariant =
     task.status === "succeeded"
       ? "success"
@@ -103,7 +104,7 @@ function TaskCard({ task }: { task: TaskStatusData }) {
       </CardContent>
     </Card>
   );
-}
+});
 
 export function ActivityView() {
   const tasks = useCleaStore((s) => s.tasks);
@@ -112,15 +113,21 @@ export function ActivityView() {
   const toggleCompanionLog = useCleaStore((s) => s.toggleCompanionLog);
 
   // Filter out chat turns: Activity shows only background_task, scheduled, and agent_run
-  const activityTasks = tasks.filter((t) => t.kind !== "chat_turn");
-
-  const runningAndUpcoming = activityTasks.filter(
-    (t) => t.status === "running" || t.status === "queued" || Boolean(t.next_run_at),
-  );
-
-  const recent = activityTasks
-    .filter((t) => t.status === "succeeded" || t.status === "failed" || t.status === "cancelled")
-    .slice(0, 50);
+  const { runningAndUpcoming, recent } = useMemo(() => {
+    const running: TaskStatusData[] = [];
+    const done: TaskStatusData[] = [];
+    for (const t of tasks) {
+      if (t.kind === "chat_turn") continue;
+      if (t.status === "running" || t.status === "queued" || Boolean(t.next_run_at)) {
+        running.push(t);
+      } else if (t.status === "succeeded" || t.status === "failed" || t.status === "cancelled") {
+        if (done.length < 50) {
+          done.push(t);
+        }
+      }
+    }
+    return { runningAndUpcoming: running, recent: done };
+  }, [tasks]);
 
   const isEmpty = runningAndUpcoming.length === 0 && recent.length === 0;
 

@@ -6,6 +6,7 @@ import asyncio
 import base64
 import contextlib
 import ctypes
+import functools
 import inspect
 import logging
 import logging.handlers
@@ -195,9 +196,42 @@ _ASYNC_SERIALIZED_OS_METHODS = frozenset(
     {
         "os.click_ui_element",
         "os.gui_action",
+        "os.inspect_screen",
+        "os.inspect_ui_elements",
         "os.locate_visual_target",
         "os.ui_act",
         "os.ui_batch",
+        "os.ui_snapshot",
+    }
+)
+_CONCURRENT_READONLY_METHODS = frozenset(
+    {
+        "health.ping",
+        "settings.get",
+        "voice.status",
+        "voice.history",
+        "voice.list_conversations",
+        "voice.search_conversations",
+        "voice.read_conversation",
+        "voice.search_memory",
+        "memory.get",
+        "memory.episodes",
+        "memory.facts",
+        "memory.list_facts",
+        "memory.archive",
+        "memory.status",
+        "memory.get_daily",
+        "memory.search_episodic",
+        "transcripts.list",
+        "transcripts.get",
+        "conversations.list",
+        "conversation.list",
+        "conversations.get",
+        "conversation.get",
+        "activity.list",
+        "mcp.list_servers",
+        "workspace.git_inspect",
+        "os.read_clipboard",
     }
 )
 
@@ -422,10 +456,9 @@ class CleaDaemon:
         )
         if screen_vision_service is not None:
             self.screen_vision_service = screen_vision_service
-            self.artifact_store = (
-                getattr(screen_vision_service, "artifact_store", None)
-                or ArtifactStore(data_dir=data_base_dir)
-            )
+            self.artifact_store = getattr(
+                screen_vision_service, "artifact_store", None
+            ) or ArtifactStore(data_dir=data_base_dir)
         else:
             self.artifact_store = ArtifactStore(data_dir=data_base_dir)
             self.screen_vision_service = ScreenVisionService(
@@ -799,10 +832,20 @@ class CleaDaemon:
         await ws.send(frame.model_dump_json())
 
     async def _broadcast(self, frame: ServerFrameOut) -> None:
+        conns = list(self._connections)
+        if not conns:
+            return
         payload = frame.model_dump_json()
-        for conn in list(self._connections):
+        if len(conns) == 1:
             with contextlib.suppress(ConnectionClosed):
-                await conn.ws.send(payload)
+                await conns[0].ws.send(payload)
+            return
+
+        async def _send_one(ws: ServerConnection) -> None:
+            with contextlib.suppress(ConnectionClosed):
+                await ws.send(payload)
+
+        await asyncio.gather(*(_send_one(c.ws) for c in conns), return_exceptions=True)
 
     def _canonical_consolidation_session_id(self, session_id: str) -> str:
         """Canonicalize voice call IDs to VOICE_COMPANION_SESSION_ID for Activity & deltas."""
@@ -1177,6 +1220,10 @@ class CleaDaemon:
                         self._spawn_os_rpc_task(conn, frame)
                         continue
 
+                    if frame.method in _CONCURRENT_READONLY_METHODS:
+                        conn.spawn(self._dispatch_request_safe(conn, frame))
+                        continue
+
                     if frame.method == "task.run":
                         self._spawn_background_task(
                             self._dispatch_request_safe(conn, frame),
@@ -1507,7 +1554,16 @@ class CleaDaemon:
                             and p_obj.action is not None
                         ):
                             payload["action"] = p_obj.action
-                        await self._respond(conn.ws, req, model_cls(**payload))
+                        try:
+                            validated = model_cls(**payload)
+                        except ValidationError:
+                            await self._respond(
+                                conn.ws,
+                                req,
+                                error="os_action_cancelled",
+                            )
+                        else:
+                            await self._respond(conn.ws, req, validated)
                     else:
                         await self._respond(
                             conn.ws,
@@ -1748,15 +1804,11 @@ class CleaDaemon:
                         _downscale_png, raw_img_bytes, MAX_VISION_DIMENSION
                     )
                 except Exception as exc:
-                    await self._respond(
-                        ws, req, error=f"Failed to decode pasted image: {exc}"
-                    )
+                    await self._respond(ws, req, error=f"Failed to decode pasted image: {exc}")
                     return
                 image_mime_type = "image/png"
                 with contextlib.suppress(Exception):
-                    await asyncio.to_thread(
-                        self.artifact_store.save_png, image_bytes, "chat_paste"
-                    )
+                    await asyncio.to_thread(self.artifact_store.save_png, image_bytes, "chat_paste")
                 if not text:
                     img_name = image_att.name or "clipboard_image.png"
                     text = (
@@ -1810,20 +1862,23 @@ class CleaDaemon:
             )
         elif method == "memory.get":
             memory = self.agent.memory
+            long_term, days = await asyncio.to_thread(
+                lambda: (memory.read_long_term(), memory.list_days())
+            )
             last_cons, failed_cons = self.consolidation.get_status()
             await self._respond(
                 ws,
                 req,
                 METHOD_RESULTS[method](
-                    long_term=memory.read_long_term(),
-                    days=memory.list_days(),
+                    long_term=long_term,
+                    days=days,
                     last_consolidated=last_cons,
                     failed_consolidation=failed_cons,
                 ),
             )
         elif method == "memory.episodes":
             limit = getattr(req.params, "limit", 20)
-            raw_eps = self.agent.memory.get_recent_episodes(limit=limit)
+            raw_eps = await asyncio.to_thread(self.agent.memory.get_recent_episodes, limit=limit)
             episodes = [
                 EpisodeItem(
                     date=ep.get("date", ""),
@@ -1836,7 +1891,7 @@ class CleaDaemon:
             ]
             await self._respond(ws, req, METHOD_RESULTS[method](episodes=episodes))
         elif method == "memory.facts":
-            sections_dict = self.agent.memory.parse_sections()
+            sections_dict = await asyncio.to_thread(self.agent.memory.parse_sections)
             sections = [
                 MemorySectionItem(
                     name=sec_name,
@@ -1863,7 +1918,7 @@ class CleaDaemon:
                 ),
             )
         elif method == "memory.archive":
-            entries, raw = self.agent.memory.read_archive()
+            entries, raw = await asyncio.to_thread(self.agent.memory.read_archive)
             archive_items = [
                 MemoryArchiveItem(
                     id=e.get("id", ""),
@@ -1963,7 +2018,7 @@ class CleaDaemon:
             )
         elif method == "transcripts.list":
             limit = getattr(req.params, "limit", 50)
-            raw_trs = self.agent.memory.list_transcripts(limit=limit)
+            raw_trs = await asyncio.to_thread(self.agent.memory.list_transcripts, limit=limit)
             transcripts = [
                 TranscriptSummaryItem(
                     session_id=t.get("session_id", ""),
@@ -1975,7 +2030,9 @@ class CleaDaemon:
             ]
             await self._respond(ws, req, METHOD_RESULTS[method](transcripts=transcripts))
         elif method == "transcripts.get":
-            transcript = self.agent.memory.get_transcript(req.params.session_id)
+            transcript = await asyncio.to_thread(
+                self.agent.memory.get_transcript, req.params.session_id
+            )
             if transcript is None:
                 await self._respond(
                     ws, req, error=f"Transcript not found for session {req.params.session_id}"
@@ -2054,7 +2111,7 @@ class CleaDaemon:
             await self._respond(ws, req, METHOD_RESULTS[method](status="ok"))
         elif method == "memory.get_daily":
             try:
-                content = self.agent.memory.read_daily_on(req.params.date)
+                content = await asyncio.to_thread(self.agent.memory.read_daily_on, req.params.date)
             except ValueError as exc:
                 await self._respond(ws, req, error=str(exc))
                 return
@@ -2062,15 +2119,18 @@ class CleaDaemon:
                 ws, req, METHOD_RESULTS[method](date=req.params.date, content=content)
             )
         elif method in ("conversations.list", "conversation.list"):
+            conversations = await asyncio.to_thread(self.agent.memory.list_conversations)
             await self._respond(
                 ws,
                 req,
-                METHOD_RESULTS[method](conversations=self.agent.memory.list_conversations()),
+                METHOD_RESULTS[method](conversations=conversations),
             )
         elif method in ("conversations.get", "conversation.get"):
             try:
                 date_val = getattr(req.params, "date", "") or ""
-                turns = self.agent.memory.get_conversation(date_val, req.params.session_id)
+                turns = await asyncio.to_thread(
+                    self.agent.memory.get_conversation, date_val, req.params.session_id
+                )
             except ValueError as exc:
                 await self._respond(ws, req, error=str(exc))
                 return
@@ -2518,9 +2578,7 @@ class CleaDaemon:
         elif method == "voice.list_conversations":
             limit = getattr(req.params, "limit", 10) or 10
             limit = max(1, min(int(limit), 100))
-            convs_raw = await asyncio.to_thread(
-                self.agent.memory.list_conversations, limit=limit
-            )
+            convs_raw = await asyncio.to_thread(self.agent.memory.list_conversations, limit=limit)
             items = [VoiceConversationListItem(**c) for c in convs_raw]
             await self._respond(
                 ws,
@@ -3196,12 +3254,8 @@ class CleaDaemon:
                 def _mirror_delete() -> list[str]:
                     deleted: list[str] = []
                     for entry in removed:
-                        deleted.extend(
-                            self.agent.memory.memory_db.delete_fact(query=entry.text)
-                        )
-                    deleted.extend(
-                        self.agent.memory.memory_db.delete_fact(query=query_or_id)
-                    )
+                        deleted.extend(self.agent.memory.memory_db.delete_fact(query=entry.text))
+                    deleted.extend(self.agent.memory.memory_db.delete_fact(query=query_or_id))
                     return list(dict.fromkeys(deleted))
 
                 db_deleted = await asyncio.to_thread(_mirror_delete)
@@ -3483,6 +3537,54 @@ class CleaDaemon:
             ),
         )
 
+    @staticmethod
+    @functools.lru_cache(maxsize=256)
+    def _inspect_callable_sig_cached(fn: Any) -> tuple[frozenset[str], bool, bool]:
+        sig = inspect.signature(fn)
+        params = frozenset(sig.parameters.keys())
+        accepts_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+        has_pos_only = any(
+            p.kind == inspect.Parameter.POSITIONAL_ONLY for p in sig.parameters.values()
+        )
+        return params, accepts_var_kw, has_pos_only
+
+    @classmethod
+    def _callable_sig_info(
+        cls,
+        fn: Any,
+        *,
+        default_var_kw: bool = False,
+    ) -> tuple[frozenset[str], bool, bool]:
+        try:
+            return cls._inspect_callable_sig_cached(fn)
+        except TypeError:
+            try:
+                sig = inspect.signature(fn)
+                params = frozenset(sig.parameters.keys())
+                accepts_var_kw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+                has_pos_only = any(
+                    p.kind == inspect.Parameter.POSITIONAL_ONLY for p in sig.parameters.values()
+                )
+                return params, accepts_var_kw, has_pos_only
+            except (ValueError, TypeError):
+                return frozenset(), default_var_kw, False
+        except ValueError:
+            return frozenset(), default_var_kw, False
+
+    _MODEL_FIELDS_CACHE: dict[type[Any], frozenset[str]] = {}
+
+    @classmethod
+    def _model_field_names(cls, model_cls: type[Any]) -> frozenset[str]:
+        cached = cls._MODEL_FIELDS_CACHE.get(model_cls)
+        if cached is None:
+            cached = frozenset(model_cls.model_fields.keys())
+            cls._MODEL_FIELDS_CACHE[model_cls] = cached
+        return cached
+
     def _os_guard_kwargs(self, fn: Any) -> dict[str, Any]:
         """Return injected guard/verifier kwargs supported by *fn* without breaking fakes."""
         if (
@@ -3491,9 +3593,8 @@ class CleaDaemon:
             and self._action_verifier is None
         ):
             return {}
-        try:
-            params = set(inspect.signature(fn).parameters.keys())
-        except (ValueError, TypeError):
+        params, _, _ = self._callable_sig_info(fn)
+        if not params:
             return {}
         extra: dict[str, Any] = {}
         if self._focus_backend is not None and "focus_backend" in params:
@@ -3529,6 +3630,7 @@ class CleaDaemon:
     ) -> WindowViewFingerprint | None:
         """Capture an in-app WindowViewFingerprint via injected hook or live Win32 backend."""
         if self._view_fingerprint_fn is not None:
+
             def _invoke_hook() -> WindowViewFingerprint | None:
                 assert self._view_fingerprint_fn is not None
                 try:
@@ -3558,6 +3660,7 @@ class CleaDaemon:
     ) -> bool:
         wait_s = self._view_settle_seconds if seconds is None else max(0.0, float(seconds))
         if self._view_settle_fn is not None:
+
             def _invoke_settle() -> bool:
                 assert self._view_settle_fn is not None
                 try:
@@ -3586,38 +3689,59 @@ class CleaDaemon:
         allow_live_cdp: bool = True,
     ) -> dict[str, Any] | None:
         """Capture lightweight foreground window, CDP page, GSMTC, and optional view state."""
+        need_desktop = self._focus_backend is not None or (
+            include_media and self._media_backend is not None
+        )
+        need_fp = include_view_fingerprint and (
+            self._view_fingerprint_fn is not None or self._is_live_win32_focus_backend()
+        )
         state: dict[str, Any] | None = None
-        if self._focus_backend is not None or (include_media and self._media_backend is not None):
+        fp: WindowViewFingerprint | None = None
+
+        async def _fetch_state() -> dict[str, Any] | None:
             with contextlib.suppress(Exception):
-                state = await asyncio.to_thread(
+                return await asyncio.to_thread(
                     capture_desktop_state,
                     focus_backend=self._focus_backend,
                     media_backend=self._media_backend if include_media else None,
                     include_media=include_media,
                     allow_live_cdp=allow_live_cdp,
                 )
-        if include_view_fingerprint and (
-            self._view_fingerprint_fn is not None or self._is_live_win32_focus_backend()
-        ):
-            fp_hwnd = target_hwnd
-            if fp_hwnd is None and isinstance(state, dict):
-                raw_h = state.get("hwnd")
-                if isinstance(raw_h, int) and not isinstance(raw_h, bool):
-                    fp_hwnd = raw_h
-            fp = await self._capture_view_fingerprint(fp_hwnd)
-            if fp is not None:
-                state = dict(state) if isinstance(state, dict) else {
+            return None
+
+        if need_desktop and need_fp and target_hwnd is not None:
+            state, fp = await asyncio.gather(
+                _fetch_state(),
+                self._capture_view_fingerprint(target_hwnd),
+            )
+        else:
+            if need_desktop:
+                state = await _fetch_state()
+            if need_fp:
+                fp_hwnd = target_hwnd
+                if fp_hwnd is None and isinstance(state, dict):
+                    raw_h = state.get("hwnd")
+                    if isinstance(raw_h, int) and not isinstance(raw_h, bool):
+                        fp_hwnd = raw_h
+                fp = await self._capture_view_fingerprint(fp_hwnd)
+
+        if fp is not None:
+            state = (
+                dict(state)
+                if isinstance(state, dict)
+                else {
                     "hwnd": fp.hwnd,
                     "title": "",
                     "process_name": "",
                 }
-                if state.get("hwnd") is None and fp.hwnd is not None:
-                    state["hwnd"] = fp.hwnd
-                if fp.dhash_hex:
-                    state["dhash"] = fp.dhash_hex
-                if fp.heading:
-                    state["heading"] = fp.heading
-                state["view_fingerprint"] = fp.to_dict()
+            )
+            if state.get("hwnd") is None and fp.hwnd is not None:
+                state["hwnd"] = fp.hwnd
+            if fp.dhash_hex:
+                state["dhash"] = fp.dhash_hex
+            if fp.heading:
+                state["heading"] = fp.heading
+            state["view_fingerprint"] = fp.to_dict()
         return state
 
     async def _attach_state_diff(
@@ -3750,7 +3874,7 @@ class CleaDaemon:
             audit_details["verified"] = res["verification"].get("verified")
         self._audit_log("os_open_or_focus_app", **audit_details)
         model_cls = METHOD_RESULTS["os.open_or_focus_app"]
-        valid_fields = set(model_cls.model_fields.keys())
+        valid_fields = self._model_field_names(model_cls)
         filtered = {k: v for k, v in res.items() if k in valid_fields}
         await self._respond(ws, req, model_cls.model_validate(filtered))
 
@@ -3799,7 +3923,7 @@ class CleaDaemon:
             audit_details["verification_reason"] = res["verification"].get("reason")
         self._audit_log("os_control_media_volume", **audit_details)
         model_cls = METHOD_RESULTS["os.control_media_volume"]
-        valid_fields = set(model_cls.model_fields.keys())
+        valid_fields = self._model_field_names(model_cls)
         filtered = {k: v for k, v in res.items() if k in valid_fields}
         await self._respond(ws, req, model_cls.model_validate(filtered))
 
@@ -3835,7 +3959,7 @@ class CleaDaemon:
             total_items=res.get("total_items"),
         )
         model_cls = METHOD_RESULTS["os.read_clipboard"]
-        valid_fields = set(model_cls.model_fields.keys())
+        valid_fields = self._model_field_names(model_cls)
         filtered = {k: v for k, v in res.items() if k in valid_fields}
         top_img = filtered.get("image")
         if isinstance(top_img, dict):
@@ -3888,7 +4012,7 @@ class CleaDaemon:
             status=res.get("status"),
         )
         model_cls = METHOD_RESULTS["os.select_clipboard_item"]
-        valid_fields = set(model_cls.model_fields.keys())
+        valid_fields = self._model_field_names(model_cls)
         filtered = {k: v for k, v in res.items() if k in valid_fields}
         if "ok" not in filtered:
             filtered["ok"] = res.get("success", True)
@@ -3907,15 +4031,8 @@ class CleaDaemon:
         )
         try:
             open_kwargs: dict[str, Any] = {}
-            accepted_params: set[str] | None = None
-            try:
-                sig = inspect.signature(open_url)
-                if not any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                ):
-                    accepted_params = set(sig.parameters.keys())
-            except (TypeError, ValueError):
-                accepted_params = None
+            sig_params, accepts_var_kw, _ = self._callable_sig_info(open_url, default_var_kw=True)
+            accepted_params = None if accepts_var_kw else sig_params
 
             if getattr(req.params, "prefer_browser", False) and (
                 accepted_params is None or "prefer_browser" in accepted_params
@@ -3953,14 +4070,10 @@ class CleaDaemon:
             await self._respond(ws, req, error=err_msg)
             return
         explicit_res_scheme = (
-            str(res.get("protocol_scheme") or "").strip().lower()
-            if isinstance(res, dict)
-            else ""
+            str(res.get("protocol_scheme") or "").strip().lower() if isinstance(res, dict) else ""
         )
         res_scheme = explicit_res_scheme or (
-            parsed_scheme
-            if (is_custom_input_scheme or parsed_scheme in {"http", "https"})
-            else ""
+            parsed_scheme if (is_custom_input_scheme or parsed_scheme in {"http", "https"}) else ""
         )
         is_custom_scheme = (
             (bool(explicit_res_scheme) and explicit_res_scheme not in {"http", "https"})
@@ -4004,7 +4117,7 @@ class CleaDaemon:
                 res["transport"] = browser_transport
         self._audit_log("os_open_url", **audit_open_url)
         model_cls = METHOD_RESULTS["os.open_url"]
-        valid_fields = set(model_cls.model_fields.keys())
+        valid_fields = self._model_field_names(model_cls)
         filtered = {k: v for k, v in res.items() if k in valid_fields}
         if "ok" not in filtered:
             filtered["ok"] = res.get("success", True)
@@ -4032,15 +4145,9 @@ class CleaDaemon:
             target_hwnd=req.params.hwnd,
         )
 
-        try:
-            sig = inspect.signature(control_system)
-            param_names = set(sig.parameters.keys())
-            accepts_kwargs = any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-            )
-        except (ValueError, TypeError):
-            param_names = set()
-            accepts_kwargs = True
+        param_names, accepts_kwargs, _ = self._callable_sig_info(
+            control_system, default_var_kw=True
+        )
 
         kwargs: dict[str, Any] = {}
         for k in ("level", "step", "hwnd", "app_name", "page", "uri"):
@@ -4174,7 +4281,7 @@ class CleaDaemon:
         }
         self._audit_log("os_control_system", **audit_sys)
         model_cls = METHOD_RESULTS["os.control_system"]
-        valid_fields = set(model_cls.model_fields.keys())
+        valid_fields = self._model_field_names(model_cls)
         filtered = {k: v for k, v in res.items() if k in valid_fields}
         if filtered.get("status") is None:
             filtered.pop("status", None)
@@ -4228,7 +4335,7 @@ class CleaDaemon:
             return
         self._audit_log("os_transform_clipboard", action=req.params.action)
         model_cls = METHOD_RESULTS["os.transform_clipboard"]
-        valid_fields = set(model_cls.model_fields.keys())
+        valid_fields = self._model_field_names(model_cls)
         filtered = {k: v for k, v in res.items() if k in valid_fields}
         await self._respond(ws, req, model_cls(**filtered))
 
@@ -4259,7 +4366,7 @@ class CleaDaemon:
             filename=res.get("filename"),
         )
         model_cls = METHOD_RESULTS["os.save_clipboard_to_file"]
-        valid_fields = set(model_cls.model_fields.keys())
+        valid_fields = self._model_field_names(model_cls)
         filtered = {k: v for k, v in res.items() if k in valid_fields}
         await self._respond(ws, req, model_cls(**filtered))
 
@@ -4293,7 +4400,7 @@ class CleaDaemon:
             )
             return
         model_cls = METHOD_RESULTS["os.open_path_or_url"]
-        valid_fields = set(model_cls.model_fields.keys())
+        valid_fields = self._model_field_names(model_cls)
         filtered = {k: v for k, v in res.items() if k in valid_fields}
         filtered.setdefault("ok", res.get("status") == "opened")
         await self._respond(ws, req, model_cls(**filtered))
@@ -4400,7 +4507,7 @@ class CleaDaemon:
                 res["transport"] = insp_transport
         self._audit_log("os_inspect_ui_elements", **audit_insp)
         model_cls = METHOD_RESULTS["os.inspect_ui_elements"]
-        valid_fields = set(model_cls.model_fields.keys())
+        valid_fields = self._model_field_names(model_cls)
         filtered = {k: v for k, v in res.items() if k in valid_fields}
         await self._respond(ws, req, model_cls(**filtered))
 
@@ -4412,18 +4519,13 @@ class CleaDaemon:
         ev = getattr(task, "_clea_cancel_ev", None)
         return ev if isinstance(ev, threading.Event) else None
 
-    @staticmethod
-    def _cancel_kwarg_for(fn: Any, cancel_ev: threading.Event | None) -> dict[str, Any]:
+    @classmethod
+    def _cancel_kwarg_for(cls, fn: Any, cancel_ev: threading.Event | None) -> dict[str, Any]:
         if cancel_ev is None:
             return {}
-        try:
-            sig = inspect.signature(fn)
-            if "cancel_event" in sig.parameters or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-            ):
-                return {"cancel_event": cancel_ev}
-        except (ValueError, TypeError):
-            pass
+        params, accepts_var_kw, _ = cls._callable_sig_info(fn)
+        if accepts_var_kw or "cancel_event" in params:
+            return {"cancel_event": cancel_ev}
         return {}
 
     async def _handle_os_click_ui_element(self, conn: _Connection, req: Any) -> None:
@@ -4487,7 +4589,7 @@ class CleaDaemon:
             goal_verified=res.get("goal_verified"),
         )
         model_cls = METHOD_RESULTS["os.click_ui_element"]
-        valid_fields = set(model_cls.model_fields.keys())
+        valid_fields = self._model_field_names(model_cls)
         filtered = {k: v for k, v in res.items() if k in valid_fields}
         await self._respond(ws, req, model_cls.model_validate(filtered))
 
@@ -4535,16 +4637,7 @@ class CleaDaemon:
             if getattr(p, name, None) is not None
         }
         if present_optional:
-            try:
-                sig = inspect.signature(gui_action)
-                param_names = set(sig.parameters.keys())
-                accepts_kwargs = any(
-                    param.kind == inspect.Parameter.VAR_KEYWORD
-                    for param in sig.parameters.values()
-                )
-            except (ValueError, TypeError):
-                param_names = set()
-                accepts_kwargs = False
+            param_names, accepts_kwargs, _ = self._callable_sig_info(gui_action)
             for name, val in present_optional.items():
                 if accepts_kwargs or name in param_names:
                     extra_gui_kwargs[name] = val
@@ -4669,14 +4762,10 @@ class CleaDaemon:
             "x": p.x if p.x is not None else res.get("x"),
             "y": p.y if p.y is not None else res.get("y"),
             "physical_x": (
-                res.get("physical_x")
-                if res.get("physical_x") is not None
-                else res.get("x")
+                res.get("physical_x") if res.get("physical_x") is not None else res.get("x")
             ),
             "physical_y": (
-                res.get("physical_y")
-                if res.get("physical_y") is not None
-                else res.get("y")
+                res.get("physical_y") if res.get("physical_y") is not None else res.get("y")
             ),
             "expected_hwnd": (
                 res.get("expected_hwnd")
@@ -4684,9 +4773,7 @@ class CleaDaemon:
                 else p.expected_hwnd
             ),
             "actual_hwnd": (
-                res.get("actual_hwnd")
-                if res.get("actual_hwnd") is not None
-                else after_hwnd
+                res.get("actual_hwnd") if res.get("actual_hwnd") is not None else after_hwnd
             ),
             "state_diff_changed": sd_changed,
             "view_changed": view_changed,
@@ -4699,7 +4786,7 @@ class CleaDaemon:
                 res["transport"] = gui_transport
         self._audit_log("os_gui_action", **audit_gui)
         model_cls = METHOD_RESULTS["os.gui_action"]
-        valid_fields = set(model_cls.model_fields.keys())
+        valid_fields = self._model_field_names(model_cls)
         filtered = {k: v for k, v in res.items() if k in valid_fields}
         await self._respond(ws, req, model_cls.model_validate(filtered))
 
@@ -4709,16 +4796,9 @@ class CleaDaemon:
         include_ocr = None if raw_include_ocr is None else bool(raw_include_ocr)
         try:
             snap_kwargs: dict[str, Any] = {}
-            try:
-                sig = inspect.signature(ui_snapshot)
-                accepts_var_kw = any(
-                    param.kind == inspect.Parameter.VAR_KEYWORD
-                    for param in sig.parameters.values()
-                )
-                accepted_params = set(sig.parameters.keys())
-            except (TypeError, ValueError):
-                accepts_var_kw = True
-                accepted_params = set()
+            accepted_params, accepts_var_kw, _ = self._callable_sig_info(
+                ui_snapshot, default_var_kw=True
+            )
             if accepts_var_kw or "interactive_only" in accepted_params:
                 snap_kwargs["interactive_only"] = req.params.interactive_only
             if accepts_var_kw or "include_ocr" in accepted_params:
@@ -4757,17 +4837,17 @@ class CleaDaemon:
         filtered = self._sanitize_ui_snapshot_payload(res)
         await self._respond(ws, req, model_cls.model_validate(filtered))
 
-    @staticmethod
-    def _sanitize_ui_snapshot_payload(snap: Any) -> Any:
+    @classmethod
+    def _sanitize_ui_snapshot_payload(cls, snap: Any) -> Any:
         """Filter a UI snapshot dict (and its elements) to OsUiSnapshotResult fields."""
         if not isinstance(snap, dict):
             return snap
         snap_cls = METHOD_RESULTS["os.ui_snapshot"]
-        valid_snap_fields = set(snap_cls.model_fields.keys())
+        valid_snap_fields = cls._model_field_names(snap_cls)
         filtered_snap = {k: v for k, v in snap.items() if k in valid_snap_fields}
         raw_elements = filtered_snap.get("elements")
         if isinstance(raw_elements, list):
-            elem_fields = set(UiSnapshotElement.model_fields.keys())
+            elem_fields = cls._model_field_names(UiSnapshotElement)
             filtered_snap["elements"] = [
                 {ek: ev for ek, ev in item.items() if ek in elem_fields}
                 if isinstance(item, dict)
@@ -4832,22 +4912,11 @@ class CleaDaemon:
             )
             return
         ref_norm = str(p.ref or "").strip().lstrip("@").lower()
-        is_pixel_ref = (
-            len(ref_norm) >= 2 and ref_norm[0] in {"o", "v"} and ref_norm[1:].isdigit()
-        )
+        is_pixel_ref = len(ref_norm) >= 2 and ref_norm[0] in {"o", "v"} and ref_norm[1:].isdigit()
         allow_live_cdp = not is_pixel_ref
         guard_kwargs = self._os_guard_kwargs(ui_act)
         cancel_kwargs = self._cancel_kwarg_for(ui_act, cancel_ev)
-        try:
-            sig = inspect.signature(ui_act)
-            accepts_var_kw = any(
-                param.kind == inspect.Parameter.VAR_KEYWORD
-                for param in sig.parameters.values()
-            )
-            sig_params = set(sig.parameters.keys())
-        except (ValueError, TypeError):
-            accepts_var_kw = False
-            sig_params = set()
+        sig_params, accepts_var_kw, _ = self._callable_sig_info(ui_act)
 
         act_kwargs: dict[str, Any] = {}
         act_kwargs.update(cancel_kwargs)
@@ -4965,7 +5034,7 @@ class CleaDaemon:
                 res["transport"] = act_transport
         self._audit_log("os_ui_act", **audit_act)
         model_cls = METHOD_RESULTS["os.ui_act"]
-        valid_fields = set(model_cls.model_fields.keys())
+        valid_fields = self._model_field_names(model_cls)
         filtered = {k: v for k, v in res.items() if k in valid_fields}
         if isinstance(filtered.get("snapshot"), dict):
             filtered["snapshot"] = self._sanitize_ui_snapshot_payload(filtered["snapshot"])
@@ -5069,7 +5138,7 @@ class CleaDaemon:
             audit_batch["transport"] = batch_transport
         self._audit_log("os_ui_batch", **audit_batch)
         model_cls = METHOD_RESULTS["os.ui_batch"]
-        valid_fields = set(model_cls.model_fields.keys())
+        valid_fields = self._model_field_names(model_cls)
         filtered = {k: v for k, v in res.items() if k in valid_fields}
         if isinstance(filtered.get("snapshot"), dict):
             filtered["snapshot"] = self._sanitize_ui_snapshot_payload(filtered["snapshot"])
@@ -5108,21 +5177,9 @@ class CleaDaemon:
         extra_kwargs: dict[str, Any] = {}
         extra_kwargs.update(self._os_guard_kwargs(locate_visual_target))
         extra_kwargs.update(self._cancel_kwarg_for(locate_visual_target, cancel_ev))
-        try:
-            sig = inspect.signature(locate_visual_target)
-            accepts_var_kw = any(
-                param.kind == inspect.Parameter.VAR_KEYWORD
-                for param in sig.parameters.values()
-            )
-            sig_params = set(sig.parameters.keys())
-            has_positional_only = any(
-                param.kind == inspect.Parameter.POSITIONAL_ONLY
-                for param in sig.parameters.values()
-            )
-        except (ValueError, TypeError):
-            accepts_var_kw = False
-            sig_params = set()
-            has_positional_only = False
+        sig_params, accepts_var_kw, has_positional_only = self._callable_sig_info(
+            locate_visual_target
+        )
         if (
             (accepts_var_kw or "vision_backend" in sig_params)
             and getattr(self, "screen_vision_service", None) is not None
@@ -5281,7 +5338,7 @@ class CleaDaemon:
             goal_verified=res.get("goal_verified"),
             latency_ms=res.get("latency_ms"),
         )
-        valid_fields = set(model_cls.model_fields.keys())
+        valid_fields = self._model_field_names(model_cls)
         filtered = {k: v for k, v in res.items() if k in valid_fields}
         await self._respond(ws, req, model_cls.model_validate(filtered))
 

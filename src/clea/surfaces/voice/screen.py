@@ -42,6 +42,8 @@ from clea.surfaces.voice.win32 import (
 
 logger = logging.getLogger(__name__)
 
+_MSS_LOCAL = threading.local()
+
 NATIVE_PNG_MAX_BYTES = 2_500_000
 MAX_VISION_DIMENSION = 1568
 
@@ -240,7 +242,11 @@ class ScreenCaptureService:
             self._api = Win32API()
         return self._api
 
-    def get_active_window_info(self) -> WindowInfo | None:
+    def get_active_window_info(
+        self,
+        *,
+        monitors: list[MonitorInfo] | None = None,
+    ) -> WindowInfo | None:
         """Inspect the current foreground window and its bounds/monitor on Windows."""
         if not self._has_injected_api and (sys.platform != "win32" or self._grabber is not None):
             return None
@@ -253,7 +259,7 @@ class ScreenCaptureService:
 
             title = get_window_title(hwnd, api)
             proc_name = get_window_process_name(hwnd, api)
-            mon = get_monitor_for_window(hwnd, api)
+            mon = get_monitor_for_window(hwnd, api, monitors=monitors)
             bounds = get_window_bounds(hwnd, api, clamp_to_monitor=mon)
             return WindowInfo(
                 hwnd=hwnd,
@@ -299,23 +305,45 @@ class ScreenCaptureService:
                 return img
             return self._grabber(all_screens=True)
 
-        # Fresh mss capture per call (GDI HDC is not safe to cache across threads).
+        # Reuse a thread-local mss instance keyed by class (GDI HDC is thread-affine);
+        # recreate once on failure to recover cleanly from display topology changes.
         try:
             import mss
 
             mss_cls = getattr(mss, "MSS", mss.mss)
-            with mss_cls() as sct:
-                if bounds is not None and bounds[2] > bounds[0] and bounds[3] > bounds[1]:
-                    mon_rect = {
-                        "left": bounds[0],
-                        "top": bounds[1],
-                        "width": bounds[2] - bounds[0],
-                        "height": bounds[3] - bounds[1],
-                    }
-                else:
-                    mon_rect = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
-                shot = sct.grab(mon_rect)
-                return Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+            sct = getattr(_MSS_LOCAL, "sct", None)
+            cached_cls = getattr(_MSS_LOCAL, "cls", None)
+            if sct is None or cached_cls is not mss_cls:
+                if sct is not None:
+                    with contextlib.suppress(Exception):
+                        sct.close()
+                sct = mss_cls()
+                _MSS_LOCAL.sct = sct
+                _MSS_LOCAL.cls = mss_cls
+            for attempt in range(2):
+                try:
+                    if bounds is not None and bounds[2] > bounds[0] and bounds[3] > bounds[1]:
+                        mon_rect = {
+                            "left": bounds[0],
+                            "top": bounds[1],
+                            "width": bounds[2] - bounds[0],
+                            "height": bounds[3] - bounds[1],
+                        }
+                    else:
+                        mon_rect = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+                    shot = sct.grab(mon_rect)
+                    return Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+                except Exception:
+                    with contextlib.suppress(Exception):
+                        sct.close()
+                    _MSS_LOCAL.sct = None
+                    _MSS_LOCAL.cls = None
+                    if attempt == 0:
+                        sct = mss_cls()
+                        _MSS_LOCAL.sct = sct
+                        _MSS_LOCAL.cls = mss_cls
+                    else:
+                        raise
         except Exception as mss_exc:
             logger.debug("mss capture failed, falling back to ImageGrab: %s", mss_exc)
 
@@ -350,7 +378,23 @@ class ScreenCaptureService:
             with contextlib.suppress(Exception):
                 enable_per_monitor_dpi_awareness(self._api)
 
-        win_info = self.get_active_window_info()
+        can_query_win32 = self._has_injected_api or (
+            sys.platform == "win32" and self._grabber is None
+        )
+        monitors: list[MonitorInfo] = []
+        if can_query_win32:
+            with contextlib.suppress(Exception):
+                monitors = enumerate_monitors(self._get_api())
+
+        # Pass pre-enumerated monitors when get_active_window_info is not monkeypatched/overridden
+        # so monitor enumeration happens once per capture instead of 4x.
+        if (
+            "get_active_window_info" not in self.__dict__
+            and type(self).get_active_window_info is ScreenCaptureService.get_active_window_info
+        ):
+            win_info = self.get_active_window_info(monitors=monitors or None)
+        else:
+            win_info = self.get_active_window_info()
         app_name = (
             resolve_app_display_name(win_info.process_name, win_info.title)
             if win_info is not None
@@ -383,14 +427,12 @@ class ScreenCaptureService:
             )
 
         target_mon: MonitorInfo | None = None
-        monitors: list[MonitorInfo] = []
         virtual_origin = (0, 0)
         window_layout: list[dict[str, Any]] | None = None
         window_geometry_summary: str | None = None
-        if self._has_injected_api or (sys.platform == "win32" and self._grabber is None):
+        if can_query_win32:
             with contextlib.suppress(Exception):
                 api = self._get_api()
-                monitors = enumerate_monitors(api)
                 if monitors:
                     virtual_origin = (
                         min(m.left for m in monitors),
@@ -400,11 +442,12 @@ class ScreenCaptureService:
                     hwnd=win_info.hwnd if win_info is not None else None,
                     monitor=monitor,
                     api=api,
+                    monitors=monitors,
                 )
                 if not monitors and target_mon is not None:
                     virtual_origin = (min(0, target_mon.left), min(0, target_mon.top))
                 if include_layout:
-                    layout_items = inspect_window_layout_win32(api)
+                    layout_items = inspect_window_layout_win32(api, monitors=monitors)
                     if layout_items:
                         window_layout = layout_items
                         window_geometry_summary = format_window_geometry_z_order(layout_items)

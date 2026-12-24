@@ -20,9 +20,7 @@ SUGGESTED_RECOVERY_ACTIONS: list[str] = [
     "Ask the user for clarification",
 ]
 
-_BLIND_GUI_CLICK_ACTIONS: frozenset[str] = frozenset(
-    {"click_at", "double_click", "right_click"}
-)
+_BLIND_GUI_CLICK_ACTIONS: frozenset[str] = frozenset({"click_at", "double_click", "right_click"})
 _BLIND_GUI_LOOP_ACTIONS: frozenset[str] = _BLIND_GUI_CLICK_ACTIONS | frozenset({"scroll", "move"})
 
 _DETERMINISTIC_RECOVERY_TOOLS: frozenset[str] = frozenset(
@@ -289,9 +287,7 @@ def compute_state_diff(
     url_changed = bool(b_url or a_url) and (b_url != a_url)
     title_changed = (b_page_title != a_page_title) or (b_win_title != a_win_title)
     media_changed = (b_media != a_media) and (b_media is not None or a_media is not None)
-    changed = bool(
-        window_changed or url_changed or title_changed or media_changed or view_changed
-    )
+    changed = bool(window_changed or url_changed or title_changed or media_changed or view_changed)
 
     return {
         "changed": changed,
@@ -818,3 +814,100 @@ class ActionCircuitBreaker:
             else:
                 self.blind_click_no_progress_count = 0
                 self.blind_loop_no_progress_count = 0
+
+
+def snapshot_progress_signature(
+    arguments: dict[str, Any] | None,
+    result: dict[str, Any] | None,
+) -> tuple[Any, ...] | None:
+    """Build a lightweight canonical signature for a ui_snapshot response.
+
+    Returns None when *result* is not a usable successful dict so failed snapshots
+    are handled separately by repeated-failure guards. Includes caller ``app_name``,
+    ``include_ocr``, and ``interactive_only`` so intentionally switching targets or
+    requesting OCR is never misclassified as a no-progress spin.
+    """
+    if not isinstance(result, dict):
+        return None
+    if result.get("ok") is False or result.get("is_error"):
+        return None
+    args = arguments or {}
+    req_app = str(args.get("app_name") or "").strip().lower()
+    req_ocr = bool(args.get("include_ocr"))
+    req_interactive = bool(args.get("interactive_only"))
+    title = str(
+        result.get("window_title") or result.get("title") or result.get("active_window") or ""
+    ).strip()
+    url = str(result.get("url") or result.get("page_url") or "").strip()
+    app = str(result.get("app_name") or result.get("process_name") or "").strip().lower()
+    mode = str(result.get("mode") or "").strip().lower()
+    elements = result.get("elements")
+    if isinstance(elements, list):
+        elem_count: Any = len(elements)
+        sample: tuple[tuple[str, str], ...] = tuple(
+            (str(e.get("ref", "")), str(e.get("name", ""))[:40])
+            for e in elements[:8]
+            if isinstance(e, dict)
+        )
+    else:
+        elem_count = result.get("element_count")
+        sample = ()
+    ocr_elements = result.get("ocr_elements")
+    ocr_count = len(ocr_elements) if isinstance(ocr_elements, list) else 0
+    return (
+        req_app,
+        req_ocr,
+        req_interactive,
+        app,
+        title,
+        url,
+        mode,
+        elem_count,
+        ocr_count,
+        sample,
+    )
+
+
+_NON_CLICK_UI_ACTIONS: frozenset[str] = frozenset(
+    {"type", "set_value", "clear", "scroll", "hover", "focus"}
+)
+
+
+def should_escalate_view_unchanged(
+    tool_name: str,
+    arguments: dict[str, Any] | None,
+    result: dict[str, Any] | None,
+) -> bool:
+    """Return True when a ui_act/ui_batch click returned view_changed=False and needs grounding."""
+    if not isinstance(result, dict):
+        return False
+    norm = (tool_name or "").strip().lower()
+    if norm not in {"ui_act", "os.ui_act", "ui_batch", "os.ui_batch"}:
+        return False
+    if result.get("view_changed") is not False:
+        return False
+    if result.get("stale_ref") is True or result.get("user_interrupted") is True:
+        return False
+    if result.get("goal_verified") is True or result.get("value_verified") is True:
+        return False
+    status = str(result.get("status") or "").strip().lower()
+    if status in {"stale_ref", "stale_bounds", "user_interrupted", "focus_lost"}:
+        return False
+    if "escalation_required" in result:
+        return False
+    args = arguments or {}
+    if norm in {"ui_act", "os.ui_act"}:
+        action = str(args.get("action") or "click").strip().lower()
+        if action in _NON_CLICK_UI_ACTIONS:
+            return False
+    else:
+        steps = args.get("steps")
+        if isinstance(steps, list) and steps:
+            has_click_like = any(
+                isinstance(s, dict)
+                and str(s.get("action") or "click").strip().lower() not in _NON_CLICK_UI_ACTIONS
+                for s in steps
+            )
+            if not has_click_like:
+                return False
+    return True

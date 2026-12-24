@@ -123,9 +123,7 @@ class ScreenInspectionResult(BaseModel):
         "non_interactive_desktop",
     ]
     source: (
-        Literal["active_window", "background_window", "clipboard", "clipboard_text"]
-        | str
-        | None
+        Literal["active_window", "background_window", "clipboard", "clipboard_text"] | str | None
     )
     window_title: str | None = None
     process_name: str | None = None
@@ -949,9 +947,9 @@ class Win32ScreenVisionBackend:
             resample = getattr(Image, "Resampling", Image).LANCZOS
             img = img.resize((new_w, new_h), resample=resample)
 
-        # Encode lossless PNG
+        # Encode fast lossless PNG (compress_level=1 cuts encode latency ~5-8x vs default 6)
         out_buf = io.BytesIO()
-        img.save(out_buf, format="PNG")
+        img.save(out_buf, format="PNG", compress_level=1)
         png_bytes = out_buf.getvalue()
 
         return WindowCapture(
@@ -1560,7 +1558,7 @@ class ScreenVisionService:
                         if im.mode in ("CMYK", "YCbCr", "LAB", "HSV"):
                             im = im.convert("RGB")
                         buf = io.BytesIO()
-                        im.save(buf, format="PNG")
+                        im.save(buf, format="PNG", compress_level=1)
                         img_bytes = buf.getvalue()
                 except Exception as exc:
                     logger.debug("Failed opening copied image file %s: %s", img_path, exc)
@@ -1647,7 +1645,7 @@ def _downscale_png(png_bytes: bytes, max_side: int = 1568) -> tuple[bytes, tuple
             w, h = img.size
 
         buf = io.BytesIO()
-        img.save(buf, format="PNG")
+        img.save(buf, format="PNG", compress_level=1)
         return buf.getvalue(), (w, h)
 
 
@@ -1699,13 +1697,10 @@ def register_vision_tools(
     registry.register(
         name="inspect_screen",
         description=(
-            "Capture and visually inspect the active window, a specific background window, or "
-            "recently copied clipboard images/text. Use this when you need to read visual content "
-            "on screen or when UI Automation lacks elements. For checking window placement, "
-            "Z-order, or split-screen alignment without image capture overhead, prefer the "
-            "lightweight zero-image inspect_window_layout tool instead. Automatically routes to "
-            "clipboard if an image was copied in the last 10 seconds, and attaches "
-            "[OS Window Geometry (Z-order)] metadata on window captures."
+            "Capture and inspect the active window, a background window, or recent clipboard "
+            "image/text (auto-routes to clipboard if copied <10s ago). Prefer "
+            "inspect_window_layout for zero-image placement/Z-order checks. Attaches "
+            "[OS Window Geometry (Z-order)] on window captures."
         ),
         input_schema={
             "type": "object",
@@ -1713,11 +1708,7 @@ def register_vision_tools(
                 "target": {
                     "type": "string",
                     "default": "auto",
-                    "description": (
-                        "Target to inspect: 'auto' (smart router), 'active' (current foreground "
-                        "window), 'clipboard' (clipboard image or text), or an application/window "
-                        "title query (e.g. 'vscode', 'chrome', 'terminal')."
-                    ),
+                    "description": ("'auto', 'active', 'clipboard', or app/window title query."),
                 },
                 "question": {
                     "type": "string",

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -75,6 +76,23 @@ class AuditLogger:
 
     def __init__(self, log_path: Path | None = None) -> None:
         self.log_path = (log_path or (default_data_dir() / "logs" / "audit.jsonl")).resolve()
+        self._lock = threading.Lock()
+        self._dir_ensured = False
+
+    def _append_entry(self, entry: dict[str, Any]) -> None:
+        line = json.dumps(entry, default=str) + "\n"
+        with self._lock:
+            if not self._dir_ensured:
+                self.log_path.parent.mkdir(parents=True, exist_ok=True)
+                self._dir_ensured = True
+            try:
+                with self.log_path.open("a", encoding="utf-8") as handle:
+                    handle.write(line)
+            except FileNotFoundError:
+                self.log_path.parent.mkdir(parents=True, exist_ok=True)
+                self._dir_ensured = True
+                with self.log_path.open("a", encoding="utf-8") as handle:
+                    handle.write(line)
 
     def record(
         self,
@@ -87,18 +105,17 @@ class AuditLogger:
         error: str | None = None,
     ) -> None:
         """Write one audit log line to disk."""
-        self.log_path.parent.mkdir(parents=True, exist_ok=True)
-        entry = {
-            "timestamp": datetime.now(UTC).isoformat(),
-            "tool": tool_name,
-            "risk_level": risk_level.value,
-            "arguments": arguments,
-            "allowed": allowed,
-            "outcome": outcome,
-            "error": error,
-        }
-        with self.log_path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(entry, default=str) + "\n")
+        self._append_entry(
+            {
+                "timestamp": datetime.now(UTC).isoformat(),
+                "tool": tool_name,
+                "risk_level": risk_level.value,
+                "arguments": arguments,
+                "allowed": allowed,
+                "outcome": outcome,
+                "error": error,
+            }
+        )
 
     def record_event(
         self,
@@ -107,14 +124,13 @@ class AuditLogger:
         details: dict[str, Any],
     ) -> None:
         """Write an administrative event to audit.jsonl without logging conversation text."""
-        self.log_path.parent.mkdir(parents=True, exist_ok=True)
-        entry = {
-            "timestamp": datetime.now(UTC).isoformat(),
-            "action": action,
-            "details": details,
-        }
-        with self.log_path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(entry, default=str) + "\n")
+        self._append_entry(
+            {
+                "timestamp": datetime.now(UTC).isoformat(),
+                "action": action,
+                "details": details,
+            }
+        )
 
 
 async def _maybe_await(value: Any) -> Any:
@@ -183,8 +199,7 @@ class ToolRegistry:
         args = arguments or {}
 
         needs_confirm = requires_approval(tool.definition.risk_level) and not (
-            tool.definition.auto_approve
-            and tool.definition.risk_level is not RiskLevel.DESTRUCTIVE
+            tool.definition.auto_approve and tool.definition.risk_level is not RiskLevel.DESTRUCTIVE
         )
         if needs_confirm:
             approved = False

@@ -1277,6 +1277,14 @@ _INSTALLED_APPS_CACHE_LOCK = threading.Lock()
 _APP_CACHE_TTL: float = 300.0  # 5 minutes
 _APP_CACHE_MISS_REFRESH_INTERVAL: float = 10.0  # throttle live PowerShell miss refreshes
 _APP_CACHE_FAILURE_TTL: float = 45.0  # negative/failure backoff to avoid repeated 10s stalls
+_DISALLOWED_SHELL_NAME_RE = re.compile(
+    r"\b(?:"
+    + "|".join(re.escape(dis) for dis in sorted(_DISALLOWED_SHELL_BINARIES, key=len, reverse=True))
+    + r")(?:\.exe)?\b"
+)
+_APP_URI_HANDLER_CACHE_LOCK = threading.Lock()
+_APP_URI_HANDLER_CACHE: dict[tuple[str, str, str], tuple[float, list[dict[str, str]]]] = {}
+_APP_URI_HANDLER_CACHE_TTL: float = 60.0
 
 
 def _is_disallowed_shell_app(name: str, appid: str) -> bool:
@@ -1298,12 +1306,7 @@ def _is_disallowed_shell_app(name: str, appid: str) -> bool:
             return True
 
     # Check whole-word / isolated token matches on app name (e.g. 'cmd', 'powershell', 'bash')
-    for dis in _DISALLOWED_SHELL_BINARIES:
-        pattern = rf"\b{re.escape(dis)}(\.exe)?\b"
-        if re.search(pattern, low_name):
-            return True
-
-    return False
+    return bool(_DISALLOWED_SHELL_NAME_RE.search(low_name))
 
 
 def invalidate_installed_apps_cache() -> None:
@@ -1313,6 +1316,8 @@ def invalidate_installed_apps_cache() -> None:
         _INSTALLED_APPS_CACHE = None
         _INSTALLED_APPS_CACHE_TIME = 0.0
         _INSTALLED_APPS_FAILURE_UNTIL = 0.0
+    with _APP_URI_HANDLER_CACHE_LOCK:
+        _APP_URI_HANDLER_CACHE.clear()
 
 
 def get_installed_apps(
@@ -1599,11 +1604,7 @@ def extract_url_app_tokens(url: str) -> list[str]:
         return []
 
     # Strip trailing public TLD / ccSLD suffixes
-    if (
-        len(labels) >= 3
-        and len(labels[-1]) == 2
-        and labels[-2] in _GENERIC_SLD_LABELS
-    ):
+    if len(labels) >= 3 and len(labels[-1]) == 2 and labels[-2] in _GENERIC_SLD_LABELS:
         labels = labels[:-2]
     elif len(labels) >= 2:
         labels = labels[:-1]
@@ -1619,11 +1620,7 @@ def extract_url_app_tokens(url: str) -> list[str]:
 
     def _add_token(tok: str) -> None:
         cleaned = " ".join(tok.strip().lower().split())
-        if (
-            len(cleaned) >= 2
-            and cleaned not in _BROWSER_APP_NAME_MARKERS
-            and cleaned not in tokens
-        ):
+        if len(cleaned) >= 2 and cleaned not in _BROWSER_APP_NAME_MARKERS and cleaned not in tokens:
             tokens.append(cleaned)
 
     brand = labels[-1]
@@ -1656,46 +1653,73 @@ def _find_app_uri_handlers(url: str) -> list[dict[str, str]]:
     except ImportError:
         return []
 
-    def _invoke_winrt_sync() -> Any:
+    is_real_winrt = getattr(Uri, "__module__", "").startswith("winrt.")
+    cache_key: tuple[str, str, str] | None = None
+    if is_real_winrt:
+        with contextlib.suppress(Exception):
+            parsed = urllib.parse.urlsplit(url)
+            if parsed.scheme and parsed.hostname:
+                norm_path = (parsed.path or "/").rstrip("/") or "/"
+                cache_key = (parsed.scheme.lower(), parsed.hostname.lower(), norm_path.lower())
+    if cache_key is not None:
+        now = time.monotonic()
+        with _APP_URI_HANDLER_CACHE_LOCK:
+            cached = _APP_URI_HANDLER_CACHE.get(cache_key)
+            if cached is not None and (now - cached[0]) < _APP_URI_HANDLER_CACHE_TTL:
+                return [dict(item) for item in cached[1]]
+
+    def _create_and_run_winrt() -> Any:
         uri = Uri(url)
         op = Launcher.find_app_uri_handlers_async(uri)
         if inspect.isawaitable(op):
-            import asyncio
-
-            return asyncio.run(op)
+            return op
         if hasattr(op, "get_results"):
             return op.get_results()
         return op
 
     try:
-        import asyncio
+        from clea.tools.winrt_loop import run_on_winrt_loop
 
-        try:
-            asyncio.get_running_loop()
-            has_running_loop = True
-        except RuntimeError:
-            has_running_loop = False
-
-        if not has_running_loop:
-            handlers_raw = _invoke_winrt_sync()
+        if is_real_winrt:
+            # Create and await WinRT Uri + IAsyncOperation strictly on the single persistent
+            # daemon WinRT worker loop so WinRT objects never cross threads or leak executors.
+            handlers_raw = run_on_winrt_loop(_create_and_run_winrt, timeout_s=3.0)
         else:
-            # Create AND await WinRT Uri/IAsyncOperation inside the dedicated worker thread
-            # so loop-bound/COM-STA objects never cross event loops or threads.
-            result_box: list[Any] = []
-            err_box: list[BaseException] = []
+            import asyncio
 
-            def _runner() -> None:
-                try:
-                    result_box.append(_invoke_winrt_sync())
-                except BaseException as exc:  # pragma: no cover - defensive
-                    err_box.append(exc)
+            def _invoke_mock_sync() -> Any:
+                uri = Uri(url)
+                op = Launcher.find_app_uri_handlers_async(uri)
+                if inspect.isawaitable(op):
+                    return run_on_winrt_loop(lambda: op, timeout_s=3.0)
+                if hasattr(op, "get_results"):
+                    return op.get_results()
+                return op
 
-            t = threading.Thread(target=_runner, daemon=True)
-            t.start()
-            t.join(timeout=3.0)
-            if err_box:
-                return []
-            handlers_raw = result_box[0] if result_box else []
+            try:
+                asyncio.get_running_loop()
+                has_running_loop = True
+            except RuntimeError:
+                has_running_loop = False
+
+            if not has_running_loop:
+                handlers_raw = _invoke_mock_sync()
+            else:
+                result_box: list[Any] = []
+                err_box: list[BaseException] = []
+
+                def _mock_runner() -> None:
+                    try:
+                        result_box.append(_invoke_mock_sync())
+                    except BaseException as exc:  # pragma: no cover - defensive
+                        err_box.append(exc)
+
+                t = threading.Thread(target=_mock_runner, name="clea-winrt-uri-mock", daemon=True)
+                t.start()
+                t.join(timeout=3.2)
+                if err_box:
+                    return []
+                handlers_raw = result_box[0] if result_box else []
     except Exception as exc:
         logger.debug("WinRT FindAppUriHandlersAsync failed for %s: %s", url, exc)
         return []
@@ -1720,6 +1744,14 @@ def _find_app_uri_handlers(url: str) -> list[dict[str, str]]:
             )
         except Exception:
             continue
+    if cache_key is not None:
+        with _APP_URI_HANDLER_CACHE_LOCK:
+            if len(_APP_URI_HANDLER_CACHE) >= 128:
+                _APP_URI_HANDLER_CACHE.clear()
+            _APP_URI_HANDLER_CACHE[cache_key] = (
+                time.monotonic(),
+                [dict(item) for item in results],
+            )
     return results
 
 
@@ -1916,9 +1948,7 @@ def _check_url_protocol_registered(scheme: str) -> dict[str, str] | None:
                         cmd_raw, _ = winreg.QueryValueEx(cmd_key, "")
 
                 exe_stem = _extract_exe_stem_from_command(cmd_raw)
-                friendly = _clean_protocol_friendly_name(
-                    friendly_raw, exe_stem or clean_scheme
-                )
+                friendly = _clean_protocol_friendly_name(friendly_raw, exe_stem or clean_scheme)
                 if _is_browser_app_name(friendly) or _is_browser_app_name(exe_stem):
                     continue
                 return {
@@ -1956,8 +1986,10 @@ def _window_matches_dynamic_tokens(
         if len(t) < 2:
             continue
         t_compact = re.sub(r"[^a-z0-9]+", "", t)
-        if not proc_is_browser and proc_stem and (
-            proc_stem == t or (t_compact and proc_stem == t_compact)
+        if (
+            not proc_is_browser
+            and proc_stem
+            and (proc_stem == t or (t_compact and proc_stem == t_compact))
         ):
             return True
         # Match whole word/phrase in standalone window title (works for PWAs & native apps)
@@ -2158,8 +2190,10 @@ def resolve_url_to_installed_app(
     matched_entry = _match_catalog_entry_for_tokens(tokens, catalog)
     # Automatic cache invalidation on miss so newly installed apps/PWAs are picked up
     # immediately without restarting Clea (throttled for live PowerShell calls).
-    if matched_entry is None and was_cached and (
-        app_catalog_fetcher is not None or cache_age >= _APP_CACHE_MISS_REFRESH_INTERVAL
+    if (
+        matched_entry is None
+        and was_cached
+        and (app_catalog_fetcher is not None or cache_age >= _APP_CACHE_MISS_REFRESH_INTERVAL)
     ):
         invalidate_installed_apps_cache()
         catalog = get_installed_apps(
@@ -2572,11 +2606,17 @@ def open_or_focus_app(
         raise ValueError(f"Application '{app_name}' is disallowed for security reasons.")
 
     was_cached = _INSTALLED_APPS_CACHE is not None
+    cache_age = (time.monotonic() - _INSTALLED_APPS_CACHE_TIME) if was_cached else 0.0
     catalog = get_installed_apps(app_catalog_fetcher=app_catalog_fetcher)
     matched_app = find_matching_start_app(stripped, catalog)
     # Automatic cache invalidation: if a target isn't in the cached StartApps snapshot,
-    # refresh once so newly installed apps are picked up immediately without restarting Clea.
-    if matched_app is None and was_cached:
+    # refresh once so newly installed apps are picked up immediately without restarting Clea
+    # (throttled for live PowerShell calls to avoid repeated multi-second stalls on misses).
+    if (
+        matched_app is None
+        and was_cached
+        and (app_catalog_fetcher is not None or cache_age >= _APP_CACHE_MISS_REFRESH_INTERVAL)
+    ):
         invalidate_installed_apps_cache()
         catalog = get_installed_apps(
             force_refresh=True,
@@ -2603,9 +2643,7 @@ def open_or_focus_app(
 
             def _is_window_candidate(win: EnumeratedWindow) -> bool:
                 is_iconic = bool(
-                    u32 is not None
-                    and hasattr(u32, "IsIconic")
-                    and u32.IsIconic(win.hwnd)
+                    u32 is not None and hasattr(u32, "IsIconic") and u32.IsIconic(win.hwnd)
                 )
                 if not win.is_visible and not is_iconic:
                     return False
@@ -3667,13 +3705,9 @@ def open_url(
 
         if detected_scheme not in _ALLOWED_URL_SCHEMES:
             if any(ch.isspace() for ch in stripped):
-                raise ValueError(
-                    f"Whitespace is not permitted in custom protocol URI: {url!r}"
-                )
+                raise ValueError(f"Whitespace is not permitted in custom protocol URI: {url!r}")
             if _CUSTOM_URL_FORBIDDEN_CHARS_RE.search(stripped):
-                raise ValueError(
-                    f"Disallowed shell metacharacter in custom protocol URI: {url!r}"
-                )
+                raise ValueError(f"Disallowed shell metacharacter in custom protocol URI: {url!r}")
             before_query = stripped.split("?", 1)[0]
             if "&" in before_query:
                 raise ValueError(
@@ -4221,9 +4255,9 @@ def open_url(
                             routed_l3["status"] = "navigated"
                             routed_l3["url"] = str(nav.get("url") or target_url)
                             routed_l3["title"] = str(nav.get("title") or "")
-                            routed_l3["window_title"] = (
-                                str(nav.get("title") or "") or routed_l3.get("window_title")
-                            )
+                            routed_l3["window_title"] = str(
+                                nav.get("title") or ""
+                            ) or routed_l3.get("window_title")
                             routed_l3["target_id"] = nav.get("target_id")
                             routed_l3["is_pwa"] = bool(nav.get("is_pwa", True))
                             routed_l3["cdp_used"] = True
@@ -4250,9 +4284,7 @@ def open_url(
                         force_refresh=True,
                         app_catalog_fetcher=app_catalog_fetcher,
                     )
-                    refreshed_match = _match_catalog_entry_for_tokens(
-                        url_tokens, refreshed_catalog
-                    )
+                    refreshed_match = _match_catalog_entry_for_tokens(url_tokens, refreshed_catalog)
                     if refreshed_match is not None:
                         app_res = open_or_focus_app(
                             refreshed_match["Name"],
@@ -4677,8 +4709,10 @@ def _get_monitor_work_area_os(hwnd: int, user32: Any) -> tuple[int, int, int, in
 
 
 def _read_window_title_os(hwnd: int, user32: Any, focus_backend: Any = None) -> str | None:
-    if user32 is not None and hasattr(user32, "GetWindowTextLengthW") and hasattr(
-        user32, "GetWindowTextW"
+    if (
+        user32 is not None
+        and hasattr(user32, "GetWindowTextLengthW")
+        and hasattr(user32, "GetWindowTextW")
     ):
         with contextlib.suppress(Exception):
             length = int(user32.GetWindowTextLengthW(hwnd) or 0)
@@ -5583,11 +5617,15 @@ def convert_coordinates_to_screen(
     if space == "screen":
         px = int(round(float(x)))
         py = int(round(float(y)))
-        return px, py, {
-            "coord_space": "screen",
-            "physical_x": px,
-            "physical_y": py,
-        }
+        return (
+            px,
+            py,
+            {
+                "coord_space": "screen",
+                "physical_x": px,
+                "physical_y": py,
+            },
+        )
 
     cached = get_last_screen_geometry()
     fallback_l, fallback_t, fallback_w, fallback_h = (
@@ -5619,16 +5657,20 @@ def convert_coordinates_to_screen(
         raw_py = v_top + int(round((float(y) / 1000.0) * s_height))
         px = max(v_left, min(v_left + s_width - 1, raw_px))
         py = max(v_top, min(v_top + s_height - 1, raw_py))
-        return px, py, {
-            "coord_space": "normalized_1000",
-            "physical_x": px,
-            "physical_y": py,
-            "screen_width": s_width,
-            "screen_height": s_height,
-            "virtual_left": v_left,
-            "virtual_top": v_top,
-            "dpi_scale": eff_dpi,
-        }
+        return (
+            px,
+            py,
+            {
+                "coord_space": "normalized_1000",
+                "physical_x": px,
+                "physical_y": py,
+                "screen_width": s_width,
+                "screen_height": s_height,
+                "virtual_left": v_left,
+                "virtual_top": v_top,
+                "dpi_scale": eff_dpi,
+            },
+        )
 
     # space == "image"
     img_w = (
@@ -5650,18 +5692,24 @@ def convert_coordinates_to_screen(
     raw_py = v_top + int(round((float(y) / float(img_h)) * s_height))
     px = max(v_left, min(v_left + s_width - 1, raw_px))
     py = max(v_top, min(v_top + s_height - 1, raw_py))
-    return px, py, {
-        "coord_space": "image",
-        "physical_x": px,
-        "physical_y": py,
-        "image_width": img_w,
-        "image_height": img_h,
-        "screen_width": s_width,
-        "screen_height": s_height,
-        "virtual_left": v_left,
-        "virtual_top": v_top,
-        "dpi_scale": eff_dpi,
-    }
+    return (
+        px,
+        py,
+        {
+            "coord_space": "image",
+            "physical_x": px,
+            "physical_y": py,
+            "image_width": img_w,
+            "image_height": img_h,
+            "screen_width": s_width,
+            "screen_height": s_height,
+            "virtual_left": v_left,
+            "virtual_top": v_top,
+            "dpi_scale": eff_dpi,
+        },
+    )
+
+
 VALID_UI_CONTROL_TYPES: tuple[str, ...] = (
     "Button",
     "Edit",
@@ -6033,6 +6081,8 @@ def register_visual_target_ref(
             "elements": list(_UI_REF_STORE.values()),
         }
     return v_ref
+
+
 _LAST_UI_SNAPSHOT: dict[str, Any] | None = None
 _LAST_UI_SNAPSHOT_TIME: float = 0.0
 _LAST_UI_WINDOW_TITLE: str = ""
@@ -6801,8 +6851,10 @@ def _resolve_target_process_info(
                         title = win.title or ""
                         break
         elif hwnd > 0 and (user32 is not None or powershell_runner is None):
-            u32 = user32 if user32 is not None else (
-                _get_win32_user32(None) if sys.platform == "win32" else None
+            u32 = (
+                user32
+                if user32 is not None
+                else (_get_win32_user32(None) if sys.platform == "win32" else None)
             )
             if u32 is not None:
                 title = _read_window_title_os(hwnd, u32) or ""
@@ -6826,11 +6878,15 @@ def _resolve_target_process_info(
         return "", "", None
 
     if hwnd > 0:
-        u32 = user32 if user32 is not None else (
-            _get_win32_user32(None) if sys.platform == "win32" else None
+        u32 = (
+            user32
+            if user32 is not None
+            else (_get_win32_user32(None) if sys.platform == "win32" else None)
         )
-        k32 = kernel32 if kernel32 is not None else (
-            _get_win32_kernel32(None) if sys.platform == "win32" else None
+        k32 = (
+            kernel32
+            if kernel32 is not None
+            else (_get_win32_kernel32(None) if sys.platform == "win32" else None)
         )
         title = _read_window_title_os(hwnd, u32) or "" if u32 is not None else ""
         proc_name = ""
@@ -7139,16 +7195,16 @@ BULK_TEXT_PASTE_THRESHOLD: int = 40
 
 _MODIFIER_VK_CANDIDATES: tuple[tuple[int, bool], ...] = (
     (0xA2, False),  # VK_LCONTROL
-    (0xA3, True),   # VK_RCONTROL
+    (0xA3, True),  # VK_RCONTROL
     (0x11, False),  # VK_CONTROL
     (0xA0, False),  # VK_LSHIFT
     (0xA1, False),  # VK_RSHIFT
     (0x10, False),  # VK_SHIFT
     (0xA4, False),  # VK_LMENU
-    (0xA5, True),   # VK_RMENU
+    (0xA5, True),  # VK_RMENU
     (0x12, False),  # VK_MENU
-    (0x5B, True),   # VK_LWIN
-    (0x5C, True),   # VK_RWIN
+    (0x5B, True),  # VK_LWIN
+    (0x5C, True),  # VK_RWIN
 )
 
 
@@ -7336,9 +7392,7 @@ def _send_unicode_text(
                 [
                     _INPUT(
                         type=INPUT_KEYBOARD,
-                        union=_INPUT_UNION(
-                            ki=_KEYBDINPUT(wVk=VK_RETURN_OS, wScan=0, dwFlags=0)
-                        ),
+                        union=_INPUT_UNION(ki=_KEYBDINPUT(wVk=VK_RETURN_OS, wScan=0, dwFlags=0)),
                     ),
                     _INPUT(
                         type=INPUT_KEYBOARD,
@@ -7357,9 +7411,7 @@ def _send_unicode_text(
                 [
                     _INPUT(
                         type=INPUT_KEYBOARD,
-                        union=_INPUT_UNION(
-                            ki=_KEYBDINPUT(wVk=VK_TAB_OS, wScan=0, dwFlags=0)
-                        ),
+                        union=_INPUT_UNION(ki=_KEYBDINPUT(wVk=VK_TAB_OS, wScan=0, dwFlags=0)),
                     ),
                     _INPUT(
                         type=INPUT_KEYBOARD,
@@ -7703,9 +7755,7 @@ def ui_snapshot(
                 and not is_pwa_hint
                 and (cleaned_app is None or is_chromium_app_name(cleaned_app))
             )
-            else (
-                target_title or (None if is_chromium_app_name(cleaned_app) else cleaned_app)
-            )
+            else (target_title or (None if is_chromium_app_name(cleaned_app) else cleaned_app))
         )
         cdp_res = bridge.snapshot_sync(
             max_elements=min(clamped_max, 60),
@@ -7754,10 +7804,7 @@ def ui_snapshot(
                 and raw_com_hwnd > 0
                 else 0
             )
-            if (
-                com_snap.get("accessibility_coverage") == "chrome_only"
-                and resolved_hwnd > 0
-            ):
+            if com_snap.get("accessibility_coverage") == "chrome_only" and resolved_hwnd > 0:
                 woke = False
                 if wake_accessibility_fn is not None:
                     with contextlib.suppress(Exception):
@@ -8075,9 +8122,7 @@ def ui_act(
             )
     elif norm_action == "press":
         if not isinstance(value, str) or not value.strip():
-            raise ValueError(
-                "value key name is required for 'press' action (e.g. 'Enter')."
-            )
+            raise ValueError("value key name is required for 'press' action (e.g. 'Enter').")
 
     snap_runner = ui_snapshot_fn or ui_snapshot
     action_runner = gui_action_fn or gui_action
@@ -8284,9 +8329,7 @@ def ui_act(
 
         # 2. Fallback path: PowerShell UIA pattern dispatch
         title_b64 = (
-            base64.b64encode(window_title.encode("utf-8")).decode("ascii")
-            if window_title
-            else ""
+            base64.b64encode(window_title.encode("utf-8")).decode("ascii") if window_title else ""
         )
         aid_b64 = (
             base64.b64encode(entry.get("automation_id", "").encode("utf-8")).decode("ascii")
@@ -8334,8 +8377,7 @@ def ui_act(
                 target_cy = int(data["cy"])
         if data.get("acted"):
             method = str(
-                data.get("method")
-                or ("value_pattern" if norm_action == "set_value" else "invoke")
+                data.get("method") or ("value_pattern" if norm_action == "set_value" else "invoke")
             )
             return True
         return False
@@ -8353,9 +8395,7 @@ def ui_act(
                 method = "win32_click"
             elif norm_action == "double_click":
                 _assert_point(target_cx, target_cy, "win32_double_click")
-                _perform_mouse_click(
-                    target_cx, target_cy, clicks=1, button="double", user32=u32
-                )
+                _perform_mouse_click(target_cx, target_cy, clicks=1, button="double", user32=u32)
                 method = "win32_double_click"
             elif norm_action == "right_click":
                 _assert_point(target_cx, target_cy, "win32_right_click")
@@ -8479,9 +8519,7 @@ def ui_act(
             else {}
         )
         sleep_kw: dict[str, Any] = (
-            {"sleep_fn": sleep_fn}
-            if (action_runner is gui_action and sleep_fn is not None)
-            else {}
+            {"sleep_fn": sleep_fn} if (action_runner is gui_action and sleep_fn is not None) else {}
         )
         click_coord_kw: dict[str, Any] = (
             {"coord_space": "screen"} if action_runner is gui_action else {}
@@ -9027,9 +9065,8 @@ def ui_act(
         else:
             set_ui_snapshot_state(after_snap)
     elif (
-        (com_engine is not None or (powershell_runner is None and shutil.which("powershell.exe")))
-        and (not is_fake_user32 or uia_backend is not None or has_explicit_default_uia_com_engine())
-    ):
+        com_engine is not None or (powershell_runner is None and shutil.which("powershell.exe"))
+    ) and (not is_fake_user32 or uia_backend is not None or has_explicit_default_uia_com_engine()):
         after_target_hwnd = (
             after_fg_hwnd
             if (window_switched and after_fg_hwnd > 0)
@@ -9159,9 +9196,7 @@ def inspect_ui_elements(
                 and not is_pwa_hint
                 and (cleaned_app is None or is_chromium_app_name(cleaned_app))
             )
-            else (
-                target_title or (None if is_chromium_app_name(cleaned_app) else cleaned_app)
-            )
+            else (target_title or (None if is_chromium_app_name(cleaned_app) else cleaned_app))
         )
         cdp_res = bridge.snapshot_sync(
             max_elements=min(clamped_max, 60),
@@ -9553,9 +9588,7 @@ def click_ui_element(
                 require_foreground=False,
             ) as locate_guard:
                 fallback_hwnd = (
-                    locate_guard.target.hwnd
-                    if locate_guard.target is not None
-                    else guard_hwnd
+                    locate_guard.target.hwnd if locate_guard.target is not None else guard_hwnd
                 )
                 resolved_target_hwnd = (
                     ps_target_hwnd
@@ -9660,9 +9693,7 @@ def gui_action(
         ref = None
     if ref is not None:
         if not is_cdp_ref(ref):
-            raise ValueError(
-                f"gui_action ref must be a browser CDP ref like 'b1', got {ref!r}."
-            )
+            raise ValueError(f"gui_action ref must be a browser CDP ref like 'b1', got {ref!r}.")
         bridge = cdp_bridge or get_default_cdp_bridge()
         cdp_act_map = {
             "click": "click",
@@ -9676,9 +9707,7 @@ def gui_action(
         }
         cdp_action = cdp_act_map.get(normalized_action)
         if cdp_action is None:
-            raise ValueError(
-                f"Action {action!r} is not supported with browser ref {ref!r}."
-            )
+            raise ValueError(f"Action {action!r} is not supported with browser ref {ref!r}.")
         eff_key = key or (keys[0] if isinstance(keys, list) and keys else None)
         res = bridge.act_sync(ref, cdp_action, text=text, key=eff_key)
         res.setdefault("action", normalized_action)
@@ -9723,9 +9752,7 @@ def gui_action(
         normalized_action = "type_text"
 
     if normalized_action == "click":
-        raise ValueError(
-            "Action 'click' requires a browser CDP ref (e.g. ref='b1')."
-        )
+        raise ValueError("Action 'click' requires a browser CDP ref (e.g. ref='b1').")
 
     if normalized_action == "wait":
         if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
@@ -9767,9 +9794,8 @@ def gui_action(
             if cb[2] > cb[0] and cb[3] > cb[1]:
                 norm_capture_bounds = cb
 
-    has_passed_capture_geom = (
-        explicit_capture_bounds is not None
-        or (screen_width is not None and screen_height is not None)
+    has_passed_capture_geom = explicit_capture_bounds is not None or (
+        screen_width is not None and screen_height is not None
     )
     if coord_space is None:
         if normalized_action in pointer_actions and (
@@ -9790,8 +9816,7 @@ def gui_action(
 
     if effective_coord_space not in VALID_COORD_SPACES:
         raise ValueError(
-            f"Unsupported coord_space {coord_space!r}. "
-            f"Must be one of {sorted(VALID_COORD_SPACES)}."
+            f"Unsupported coord_space {coord_space!r}. Must be one of {sorted(VALID_COORD_SPACES)}."
         )
 
     eff_virtual_left = virtual_left
@@ -10511,17 +10536,13 @@ def ui_batch(
                 if dim_val is not None and (
                     isinstance(dim_val, bool) or not isinstance(dim_val, int) or dim_val <= 0
                 ):
-                    raise ValueError(
-                        f"Step {idx} 'click_at' {dim_key} must be a positive integer."
-                    )
+                    raise ValueError(f"Step {idx} 'click_at' {dim_key} must be a positive integer.")
             for off_key in ("virtual_left", "virtual_top"):
                 off_val = s_dict.get(off_key)
                 if off_val is not None and (
                     isinstance(off_val, bool) or not isinstance(off_val, int)
                 ):
-                    raise ValueError(
-                        f"Step {idx} 'click_at' {off_key} must be an integer."
-                    )
+                    raise ValueError(f"Step {idx} 'click_at' {off_key} must be an integer.")
             dpi_val = s_dict.get("dpi_scale")
             if dpi_val is not None and (
                 isinstance(dpi_val, bool)
@@ -10630,6 +10651,7 @@ def ui_batch(
                 action_runner, "cancel_event"
             ):
                 runner_guard_kw["cancel_event"] = cancel_event
+
             def _extract_batch_transport(
                 *,
                 after_snap: Any = None,
@@ -10654,9 +10676,7 @@ def ui_batch(
             for idx, s in enumerate(steps):
                 current_step_idx = idx
                 _check_cancelled(cancel_event)
-                s_dict = (
-                    s.model_dump(exclude_unset=True) if hasattr(s, "model_dump") else dict(s)
-                )
+                s_dict = s.model_dump(exclude_unset=True) if hasattr(s, "model_dump") else dict(s)
                 op = str(s_dict.get("op") or "").strip().lower()
                 trigger_nav = False
                 step_transport: str | None = None
@@ -10823,9 +10843,11 @@ def ui_batch(
                         trigger_nav = True
 
                     elif op == "gui_action":
-                        ga_name = str(
-                            s_dict.get("gui_action") or s_dict.get("action") or ""
-                        ).strip().lower()
+                        ga_name = (
+                            str(s_dict.get("gui_action") or s_dict.get("action") or "")
+                            .strip()
+                            .lower()
+                        )
                         ga_kwargs: dict[str, Any] = {"action": ga_name, "user32": user32}
                         for passthrough in (
                             "x",
@@ -11015,14 +11037,10 @@ def ui_batch(
                             else None
                         )
                         x_val: int | float = (
-                            int(s_dict["x"])
-                            if step_cs in (None, "screen")
-                            else float(s_dict["x"])
+                            int(s_dict["x"]) if step_cs in (None, "screen") else float(s_dict["x"])
                         )
                         y_val: int | float = (
-                            int(s_dict["y"])
-                            if step_cs in (None, "screen")
-                            else float(s_dict["y"])
+                            int(s_dict["y"]) if step_cs in (None, "screen") else float(s_dict["y"])
                         )
                         clicks = int(s_dict.get("clicks", 1))
                         btn = str(s_dict.get("button", "left"))
@@ -11444,24 +11462,15 @@ def register_windows_os_tools(
     registry.register(
         name="open_or_focus_app",
         description=(
-            "Focus an already-open Windows application window if visible, or launch the "
-            "installed native, Microsoft Store, or PWA app first (e.g., YouTube, Spotify, "
-            "WhatsApp, vscode, terminal, chrome, edge, explorer, notepad, calculator, "
-            "settings, taskmgr). Always prefer this tool over browser URLs for services "
-            "that may be installed as desktop/Store/PWA apps; only falls back to the "
-            "browser if no installed app exists or the user explicitly requests the browser "
-            "(e.g. 'open YouTube in Chrome')."
+            "Focus an open window or launch the installed native/Store/PWA app first (preferred "
+            "over browser URLs; falls back to browser only if uninstalled or explicitly requested)."
         ),
         input_schema={
             "type": "object",
             "properties": {
                 "app_name": {
                     "type": "string",
-                    "description": (
-                        "Application or service name/alias (e.g., youtube, spotify, whatsapp, "
-                        "notepad, calculator, vscode). Resolves installed native/Store/PWA apps "
-                        "first unless a browser/web request is explicitly stated."
-                    ),
+                    "description": "App/service name or alias (installed native/Store/PWA first).",
                 },
                 "target_path": {
                     "type": "string",
@@ -11482,11 +11491,9 @@ def register_windows_os_tools(
         registry.register(
             name="open_url",
             description=(
-                "Navigate directly to an http/https URL or registered OS custom URL protocol "
-                "(e.g. 'spotify:search:...' or 'discord:...'). Omit 'browser' to navigate "
-                "inside an installed Chromium PWA via CDP without spawning Chrome; pass "
-                "browser='chrome' (or 'edge'/'brave') when the user explicitly asks for the "
-                "browser."
+                "Open an http/https URL or OS custom URL protocol (e.g. 'spotify:...'). Omit "
+                "'browser' to navigate inside an installed Chromium PWA via CDP; set "
+                "browser='chrome'/'edge' only if explicitly requested."
             ),
             input_schema={
                 "type": "object",
@@ -11516,12 +11523,9 @@ def register_windows_os_tools(
     registry.register(
         name="ui_snapshot",
         description=(
-            "Capture visible UI elements and accessibility tree for the active window or "
-            "specified application with stable element reference IDs: CDP refs ('b1', 'b2', ...) "
-            "for Chrome/Edge/Brave browsers and Chromium PWAs, UIA refs ('e1', 'e2', ...) for "
-            "native Windows apps, and WinRT OCR clickable text refs ('o1', 'o2', ...) "
-            "automatically on chrome_only or sparse (<5 interactive controls) windows or when "
-            "include_ocr=true."
+            "Snapshot visible UI elements with stable refs: CDP ('b#') for Chrome/Edge/PWAs, "
+            "UIA ('e#') for native apps, and WinRT OCR ('o#') on chrome_only/sparse windows or "
+            "when include_ocr=true."
         ),
         input_schema={
             "type": "object",
@@ -11540,10 +11544,7 @@ def register_windows_os_tools(
                 },
                 "include_ocr": {
                     "type": "boolean",
-                    "description": (
-                        "When true, also extract WinRT OCR clickable text refs ('o1'..'oN') "
-                        "even on sparse or rich UIA windows."
-                    ),
+                    "description": "Also extract WinRT OCR text refs ('o#') on rich UIA windows.",
                 },
             },
             "additionalProperties": False,
@@ -11555,20 +11556,15 @@ def register_windows_os_tools(
     registry.register(
         name="ui_act",
         description=(
-            "Perform a semantic action on a UI element identified by its snapshot reference ID "
-            "('b1'..'bN' for Chromium browsers/PWAs via CDP, 'e1'..'eN' for native UIA elements, "
-            "'o1'..'oN' for OCR text elements, or 'v1'..'vN' for visually grounded targets) "
-            "and return a verified before -> after state diff."
+            "Act on a UI ref ('b#' CDP, 'e#' UIA, 'o#' OCR, 'v#' visual) and return a verified "
+            "before/after diff."
         ),
         input_schema={
             "type": "object",
             "properties": {
                 "ref": {
                     "type": "string",
-                    "description": (
-                        "Element reference ID from ui_snapshot or locate_visual_target "
-                        "(e.g. 'b1', 'e1', 'o1', or 'v1')."
-                    ),
+                    "description": "Ref ID ('b#', 'e#', 'o#', 'v#').",
                 },
                 "action": {
                     "type": "string",
@@ -11587,10 +11583,7 @@ def register_windows_os_tools(
                 },
                 "refresh_snapshot": {
                     "type": "boolean",
-                    "description": (
-                        "When true, re-walk the full UI tree after acting. Defaults to false "
-                        "(fast lightweight target delta unless the active window changes)."
-                    ),
+                    "description": "Re-walk full UI tree after acting (default false: fast delta).",
                 },
             },
             "required": ["ref", "action"],
@@ -11604,10 +11597,8 @@ def register_windows_os_tools(
     registry.register(
         name="ui_batch",
         description=(
-            "Execute a bounded deterministic micro-sequence of 1..6 UI steps (focus, ui_act/act, "
-            "gui_action, open_url, wait_ms <= 500 ms, press_keys, scroll) in one call with "
-            "per-step PreconditionGuard checks, immediate abort on focus loss/stale bounds/"
-            "cancellation, and a single before/after WindowViewFingerprint + UI diff."
+            "Run 1..6 deterministic UI steps (focus, ui_act/act, gui_action, open_url, "
+            "wait_ms<=500, press_keys, scroll) with per-step guards and one before/after diff."
         ),
         input_schema={
             "type": "object",
@@ -11717,10 +11708,9 @@ def register_windows_os_tools(
     registry.register(
         name="gui_action",
         description=(
-            "Perform a desktop GUI input, browser CDP ref/history action, or wait step with "
-            "focus precondition checking and DPI-exact coordinate scaling: click_at, "
-            "double_click, right_click, move, type_text, press_keys, scroll, wait, "
-            "navigate_back, navigate_forward, or ref='b1' with click/type/press."
+            "GUI input, CDP ref/history action, or wait with focus guard and DPI scaling: "
+            "click_at, double_click, right_click, move, type_text, press_keys, scroll, wait, "
+            "navigate_back/forward, or ref='b#' click/type/press."
         ),
         input_schema={
             "type": "object",
@@ -11736,9 +11726,7 @@ def register_windows_os_tools(
                     "type": "string",
                     "enum": sorted(VALID_COORD_SPACES),
                     "description": (
-                        "Coordinate space for (x, y): 'normalized_1000' (0..1000 from "
-                        "look_at_screen/inspect_screen), 'image' (pixels in screenshot), or "
-                        "'screen' (physical virtual-screen pixels, default)."
+                        "'normalized_1000' (0..1000), 'image' (px), or 'screen' (default)."
                     ),
                 },
                 "image_width": {
@@ -11779,10 +11767,7 @@ def register_windows_os_tools(
                 },
                 "app_name": {
                     "type": "string",
-                    "description": (
-                        "Optional target application name or window title; enforces that the "
-                        "named window is non-minimized and focused without un-minimizing it."
-                    ),
+                    "description": "Require named window focused & non-minimized.",
                 },
                 "expected_hwnd": {
                     "type": "integer",
@@ -11824,10 +11809,8 @@ def register_windows_os_tools(
     registry.register(
         name="locate_visual_target",
         description=(
-            "Visually ground an icon, symbol, or non-text UI target inside the active or named "
-            "window using a single DWM-cropped screenshot and return its verified ref ('v1'..'vN') "
-            "and coordinates without returning image bytes. Optionally click, double-click, or "
-            "right-click immediately via ui_act."
+            "Visually locate an icon/non-text target via one DWM-cropped screenshot and return "
+            "ref ('v#') + coords (no image bytes); optionally click/double_click/right_click."
         ),
         input_schema={
             "type": "object",

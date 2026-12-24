@@ -1,11 +1,27 @@
-import { ArrowLeft, ArrowUp, ImageIcon, MessageSquarePlus, RefreshCw, Sparkles, X } from "lucide-react";
-import { useEffect, useRef, useState, type ClipboardEvent, type KeyboardEvent } from "react";
+import {
+  ArrowLeft,
+  ArrowUp,
+  ImageIcon,
+  MessageSquarePlus,
+  RefreshCw,
+  Sparkles,
+  X,
+} from "lucide-react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type KeyboardEvent,
+} from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ApprovalCard } from "@/features/approvals/ApprovalCard";
 import { cn } from "@/lib/utils";
 import { useCleaStore } from "@/protocol/store";
-import type { ChatImageAttachment } from "@/protocol/types";
+import type { ApprovalDecision, ChatImageAttachment, ChatMessage } from "@/protocol/types";
 import { MarkdownContent } from "./MarkdownContent";
 import { ToolCallCard } from "./ToolCallCard";
 
@@ -58,6 +74,75 @@ function StreamingIndicator() {
   );
 }
 
+const ChatMessageRow = memo(function ChatMessageRow({
+  msg,
+  isJoinPoint,
+  onRespondApproval,
+}: {
+  msg: ChatMessage;
+  isJoinPoint: boolean;
+  onRespondApproval: (approvalId: string, decision: ApprovalDecision) => void;
+}) {
+  return (
+    <div className="space-y-4">
+      {msg.role === "user" ? (
+        <div className="flex justify-end">
+          <div className="max-w-[82%] rounded-2xl border border-[var(--border)] bg-[var(--bg-subtle)] px-4 py-2.5 text-sm text-[var(--text)]">
+            <p className="whitespace-pre-wrap break-words">{msg.content}</p>
+          </div>
+        </div>
+      ) : (
+        <div className="space-y-3">
+          {msg.toolCalls.length > 0 && (
+            <div data-testid="message-tool-calls" className="space-y-2">
+              {msg.toolCalls.map((call) => (
+                <ToolCallCard key={call.callId} call={call} />
+              ))}
+            </div>
+          )}
+
+          {msg.approvals.length > 0 && (
+            <div className="space-y-2">
+              {msg.approvals.map((approval) => (
+                <ApprovalCard
+                  key={approval.approvalId}
+                  approval={approval}
+                  onRespond={onRespondApproval}
+                />
+              ))}
+            </div>
+          )}
+
+          {msg.content ? (
+            <MarkdownContent content={msg.content} />
+          ) : msg.streaming ? (
+            <StreamingIndicator />
+          ) : null}
+
+          {msg.error && (
+            <div
+              role="alert"
+              className="rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-2 text-xs text-[var(--danger)]"
+            >
+              {msg.error}
+            </div>
+          )}
+        </div>
+      )}
+
+      {isJoinPoint && (
+        <div className="my-6 flex items-center gap-3" aria-label="Continuing earlier conversation">
+          <div className="flex-1 border-t border-[var(--border)]" />
+          <span className="text-xs font-medium text-[var(--text-subtle)]">
+            Continuing earlier conversation
+          </span>
+          <div className="flex-1 border-t border-[var(--border)]" />
+        </div>
+      )}
+    </div>
+  );
+});
+
 export function ChatView() {
   const messages = useCleaStore((s) => s.messages);
   const sending = useCleaStore((s) => s.sending);
@@ -68,6 +153,12 @@ export function ChatView() {
   const retryResume = useCleaStore((s) => s.retryResume);
   const sendMessage = useCleaStore((s) => s.sendMessage);
   const respondApproval = useCleaStore((s) => s.respondApproval);
+  const handleRespondApproval = useCallback(
+    (id: string, decision: ApprovalDecision) => {
+      void respondApproval(id, decision);
+    },
+    [respondApproval],
+  );
   const exitReadOnlyConversation = useCleaStore((s) => s.exitReadOnlyConversation);
   const newSession = useCleaStore((s) => s.newSession);
   const callOverlayOpen = useCleaStore((s) => s.callOverlayOpen);
@@ -371,71 +462,19 @@ export function ChatView() {
             </div>
           ) : (
             messages.map((msg, idx) => {
-              const isJoinPoint =
+              const isJoinPoint = Boolean(
                 msg.id.startsWith("resumed-") &&
                 messages[idx + 1] &&
-                !messages[idx + 1].id.startsWith("resumed-");
+                !messages[idx + 1].id.startsWith("resumed-"),
+              );
 
               return (
-                <div key={msg.id} className="space-y-4">
-                  {msg.role === "user" ? (
-                    <div className="flex justify-end">
-                      <div className="max-w-[82%] rounded-2xl border border-[var(--border)] bg-[var(--bg-subtle)] px-4 py-2.5 text-sm text-[var(--text)]">
-                        <p className="whitespace-pre-wrap break-words">{msg.content}</p>
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="space-y-3">
-                      {msg.toolCalls.length > 0 && (
-                        <div data-testid="message-tool-calls" className="space-y-2">
-                          {msg.toolCalls.map((call) => (
-                            <ToolCallCard key={call.callId} call={call} />
-                          ))}
-                        </div>
-                      )}
-
-                      {msg.approvals.length > 0 && (
-                        <div className="space-y-2">
-                          {msg.approvals.map((approval) => (
-                            <ApprovalCard
-                              key={approval.approvalId}
-                              approval={approval}
-                              onRespond={(id, decision) => void respondApproval(id, decision)}
-                            />
-                          ))}
-                        </div>
-                      )}
-
-                      {msg.content ? (
-                        <MarkdownContent content={msg.content} />
-                      ) : msg.streaming ? (
-                        <StreamingIndicator />
-                      ) : null}
-
-                      {msg.error && (
-                        <div
-                          role="alert"
-                          className="rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-2 text-xs text-[var(--danger)]"
-                        >
-                          {msg.error}
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {isJoinPoint && (
-                    <div
-                      className="my-6 flex items-center gap-3"
-                      aria-label="Continuing earlier conversation"
-                    >
-                      <div className="flex-1 border-t border-[var(--border)]" />
-                      <span className="text-xs font-medium text-[var(--text-subtle)]">
-                        Continuing earlier conversation
-                      </span>
-                      <div className="flex-1 border-t border-[var(--border)]" />
-                    </div>
-                  )}
-                </div>
+                <ChatMessageRow
+                  key={msg.id}
+                  msg={msg}
+                  isJoinPoint={isJoinPoint}
+                  onRespondApproval={handleRespondApproval}
+                />
               );
             })
           )}
@@ -472,7 +511,10 @@ export function ChatView() {
             className="mx-auto mb-2 flex max-w-2xl items-center justify-between rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs text-[var(--text-subtle)] shadow-xs"
           >
             <div className="flex items-center gap-2 truncate">
-              <ImageIcon className="h-3.5 w-3.5 shrink-0 animate-pulse text-[var(--text-muted)]" aria-hidden="true" />
+              <ImageIcon
+                className="h-3.5 w-3.5 shrink-0 animate-pulse text-[var(--text-muted)]"
+                aria-hidden="true"
+              />
               <span className="truncate">Attaching image…</span>
             </div>
             <button
@@ -491,7 +533,10 @@ export function ChatView() {
             className="mx-auto mb-2 flex max-w-2xl items-center justify-between rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs text-[var(--text)] shadow-xs"
           >
             <div className="flex items-center gap-2 truncate">
-              <ImageIcon className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" aria-hidden="true" />
+              <ImageIcon
+                className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
+                aria-hidden="true"
+              />
               <span className="truncate font-medium">
                 {pastedImage.name} · {pastedImage.width}×{pastedImage.height}
               </span>

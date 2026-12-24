@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
 import csv
 import ctypes
@@ -320,9 +321,7 @@ def _get_user32(user32: Any = None) -> Any:
     if _SYSTEM_CONTROLS_USER32 is not None:
         return _SYSTEM_CONTROLS_USER32
     if sys.platform == "win32" and hasattr(ctypes, "WinDLL"):
-        loaded = _configure_system_controls_user32(
-            ctypes.WinDLL("user32", use_last_error=True)
-        )
+        loaded = _configure_system_controls_user32(ctypes.WinDLL("user32", use_last_error=True))
         _enable_dpi_awareness_sc(loaded)
         _SYSTEM_CONTROLS_USER32 = loaded
         return _SYSTEM_CONTROLS_USER32
@@ -994,9 +993,8 @@ def _detect_window_slot(
     height_ratio = height / float(work_h)
 
     near_top_bottom = (
-        (abs(top - wt) <= tolerance_px * 2 and abs(bottom - wb) <= tolerance_px * 2)
-        or height_ratio >= 0.75
-    )
+        abs(top - wt) <= tolerance_px * 2 and abs(bottom - wb) <= tolerance_px * 2
+    ) or height_ratio >= 0.75
     is_half_width = abs(width - half_w) <= tolerance_px * 2 or (0.42 <= width_ratio <= 0.58)
     if near_top_bottom and is_half_width:
         if abs(left - wl) <= tolerance_px * 2 and abs(right - (wl + half_w)) <= tolerance_px * 2:
@@ -1164,9 +1162,7 @@ def inspect_window_layout(
                 proc = str(getattr(item, "process_name", "") or "").strip()
                 app = str(getattr(item, "app_name", "") or "").strip()
                 vis = bool(getattr(item, "is_visible", getattr(item, "valid", True)))
-                minimized = bool(
-                    getattr(item, "minimized", getattr(item, "is_minimized", False))
-                )
+                minimized = bool(getattr(item, "minimized", getattr(item, "is_minimized", False)))
                 is_max = bool(getattr(item, "is_maximized", False))
                 bounds = _coerce_rect_tuple(getattr(item, "bounds", None))
                 work = _coerce_rect_tuple(
@@ -1241,11 +1237,7 @@ def inspect_window_layout(
             )
             if bounds is None:
                 continue
-            work = (
-                active_backend.get_monitor_work_area(h)
-                if active_backend is not None
-                else None
-            )
+            work = active_backend.get_monitor_work_area(h) if active_backend is not None else None
             if work is None:
                 work = _get_monitor_work_area(h, u32)
 
@@ -1283,9 +1275,7 @@ def inspect_window_layout(
         fg_ctx = active_backend.get_foreground_context()
         fg_hwnd = fg_ctx.hwnd if fg_ctx is not None else 0
         win_objs = (
-            list(backend_wins.values())
-            if isinstance(backend_wins, dict)
-            else list(backend_wins)
+            list(backend_wins.values()) if isinstance(backend_wins, dict) else list(backend_wins)
         )
         if fg_hwnd:
             win_objs.sort(key=lambda w: 0 if getattr(w, "hwnd", 0) == fg_hwnd else 1)
@@ -1445,11 +1435,7 @@ def manage_window(
     active_verifier = (
         verifier
         if verifier is not None
-        else (
-            ActionVerifier(focus_backend=inferred_focus_backend)
-            if should_verify
-            else None
-        )
+        else (ActionVerifier(focus_backend=inferred_focus_backend) if should_verify else None)
     )
     active_focus_backend = (
         inferred_focus_backend
@@ -1963,9 +1949,7 @@ def _handle_brightness_control(
     norm_action = action.strip().lower()
     if norm_action not in VALID_BRIGHTNESS_ACTIONS:
         actions_str = ", ".join(VALID_BRIGHTNESS_ACTIONS)
-        raise ValueError(
-            f"Unsupported brightness action {action!r}. Valid actions: {actions_str}."
-        )
+        raise ValueError(f"Unsupported brightness action {action!r}. Valid actions: {actions_str}.")
 
     if norm_action == "set" and value is None:
         raise ValueError("value (0..100) is required when action is 'set'.")
@@ -2249,6 +2233,17 @@ def _get_battery_info(psutil_mod: Any = None, kernel32: Any = None) -> dict[str,
     return {"percentage": None, "plugged": True, "status": "unknown"}
 
 
+def _probe_internet_connectivity() -> bool:
+    for host in ("1.1.1.1", "8.8.8.8"):
+        try:
+            s = socket.create_connection((host, 53), timeout=0.6)
+            s.close()
+            return True
+        except Exception:
+            continue
+    return False
+
+
 def _get_network_info(
     powershell_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> dict[str, Any]:
@@ -2257,7 +2252,13 @@ def _get_network_info(
     signal: str | None = None
 
     netsh_exe = shutil.which("netsh.exe") or shutil.which("netsh")
-    if netsh_exe:
+
+    def _query_wlan() -> tuple[bool, str | None, str | None]:
+        c_val = False
+        s_val: str | None = None
+        sig_val: str | None = None
+        if not netsh_exe:
+            return c_val, s_val, sig_val
         try:
             proc = run_hidden(
                 [netsh_exe, "wlan", "show", "interfaces"],
@@ -2269,31 +2270,30 @@ def _get_network_info(
             for line in out.splitlines():
                 line_str = line.strip()
                 if line_str.startswith("State") and ":" in line_str:
-                    connected = "connected" in line_str.split(":", 1)[1].lower()
+                    c_val = "connected" in line_str.split(":", 1)[1].lower()
                 elif (
                     line_str.startswith("SSID")
                     and not line_str.startswith("SSID name")
                     and ":" in line_str
                 ):
-                    ssid = line_str.split(":", 1)[1].strip()
+                    s_val = line_str.split(":", 1)[1].strip()
                 elif line_str.startswith("Signal") and ":" in line_str:
-                    signal = line_str.split(":", 1)[1].strip()
+                    sig_val = line_str.split(":", 1)[1].strip()
         except Exception:
             pass
+        return c_val, s_val, sig_val
 
-    # Quick internet connectivity check
-    has_internet = False
-    try:
-        s = socket.create_connection(("1.1.1.1", 53), timeout=0.6)
-        s.close()
-        has_internet = True
-    except Exception:
-        try:
-            s = socket.create_connection(("8.8.8.8", 53), timeout=0.6)
-            s.close()
-            has_internet = True
-        except Exception:
-            has_internet = False
+    if powershell_runner is None and netsh_exe:
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=2, thread_name_prefix="clea-net"
+        ) as pool:
+            wlan_fut = pool.submit(_query_wlan)
+            inet_fut = pool.submit(_probe_internet_connectivity)
+            connected, ssid, signal = wlan_fut.result()
+            has_internet = inet_fut.result()
+    else:
+        connected, ssid, signal = _query_wlan()
+        has_internet = _probe_internet_connectivity()
 
     return {
         "connected": connected or has_internet,
@@ -2345,12 +2345,14 @@ def _get_top_processes(psutil_mod: Any = None, limit: int = 5) -> list[dict[str,
                         if info.get("memory_info")
                         else 0.0
                     )
-                    procs.append({
-                        "pid": info["pid"],
-                        "name": info["name"] or "<unknown>",
-                        "memory_mb": mem,
-                        "cpu_percent": info.get("cpu_percent") or 0.0,
-                    })
+                    procs.append(
+                        {
+                            "pid": info["pid"],
+                            "name": info["name"] or "<unknown>",
+                            "memory_mb": mem,
+                            "cpu_percent": info.get("cpu_percent") or 0.0,
+                        }
+                    )
                 except Exception:
                     continue
             procs.sort(key=lambda x: x["memory_mb"], reverse=True)
@@ -2388,12 +2390,14 @@ def _get_top_processes(psutil_mod: Any = None, limit: int = 5) -> list[dict[str,
                         kb = int(mem_str)
                     except ValueError:
                         kb = 0
-                    procs.append({
-                        "pid": pid,
-                        "name": name,
-                        "memory_mb": round(kb / 1024, 1),
-                        "cpu_percent": 0.0,
-                    })
+                    procs.append(
+                        {
+                            "pid": pid,
+                            "name": name,
+                            "memory_mb": round(kb / 1024, 1),
+                            "cpu_percent": 0.0,
+                        }
+                    )
             procs.sort(key=lambda x: x["memory_mb"], reverse=True)
             return procs[:limit]
         except Exception:
@@ -2639,10 +2643,22 @@ def system_diagnostics(
         )
 
     if norm_check == "overview":
-        battery = _get_battery_info(psutil_mod=psutil_mod, kernel32=kernel32)
-        network = _get_network_info(powershell_runner=powershell_runner)
-        ram = _get_ram_info(psutil_mod=psutil_mod, kernel32=kernel32)
-        procs = _get_top_processes(psutil_mod=psutil_mod, limit=5)
+        if powershell_runner is None and psutil_mod is None and kernel32 is None:
+            # Execute independent system probes concurrently on the live path.
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=2, thread_name_prefix="clea-diag"
+            ) as pool:
+                net_fut = pool.submit(_get_network_info, powershell_runner=None)
+                procs_fut = pool.submit(_get_top_processes, psutil_mod=None, limit=5)
+                battery = _get_battery_info(psutil_mod=None, kernel32=None)
+                ram = _get_ram_info(psutil_mod=None, kernel32=None)
+                network = net_fut.result()
+                procs = procs_fut.result()
+        else:
+            battery = _get_battery_info(psutil_mod=psutil_mod, kernel32=kernel32)
+            network = _get_network_info(powershell_runner=powershell_runner)
+            ram = _get_ram_info(psutil_mod=psutil_mod, kernel32=kernel32)
+            procs = _get_top_processes(psutil_mod=psutil_mod, limit=5)
         return {
             "ok": True,
             "check": "overview",
@@ -2713,16 +2729,10 @@ def register_system_control_tools(
     registry.register(
         name="manage_window",
         description=(
-            "Inspect and control application window placement on Windows. "
-            "Supported actions: 'list' (all visible windows), 'inspect_layout' / 'layout' "
-            "(deterministic zero-image Win32 Z-order layout and slot geometry), 'focus', "
-            "'snap_left' (snap window to left half / 50% of screen, promote Z-order, and "
-            "verify bounds & occlusion), 'snap_right' (snap window to right half / 50% of "
-            "screen, promote Z-order, and verify bounds & occlusion), "
-            "'maximize', 'minimize', 'restore', 'close'. "
-            "Specify the target window by app name or window title substring in `title_query` "
-            "(e.g., 'Calculator', 'YouTube', 'Notepad', 'Chrome'), or omit `title_query` to act on "
-            "the current foreground window."
+            "Inspect/place Windows app windows: list, inspect_layout/layout (zero-image Z-order "
+            "geometry), focus, snap_left/snap_right (50% half + occlusion verify), maximize, "
+            "minimize, restore, close. Target via `title_query` (e.g. 'Calculator') or omit for "
+            "foreground."
         ),
         input_schema={
             "type": "object",
@@ -2734,10 +2744,7 @@ def register_system_control_tools(
                 },
                 "title_query": {
                     "type": "string",
-                    "description": (
-                        "Optional application name or window title substring to match "
-                        "(e.g., 'Calculator', 'Notepad'), or omit for the active foreground window."
-                    ),
+                    "description": "App/window title substring, or omit for foreground window.",
                 },
             },
             "required": ["action"],
@@ -2751,12 +2758,9 @@ def register_system_control_tools(
         registry.register(
             name="inspect_window_layout",
             description=(
-                "Prefer this lightweight zero-image tool over inspect_screen whenever checking "
-                "window layout, Z-order, occlusion, or split-screen alignment. Returns "
-                "deterministic Win32 window geometry in Z-order (front-to-back) with "
-                "DWMWA_EXTENDED_FRAME_BOUNDS, monitor rcWork, width_ratio, detected_slot "
-                "('left_half', 'right_half', 'maximized', 'full_width', 'custom'), and "
-                "extends_behind_foreground / occluded_by_unrelated_window."
+                "Zero-image Win32 Z-order window geometry (preferred over inspect_screen for "
+                "layout/occlusion/split checks): DWMWA_EXTENDED_FRAME_BOUNDS, rcWork, width_ratio, "
+                "detected_slot, extends_behind_foreground / occluded_by_unrelated_window."
             ),
             input_schema={
                 "type": "object",
