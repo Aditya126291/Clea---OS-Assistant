@@ -1044,10 +1044,7 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
             state.selectedConversation?.sessionId === sid ? null : state.selectedConversation,
           resumeLoading: epoch === sessionEpoch ? false : state.resumeLoading,
         }));
-        if (
-          epoch === sessionEpoch &&
-          (get().sessionId === sid || get().resumedSessionId === sid)
-        ) {
+        if (epoch === sessionEpoch && (get().sessionId === sid || get().resumedSessionId === sid)) {
           void get().newSession();
         }
         void get().loadConversations({ trailing: true });

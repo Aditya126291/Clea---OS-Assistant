@@ -1569,9 +1569,7 @@ class MemoryStore:
         Preserves all other sessions and notes cleanly, removes day files that become
         empty (or header-only), and optionally writes per-session undo backups to trash.
         """
-        target_sids = {
-            sid for sid in session_ids if sid and sid != VOICE_COMPANION_SESSION_ID
-        }
+        target_sids = {sid for sid in session_ids if sid and sid != VOICE_COMPANION_SESSION_ID}
         if not target_sids:
             return {}
 
@@ -1690,9 +1688,7 @@ class MemoryStore:
                             continue
                         day_path = self.memory_dir / f"{day}.md"
                         if not day_path.exists():
-                            new_content = (
-                                f"# Daily Log — {day}\n\n" + "\n\n".join(blocks) + "\n"
-                            )
+                            new_content = f"# Daily Log — {day}\n\n" + "\n\n".join(blocks) + "\n"
                         else:
                             current_text = day_path.read_text(encoding="utf-8")
                             existing_matches = list(_HEADING_RE.finditer(current_text))
