@@ -1460,8 +1460,8 @@ class WinRTMediaVerificationBackend:
                         available=True,
                         error="no_media_session",
                     )
-                self._cached_manager = manager
                 session = manager.get_current_session()
+                self._cached_manager = manager
             else:
                 if use_cache:
                     self._cached_manager = None

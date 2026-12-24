@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import re
+import threading
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from typing import Any, Literal
@@ -20,6 +21,7 @@ from uuid import uuid4
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
+from clea.config import resolve_consolidation_provider
 from clea.memory.database import is_synthetic_episodic_session, normalize_fact_category
 from clea.memory.store import (
     FIXED_SECTIONS,
@@ -304,9 +306,18 @@ class ConsolidationManager:
         idle_seconds: float = 900.0,
         min_user_turns: int | None = None,
         llm_timeout_seconds: float | None = None,
+        planner_provider: LLMProvider | None = None,
+        use_env_provider: bool = False,
     ) -> None:
         self.memory = memory
-        self.provider = provider
+        self.provider = (
+            resolve_consolidation_provider(
+                default_provider=provider,
+                planner_provider=planner_provider,
+            )
+            if use_env_provider
+            else provider
+        )
         self.idle_seconds = idle_seconds
         if llm_timeout_seconds is not None:
             resolved_timeout = float(llm_timeout_seconds)
@@ -338,6 +349,7 @@ class ConsolidationManager:
         self.voice_companion_debounce_seconds = VOICE_COMPANION_DEBOUNCE_SECONDS
         self._in_flight_sessions: set[str] = set()
         self._session_locks: dict[str, asyncio.Lock] = {}
+        self._cache_lock = threading.Lock()
         self._state_cache: tuple[tuple[int, int], dict[str, Any]] | None = None
         self._pending_cache: tuple[tuple[int, int], dict[str, Any]] | None = None
 
@@ -462,18 +474,22 @@ class ConsolidationManager:
         try:
             st = self.pending_file.stat()
         except OSError:
-            self._pending_cache = None
+            with self._cache_lock:
+                self._pending_cache = None
             return {"sessions": {}}
         sig = (st.st_mtime_ns, st.st_size)
-        cached = self._pending_cache
-        if cached is not None and cached[0] == sig:
-            return copy.deepcopy(cached[1])
+        with self._cache_lock:
+            cached = self._pending_cache
+            if cached is not None and cached[0] == sig:
+                return copy.deepcopy(cached[1])
         try:
             data = json.loads(self.pending_file.read_text(encoding="utf-8"))
         except Exception:
-            self._pending_cache = None
+            with self._cache_lock:
+                self._pending_cache = None
             return {"sessions": {}}
-        self._pending_cache = (sig, copy.deepcopy(data))
+        with self._cache_lock:
+            self._pending_cache = (sig, copy.deepcopy(data))
         return data
 
     def save_pending(self, data: dict[str, Any]) -> None:
@@ -484,27 +500,33 @@ class ConsolidationManager:
         _atomic_replace_file(tmp, self.pending_file)
         try:
             st = self.pending_file.stat()
-            self._pending_cache = ((st.st_mtime_ns, st.st_size), copy.deepcopy(data))
+            with self._cache_lock:
+                self._pending_cache = ((st.st_mtime_ns, st.st_size), copy.deepcopy(data))
         except OSError:
-            self._pending_cache = None
+            with self._cache_lock:
+                self._pending_cache = None
 
     def load_state(self) -> dict[str, Any]:
         """Load state tracking consolidated sessions with mtime+size caching."""
         try:
             st = self.state_file.stat()
         except OSError:
-            self._state_cache = None
+            with self._cache_lock:
+                self._state_cache = None
             return {"last_consolidated_at": None, "sessions": {}}
         sig = (st.st_mtime_ns, st.st_size)
-        cached = self._state_cache
-        if cached is not None and cached[0] == sig:
-            return copy.deepcopy(cached[1])
+        with self._cache_lock:
+            cached = self._state_cache
+            if cached is not None and cached[0] == sig:
+                return copy.deepcopy(cached[1])
         try:
             data = json.loads(self.state_file.read_text(encoding="utf-8"))
         except Exception:
-            self._state_cache = None
+            with self._cache_lock:
+                self._state_cache = None
             return {"last_consolidated_at": None, "sessions": {}}
-        self._state_cache = (sig, copy.deepcopy(data))
+        with self._cache_lock:
+            self._state_cache = (sig, copy.deepcopy(data))
         return data
 
     def save_state(self, state: dict[str, Any]) -> None:
@@ -515,9 +537,11 @@ class ConsolidationManager:
         _atomic_replace_file(tmp, self.state_file)
         try:
             st = self.state_file.stat()
-            self._state_cache = ((st.st_mtime_ns, st.st_size), copy.deepcopy(state))
+            with self._cache_lock:
+                self._state_cache = ((st.st_mtime_ns, st.st_size), copy.deepcopy(state))
         except OSError:
-            self._state_cache = None
+            with self._cache_lock:
+                self._state_cache = None
 
     def _is_voice_call_covered_by_companion(
         self,

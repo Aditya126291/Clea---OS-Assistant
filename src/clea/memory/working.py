@@ -131,7 +131,7 @@ def compact_superseded_ui_artifacts(
                         elem_count = len(elements)
                     elif isinstance(items, list):
                         elem_count = len(items)
-                stub = {"status": "superseded_snapshot"}
+                stub = {"status": "superseded_snapshot", "superseded": True}
                 for key in (
                     "ok",
                     "mode",

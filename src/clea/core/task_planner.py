@@ -17,12 +17,12 @@ import copy
 import inspect
 import json
 import logging
-import os
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from clea.config import build_planner_provider, load_planner_config
 from clea.core.circuit_breaker import (
     should_escalate_view_unchanged,
     snapshot_progress_signature,
@@ -37,6 +37,7 @@ from clea.mcp.host import McpClientHost
 from clea.mcp.router import DEFAULT_MAX_MCP_TOOLS
 from clea.memory.working import compact_superseded_ui_artifacts
 from clea.providers.base import LLMProvider, Message, ToolCall
+from clea.providers.openai_compat import is_localhost_url
 from clea.tools.registry import AuditLogger, ToolDefinition, ToolRegistry
 
 logger = logging.getLogger(__name__)
@@ -57,6 +58,7 @@ _PLANNER_REGISTRY_ALLOWLIST: tuple[str, ...] = (
     "open_or_focus_app",
     "control_media_volume",
     "manage_window",
+    "system_control",
     "control_system",
     "ui_snapshot",
     "ui_act",
@@ -74,10 +76,176 @@ _PLANNER_REGISTRY_ALLOWLIST: tuple[str, ...] = (
     "set_timer",
     "set_reminder",
 )
+_PLANNER_CORE_DESKTOP_TOOLS: frozenset[str] = frozenset(
+    {
+        "open_url",
+        "open_or_focus_app",
+        "control_media_volume",
+        "manage_window",
+        "system_control",
+        "control_system",
+        "ui_snapshot",
+        "ui_act",
+        "ui_batch",
+        "gui_action",
+        "locate_visual_target",
+    }
+)
+
+# Generic local capability tool groups dynamically attached for small-context local models
+# when the goal mentions them (keeps default 4096-token Ollama windows well within budget).
+_CLIPBOARD_TOOL_GROUP: frozenset[str] = frozenset(
+    {
+        "read_clipboard",
+        "write_clipboard",
+        "transform_clipboard",
+        "save_clipboard_to_file",
+    }
+)
+_FILE_TOOL_GROUP: frozenset[str] = frozenset(
+    {
+        "open_path_or_url",
+        "search_files",
+        "manage_file",
+        "inspect_git_workspace",
+    }
+)
+_TIMER_TOOL_GROUP: frozenset[str] = frozenset({"set_timer", "set_reminder"})
+
+_PLANNER_OPTIONAL_TOOL_GROUPS: tuple[tuple[frozenset[str], frozenset[str]], ...] = (
+    (
+        _CLIPBOARD_TOOL_GROUP,
+        frozenset(
+            {
+                "clipboard",
+                "copy",
+                "copied",
+                "paste",
+                "pasted",
+                "clip",
+                "snippet",
+                "buffer",
+            }
+        ),
+    ),
+    (
+        _FILE_TOOL_GROUP,
+        frozenset(
+            {
+                "file",
+                "files",
+                "folder",
+                "folders",
+                "directory",
+                "dir",
+                "path",
+                "find",
+                "locate",
+                "git",
+                "repo",
+                "repository",
+                "branch",
+                "commit",
+                "diff",
+                "workspace",
+                "rename",
+                "move",
+                "delete",
+                "pdf",
+                "docx",
+                "xlsx",
+                "txt",
+                "csv",
+                "json",
+                "document",
+                "documents",
+                "downloads",
+                "desktop",
+                "notes",
+                "report",
+                "resume",
+                "save",
+            }
+        ),
+    ),
+    (
+        _TIMER_TOOL_GROUP,
+        frozenset(
+            {
+                "timer",
+                "timers",
+                "alarm",
+                "alarms",
+                "wake",
+                "alert",
+                "schedule",
+                "remind",
+                "reminder",
+                "reminders",
+                "countdown",
+                "clock",
+                "stopwatch",
+                "min",
+                "mins",
+                "minute",
+                "minutes",
+                "sec",
+                "secs",
+                "second",
+                "seconds",
+                "hr",
+                "hrs",
+                "hour",
+                "hours",
+            }
+        ),
+    ),
+)
+
+_GOAL_TOKEN_RE = re.compile(r"[a-z0-9]+", re.IGNORECASE)
+_FILE_EXT_OR_PATH_RE = re.compile(
+    r"(?:[a-z]:\\|/[a-z0-9_.-]+/|\.[a-z0-9]{2,5}\b)",
+    re.IGNORECASE,
+)
+_TIME_EXPR_RE = re.compile(
+    r"(?:\b\d+\s*(?:m|min|mins|s|sec|secs|h|hr|hrs)\b|\b\d{1,2}:\d{2}\b|\b\d{1,2}\s*(?:am|pm)\b)",
+    re.IGNORECASE,
+)
+_CLIPBOARD_SHORTCUT_RE = re.compile(r"\bctrl\+[cv]\b", re.IGNORECASE)
+
 _PLANNER_REGISTRY_ALLOWLIST_SET: frozenset[str] = frozenset(_PLANNER_REGISTRY_ALLOWLIST)
+
+
+def _select_registry_allowlist_for_goal(
+    goal: str,
+    registry_by_name: dict[str, ToolDefinition],
+    *,
+    compact_routing: bool = False,
+) -> set[str]:
+    """Select allowlisted local tools; narrow optional groups only for small-context models."""
+    available_allowlisted = [n for n in _PLANNER_REGISTRY_ALLOWLIST if n in registry_by_name]
+    if not compact_routing or len(available_allowlisted) <= 10:
+        return set(available_allowlisted)
+
+    selected = set(_PLANNER_CORE_DESKTOP_TOOLS)
+    lowered = goal.lower()
+    tokens = set(_GOAL_TOKEN_RE.findall(lowered))
+    for tool_group, keywords in _PLANNER_OPTIONAL_TOOL_GROUPS:
+        if tokens & keywords:
+            selected.update(tool_group)
+    if _FILE_EXT_OR_PATH_RE.search(goal):
+        selected.update(_FILE_TOOL_GROUP)
+    if _TIME_EXPR_RE.search(goal):
+        selected.update(_TIMER_TOOL_GROUP)
+    if _CLIPBOARD_SHORTCUT_RE.search(goal):
+        selected.update(_CLIPBOARD_TOOL_GROUP)
+    return selected
+
 
 _DETERMINISTIC_LOCAL_MUTATING_TOOLS: frozenset[str] = frozenset(
     {
+        "system_control",
+        "control_media_volume",
         "write_clipboard",
         "transform_clipboard",
         "save_clipboard_to_file",
@@ -97,6 +265,7 @@ _MUTATING_DESKTOP_TOOLS: frozenset[str] = frozenset(
         "open_or_focus_app",
         "control_media_volume",
         "manage_window",
+        "system_control",
         "control_system",
         "write_clipboard",
         "transform_clipboard",
@@ -108,32 +277,40 @@ _MUTATING_DESKTOP_TOOLS: frozenset[str] = frozenset(
     }
 )
 
+_UI_STATE_MUTATING_TOOLS: frozenset[str] = frozenset({"ui_act", "ui_batch", "gui_action"})
+
 _PLANNER_SYSTEM_PROMPT = (
     "You are Clea's stateless grounded Desktop & MCP TaskPlanner executing a user goal inside "
     "CleaDaemon.\n"
     "## Grounded Escalation Ladder (STRICT ORDER)\n"
     "1. **Tier 0 — MCP Tools (`<server>__<tool>`):** Whenever a matching MCP tool is available "
-    "in your tool list, ALWAYS call it directly first (~200 ms deterministic execution, zero "
-    "fragile GUI clicks).\n"
-    "2. **Tier 1 — Browser DOM (`b#`):** For web apps, browsers, or installed PWAs, use "
-    "`open_url` or `ui_snapshot` -> `ui_act` / `ui_batch` on `b#` refs.\n"
-    "3. **Tier 2 — COM UIA (`e#`):** For native Windows apps, use `open_or_focus_app` / "
-    "`manage_window` / `control_system` / `ui_snapshot` -> `ui_act` / `ui_batch` on `e#` refs.\n"
+    "in your tool list, ALWAYS prefer calling it directly first (~200 ms deterministic execution, "
+    "zero fragile GUI clicks).\n"
+    "2. **Tier 1 — Browser DOM (`b#`):** For websites or web services, call `open_url` directly "
+    "first (do not try `open_or_focus_app` for websites), then `ui_snapshot` -> `ui_act` / "
+    "`ui_batch` on `b#` refs.\n"
+    "3. **Tier 2 — COM UIA (`e#`):** For native Windows desktop apps, use `open_or_focus_app` / "
+    "`manage_window` / `system_control` / `control_system` / `ui_snapshot` -> `ui_act` / "
+    "`ui_batch` on `e#` refs.\n"
     "4. **Tier 3a — WinRT OCR (`o#`):** `ui_snapshot` automatically returns clickable OCR text "
     "refs (`o1..oN`) on `chrome_only` or sparse (<5 interactive controls) windows; act on them "
     "via `ui_act(ref='o#', ...)` or `ui_batch`.\n"
     "5. **Tier 3b — Cloud Flash Visual Grounding (`v#`):** Whenever a UI click returns "
-    "`view_changed: false`, or you need an icon-only / unlabeled target, call "
+    "`view_changed: false`, OR your target (such as an icon-only / unlabeled button) is missing "
+    "from `ui_snapshot` elements, IMMEDIATELY call "
     "`locate_visual_target(target_description, app_name?, action='click' | 'locate')` (`v#`).\n"
     "## Speed, Grounding & Anti-Loop Rules\n"
     "- **Act immediately on Step 1:** Skip exploratory `ui_snapshot` when a direct tool "
-    "(`open_url`, `open_or_focus_app`, `manage_window`, `control_system`, `control_media_volume`, "
-    "`save_clipboard_to_file`, or an MCP tool) accomplishes the goal directly.\n"
+    "(`open_url`, `open_or_focus_app`, `manage_window`, `system_control`, `control_system`, "
+    "`control_media_volume`, `save_clipboard_to_file`, or an MCP tool) accomplishes the goal "
+    "directly.\n"
     "- **Parallelize & batch:** Emit independent read-only calls together in one turn, and group "
     "deterministic micro-sequences (<= 6 steps, e.g. click -> type -> press Enter) into ONE "
     "`ui_batch` call instead of separate round-trips.\n"
     "- NEVER guess raw pixel coordinates. `click_at` / `double_click` / `right_click` are "
     "forbidden; every click MUST target a grounded ref (`b#`, `e#`, `o#`, or `v#`).\n"
+    "- NEVER call `ui_snapshot` twice in a row without an intervening action; if the target is "
+    "not listed in the snapshot elements, escalate immediately to `locate_visual_target`.\n"
     "- On `stale_ref: true`, call `ui_snapshot` once to refresh refs rather than retrying the "
     "stale ref. NEVER repeat the same failing or `view_changed: false` action twice in a row—"
     "escalate to `locate_visual_target` (`v#`), switch grounded strategy, or stop honestly.\n"
@@ -141,15 +318,38 @@ _PLANNER_SYSTEM_PROMPT = (
     "concise, plain-English summary sentence suitable for spoken confirmation."
 )
 
+# Lean system prompt for small-context local models (e.g. Ollama 4096-token default window).
+# Preserves every grounded escalation, safety, and honesty invariant in ~half the tokens.
+_COMPACT_PLANNER_SYSTEM_PROMPT = (
+    "You are Clea's grounded Desktop & MCP TaskPlanner.\n"
+    "Escalation order:\n"
+    "1. Tier 0 MCP (`<server>__<tool>`): ALWAYS prefer matching MCP tools first.\n"
+    "2. Tier 1 Browser (`b#`): For websites, call `open_url` first (never `open_or_focus_app`), "
+    "then `ui_snapshot` -> `ui_act` on `b#` refs. To fill/search a searchbox or input ref "
+    "(e.g. `b1`), call `ui_act(ref='b1', action='set_value', value='...')`, then click submit.\n"
+    "3. Tier 2 UIA (`e#`): For native apps, use `open_or_focus_app` -> `ui_snapshot` -> "
+    "`ui_act` on `e#` (use `system_control` for volume/brightness/media/theme).\n"
+    "4. Tier 3a OCR (`o#`): Act on `o#` refs returned by `ui_snapshot`.\n"
+    "5. Tier 3b Visual (`v#`): If `ui_snapshot` does not list your target button/icon, OR a "
+    "click returns `view_changed: false`, IMMEDIATELY call "
+    "`locate_visual_target(target_description, app_name?, action='click')`.\n"
+    "Hard rules:\n"
+    "- Never use raw coordinates (`click_at`) or blind `type_text` without targeting a "
+    "grounded ref (`b#`/`e#`/`o#`/`v#`).\n"
+    "- On `stale_ref: true`, call `ui_snapshot` once to refresh refs instead of retrying the "
+    "stale ref.\n"
+    "- Never repeat `ui_snapshot` twice in a row, and never repeat a failing/`view_changed: false` "
+    "action—escalate to `locate_visual_target` or stop.\n"
+    "- If `open_or_focus_app` fails because an app is not installed/unavailable, STOP "
+    "immediately without calling `ui_snapshot` or retrying and state that honestly.\n"
+    "- Once all requested actions succeed with `goal_verified: true`, stop calling tools and "
+    "end with ONE concise spoken-friendly sentence."
+)
+
 
 def resolve_planner_model(model: str | None = None) -> str:
-    """Resolve the TaskPlanner model from explicit arg, CLEA_PLANNER_MODEL, or default."""
-    if isinstance(model, str) and model.strip():
-        return model.strip()
-    env_model = os.environ.get("CLEA_PLANNER_MODEL", "").strip()
-    if env_model:
-        return env_model
-    return DEFAULT_PLANNER_MODEL
+    """Resolve the TaskPlanner model from explicit arg, CLEA_PLANNER_MODEL, or provider default."""
+    return load_planner_config(model=model).model
 
 
 def _sanitize_tool_definition_for_planner(defn: ToolDefinition) -> ToolDefinition:
@@ -215,11 +415,22 @@ def _sanitize_tool_definition_for_planner(defn: ToolDefinition) -> ToolDefinitio
                             for a in ga_prop["enum"]
                             if str(a).lower() not in _UNGROUNDED_GUI_ACTIONS
                         ]
-                    for coord_key in ("x", "y", "coord_space", "image_width", "image_height"):
+                    for coord_key in (
+                        "x",
+                        "y",
+                        "coord_space",
+                        "image_width",
+                        "image_height",
+                        "clicks",
+                        "button",
+                    ):
                         item_props.pop(coord_key, None)
         return ToolDefinition(
             name=defn.name,
-            description=defn.description,
+            description=(
+                "Execute 1-6 UI steps in sequence. Prefer op='ui_act' with ref "
+                "('b#'/'e#'/'o#'/'v#'), action ('click'|'set_value'|'type'|'press'), and value."
+            ),
             input_schema=schema,
             risk_level=defn.risk_level,
             auto_approve=defn.auto_approve,
@@ -274,6 +485,7 @@ def _validate_grounded_tool_call(
     if tool_name == "ui_batch":
         steps = arguments.get("steps")
         if isinstance(steps, list):
+            seen_grounded_step = False
             for idx, step in enumerate(steps):
                 if not isinstance(step, dict):
                     continue
@@ -289,6 +501,18 @@ def _validate_grounded_tool_call(
                             "Use op='ui_act' with a grounded ref (b#, e#, o#, or v#)."
                         ),
                     }
+                if op == "type_text" and not seen_grounded_step:
+                    return {
+                        "ok": False,
+                        "error": "ungrounded_type_text_forbidden",
+                        "goal_verified": False,
+                        "verification_scope": "dispatch_only",
+                        "hint": (
+                            f"ui_batch step {idx} op='type_text' has no grounded target ref. "
+                            "Call ui_act(ref='b#', action='set_value', value='...') on the "
+                            "input ref instead."
+                        ),
+                    }
                 if op == "gui_action":
                     ga = str(step.get("gui_action") or step.get("action") or "").strip().lower()
                     if ga in _UNGROUNDED_GUI_ACTIONS:
@@ -300,6 +524,17 @@ def _validate_grounded_tool_call(
                             "hint": (
                                 f"ui_batch step {idx} gui_action={ga!r} is forbidden "
                                 "in TaskPlanner."
+                            ),
+                        }
+                    if ga == "type_text" and not seen_grounded_step:
+                        return {
+                            "ok": False,
+                            "error": "ungrounded_type_text_forbidden",
+                            "goal_verified": False,
+                            "verification_scope": "dispatch_only",
+                            "hint": (
+                                f"ui_batch step {idx} gui_action='type_text' has no grounded "
+                                "target ref. Use ui_act(ref='b#', action='set_value', value='...')."
                             ),
                         }
                     if ga == "click":
@@ -315,6 +550,7 @@ def _validate_grounded_tool_call(
                                     "ref (b#, e#, o#, or v#)."
                                 ),
                             }
+                        seen_grounded_step = True
                 if op in {"act", "ui_act"}:
                     ref = str(step.get("ref") or "").strip()
                     if not _GROUNDED_REF_RE.match(ref):
@@ -328,6 +564,7 @@ def _validate_grounded_tool_call(
                                 "(b#, e#, o#, or v#)."
                             ),
                         }
+                    seen_grounded_step = True
 
     return None
 
@@ -405,7 +642,394 @@ def _target_fingerprint(tool_name: str, arguments: dict[str, Any]) -> str:
             return "|".join(parts)
     if tool_name == "open_url":
         return str(arguments.get("url") or "").strip().lower()
+    if tool_name == "ui_snapshot":
+        app = str(arguments.get("app_name") or "").strip().lower()
+        inc_ocr = bool(arguments.get("include_ocr"))
+        return f"snap:{app}:{inc_ocr}"
+    if tool_name == "open_or_focus_app":
+        app = str(arguments.get("app_name") or "").strip().lower()
+        return f"app:{app}"
     return json.dumps(arguments, sort_keys=True, default=str)[:160]
+
+
+def _snapshot_state_signature(result: dict[str, Any]) -> str:
+    """Stable signature of a successful ``ui_snapshot`` window & element state."""
+    elements = result.get("elements")
+    norm_elements: list[tuple[Any, ...]] = []
+    if isinstance(elements, list):
+        for el in elements:
+            if isinstance(el, dict):
+                norm_elements.append(
+                    (
+                        str(el.get("ref") or "").strip().lower(),
+                        str(el.get("role") or "").strip().lower(),
+                        str(el.get("name") or "").strip(),
+                        el.get("value"),
+                        el.get("checked"),
+                        el.get("selected"),
+                        el.get("expanded"),
+                        el.get("enabled"),
+                    )
+                )
+    sig_obj = {
+        "source": str(result.get("source") or "").strip().lower(),
+        "app": str(result.get("app") or result.get("process_name") or "").strip().lower(),
+        "window_title": str(result.get("window_title") or result.get("page_title") or "").strip(),
+        "url": str(result.get("url") or "").strip(),
+        "coverage": str(result.get("accessibility_coverage") or "").strip().lower(),
+        "elements": norm_elements,
+    }
+    return json.dumps(sig_obj, sort_keys=True, separators=(",", ":"), default=str)
+
+
+_COMPACT_STRIP_TELEMETRY_KEYS: frozenset[str] = frozenset(
+    {
+        "elements_by_ref",
+        "capture_bounds",
+        "image_size",
+        "screenshot_path",
+        "before_fingerprint",
+        "after_fingerprint",
+        "view_fingerprint",
+        "state_diff",
+        "box_2d",
+        "bbox",
+        "physical_x",
+        "physical_y",
+        "cx",
+        "cy",
+        "x",
+        "y",
+        "visual_delta",
+        "latency_ms",
+    }
+)
+
+
+def _compact_snapshot_result_for_context(
+    result: dict[str, Any],
+    *,
+    max_elements: int = 35,
+) -> dict[str, Any]:
+    """Strip coordinate/geometry/URL bloat from a ``ui_snapshot`` payload for small contexts."""
+    compact: dict[str, Any] = {}
+    for key, val in result.items():
+        if key in {
+            "elements_by_ref",
+            "capture_bounds",
+            "image_size",
+            "screenshot_path",
+            "before_fingerprint",
+            "after_fingerprint",
+            "state_diff",
+        }:
+            continue
+        if key == "elements" and isinstance(val, list):
+            slim_elems: list[Any] = []
+            for el in val[:max_elements]:
+                if not isinstance(el, dict):
+                    slim_elems.append(el)
+                    continue
+                slim: dict[str, Any] = {}
+                for ek, max_len in (
+                    ("ref", 16),
+                    ("role", 32),
+                    ("name", 72),
+                    ("value", 80),
+                    ("placeholder", 64),
+                ):
+                    ev = el.get(ek)
+                    if ev is not None and ev != "":
+                        if ek == "placeholder" and ev == el.get("name"):
+                            continue
+                        slim[ek] = ev[:max_len] if isinstance(ev, str) and len(ev) > max_len else ev
+                for bk in ("checked", "selected", "expanded"):
+                    if isinstance(el.get(bk), bool):
+                        slim[bk] = el[bk]
+                if el.get("enabled") is False:
+                    slim["enabled"] = False
+                slim_elems.append(slim)
+            compact[key] = slim_elems
+            if len(val) > max_elements:
+                compact["elements_truncated"] = len(val) - max_elements
+        else:
+            compact[key] = val
+    return compact
+
+
+def _compact_tool_result_for_context(
+    result: dict[str, Any],
+    *,
+    tool_name: str,
+    is_error: bool,
+) -> dict[str, Any]:
+    """Trim verbose telemetry and oversized text payloads for small-context models."""
+    if tool_name == "ui_snapshot" and not is_error and result.get("ok") is True:
+        return _compact_snapshot_result_for_context(result)
+
+    compact: dict[str, Any] = {}
+    for key, val in result.items():
+        if key in _COMPACT_STRIP_TELEMETRY_KEYS:
+            continue
+        if key == "details" and isinstance(val, str):
+            compact[key] = val[:117] + "..." if len(val) > 120 else val
+        elif tool_name == "ui_batch" and key == "snapshot" and isinstance(val, dict):
+            compact[key] = _compact_snapshot_result_for_context(val)
+        elif (
+            key in {"text", "content", "output", "stdout", "stderr", "summary", "result"}
+            and isinstance(val, str)
+            and len(val) > 1200
+        ):
+            compact[key] = val[:1197] + "..."
+        else:
+            compact[key] = val
+    return compact
+
+
+_COMPACT_PRESERVE_EXACT_KEYS: tuple[str, ...] = (
+    "ok",
+    "status",
+    "goal_verified",
+    "view_changed",
+    "found",
+    "ref",
+    "matched_label",
+    "muted",
+    "volume",
+    "level",
+    "completed_steps",
+    "count",
+    "escalation_required",
+    "ui_state_unchanged_after_action",
+    "superseded",
+)
+_COMPACT_TRUNCATED_STR_KEYS: tuple[str, ...] = (
+    "error",
+    "abort_reason",
+    "url",
+    "app",
+    "window_title",
+    "path",
+    "file_path",
+    "saved_path",
+    "timer_id",
+    "reminder_id",
+)
+_COMPACT_DATA_STR_KEYS: tuple[str, ...] = ("text", "content", "result", "output", "summary")
+_COMPACT_DATA_LIST_KEYS: tuple[str, ...] = ("files", "matches", "results", "items")
+
+_PRIOR_STEPS_MARKER = "\n\n[Completed earlier steps]\n"
+
+
+def _compact_older_tool_result_content(raw_content: str) -> str:
+    """Compact an older completed tool response while preserving essential outcome fields."""
+    if len(raw_content) <= 100:
+        return raw_content
+    try:
+        data = json.loads(raw_content)
+    except Exception:
+        return raw_content[:160] + "..." if len(raw_content) > 163 else raw_content
+    if not isinstance(data, dict):
+        return raw_content[:160] + "..." if len(raw_content) > 163 else raw_content
+    if data.get("superseded") is True or data.get("status") == "superseded_snapshot":
+        return raw_content
+
+    compact: dict[str, Any] = {}
+    for key in _COMPACT_PRESERVE_EXACT_KEYS:
+        if key in data and data[key] is not None:
+            compact[key] = data[key]
+    for key in _COMPACT_TRUNCATED_STR_KEYS:
+        val = data.get(key)
+        if val is not None and val != "":
+            sval = str(val)
+            compact[key] = sval[:64] + "..." if len(sval) > 67 else sval
+    for key in _COMPACT_DATA_STR_KEYS:
+        val = data.get(key)
+        if isinstance(val, str) and val.strip():
+            compact[key] = val[:120] + "..." if len(val) > 123 else val
+    for key in _COMPACT_DATA_LIST_KEYS:
+        val = data.get(key)
+        if isinstance(val, list) and val:
+            trimmed: list[Any] = []
+            for item in val[:3]:
+                sitem = (
+                    json.dumps(item, separators=(",", ":"), default=str)
+                    if isinstance(item, (dict, list))
+                    else str(item)
+                )
+                trimmed.append(sitem[:55] + "..." if len(sitem) > 58 else sitem)
+            compact[key] = trimmed
+            if len(val) > 3:
+                compact[f"total_{key}"] = len(val)
+    serialized = json.dumps(compact, separators=(",", ":"), default=str)
+    return serialized if len(serialized) < len(raw_content) else raw_content
+
+
+def _summarize_folded_turn_group(
+    assistant_msg: Message,
+    tool_msgs: list[Message],
+) -> str:
+    """Format one completed (assistant tool_calls + tool responses) turn as a compact bullet."""
+    tool_by_id = {m.tool_call_id: m for m in tool_msgs if m.tool_call_id}
+    parts: list[str] = []
+    for idx, call in enumerate(assistant_msg.tool_calls or []):
+        tmsg = tool_by_id.get(call.id) or (tool_msgs[idx] if idx < len(tool_msgs) else None)
+        args = call.arguments or {}
+        brief_args: list[str] = []
+        for ak in (
+            "url",
+            "app_name",
+            "ref",
+            "control",
+            "action",
+            "value",
+            "level",
+            "path",
+            "target_description",
+        ):
+            av = args.get(ak)
+            if av is not None and av != "":
+                sav = str(av)
+                brief_args.append(f"{ak}={sav[:32]}")
+        arg_str = ", ".join(brief_args[:3])
+
+        outcome = "ok"
+        if tmsg is not None:
+            try:
+                tdata = json.loads(tmsg.content)
+            except Exception:
+                tdata = None
+            if isinstance(tdata, dict):
+                if tdata.get("ok") is False or tmsg.is_error:
+                    err = str(tdata.get("error") or "failed")[:50]
+                    outcome = f"err:{err}"
+                else:
+                    bits = ["ok"]
+                    if tdata.get("goal_verified") is True:
+                        bits.append("verified")
+                    elif tdata.get("view_changed") is False:
+                        bits.append("view_changed=false")
+                    for dk in ("text", "result", "path", "saved_path"):
+                        dv = tdata.get(dk)
+                        if isinstance(dv, str) and dv.strip():
+                            bits.append(f"{dk}={dv[:45]!r}")
+                            break
+                    for lk in ("matches", "files"):
+                        lv = tdata.get(lk)
+                        if isinstance(lv, list) and lv:
+                            bits.append(f"{lk}={lv[:2]}")
+                            break
+                    outcome = ",".join(bits)
+        parts.append(f"{call.name}({arg_str})->{outcome}")
+    return "- " + "; ".join(parts) if parts else "- step completed"
+
+
+def _compact_history_for_small_context(
+    messages: list[Message],
+    *,
+    keep_recent_tools: int = 2,
+    keep_recent_turns: int = 4,
+    max_history_chars: int = 3400,
+) -> None:
+    """Trim older tool outputs and fold oldest completed turns for small-context models.
+
+    Preserves the initial user goal, any mid-flight steering messages, all tool outputs
+    from the latest assistant turn, the latest live ``ui_snapshot`` (so grounded refs
+    stay usable), and strict ``assistant`` -> ``tool`` turn pairing with matching
+    ``tool_call_id``s.
+    """
+    tool_indices = [i for i, m in enumerate(messages) if m.role == "tool"]
+    if not tool_indices:
+        return
+
+    latest_live_snapshot_idx: int | None = None
+    for idx in reversed(tool_indices):
+        msg = messages[idx]
+        if (
+            msg.tool_name == "ui_snapshot"
+            and not msg.is_error
+            and not msg.artifact_expired
+            and '"superseded":true' not in msg.content
+            and '"superseded": true' not in msg.content
+            and '"superseded_snapshot"' not in msg.content
+        ):
+            latest_live_snapshot_idx = idx
+            break
+
+    turn_spans: list[tuple[int, int]] = []
+    pos = 1
+    while pos < len(messages):
+        m = messages[pos]
+        if m.role == "assistant" and m.tool_calls:
+            end = pos + 1
+            while end < len(messages) and messages[end].role == "tool":
+                end += 1
+            if end > pos + 1:
+                turn_spans.append((pos, end))
+            pos = end
+        else:
+            pos += 1
+
+    # 1. Compact individual older tool results outside the most recent tool window,
+    #    always protecting every tool output from the latest assistant turn so parallel
+    #    tool-call results are never truncated before the model sees them.
+    protected: set[int] = set(tool_indices[-keep_recent_tools:])
+    if turn_spans:
+        last_start, last_end = turn_spans[-1]
+        for idx in range(last_start + 1, last_end):
+            protected.add(idx)
+    if latest_live_snapshot_idx is not None:
+        protected.add(latest_live_snapshot_idx)
+
+    if len(tool_indices) > len(protected):
+        for idx in tool_indices:
+            if idx in protected:
+                continue
+            msg = messages[idx]
+            compacted = _compact_older_tool_result_content(msg.content)
+            if compacted != msg.content:
+                messages[idx] = msg.model_copy(update={"content": compacted})
+
+        cutoff = min(protected)
+        for idx in range(cutoff):
+            msg = messages[idx]
+            if msg.role == "assistant" and msg.tool_calls and msg.content:
+                messages[idx] = msg.model_copy(update={"content": ""})
+
+    # 2. Fold oldest completed (assistant tool_calls + tool...) turn groups once the
+    #    conversation exceeds target_keep turns, skipping over steering user messages
+    #    and the latest live snapshot turn without halting subsequent folding.
+    if not messages or messages[0].role != "user":
+        return
+
+    total_chars = sum(len(m.content or "") for m in messages)
+    target_keep = keep_recent_turns
+    if total_chars > max_history_chars and len(turn_spans) > 2:
+        target_keep = min(target_keep, 2)
+
+    if len(turn_spans) <= target_keep:
+        return
+
+    candidate_spans = turn_spans[:-target_keep]
+    folded_lines: list[str] = []
+    spans_to_delete: list[tuple[int, int]] = []
+    for start, end in candidate_spans:
+        if latest_live_snapshot_idx is not None and start <= latest_live_snapshot_idx < end:
+            continue
+        folded_lines.append(
+            _summarize_folded_turn_group(messages[start], messages[start + 1 : end])
+        )
+        spans_to_delete.append((start, end))
+
+    if folded_lines:
+        base_user = messages[0].content
+        if _PRIOR_STEPS_MARKER in base_user:
+            new_user_content = base_user + "\n" + "\n".join(folded_lines)
+        else:
+            new_user_content = base_user + _PRIOR_STEPS_MARKER + "\n".join(folded_lines)
+        messages[0] = messages[0].model_copy(update={"content": new_user_content})
+        for start, end in reversed(spans_to_delete):
+            del messages[start:end]
 
 
 def _is_noop_result(tool_name: str, arguments: dict[str, Any], result: dict[str, Any]) -> bool:
@@ -484,6 +1108,7 @@ class TaskPlanner:
         self._registry = registry
         self._mcp_host = mcp_host
         self._provider = provider
+        self._explicit_model = model
         self._model = resolve_planner_model(model)
         self._on_progress = on_progress
         self._on_cancel_inflight = on_cancel_inflight
@@ -539,10 +1164,14 @@ class TaskPlanner:
     def _resolve_provider(self) -> LLMProvider:
         if self._provider is not None:
             return self._provider
-        from clea.providers.gemini import GeminiProvider
-
-        self._provider = GeminiProvider(model=self._model)
+        self._provider = build_planner_provider(model=self._explicit_model)
         return self._provider
+
+    def _uses_compact_tool_routing(self) -> bool:
+        if self._provider is not None:
+            return bool(getattr(self._provider, "compact_tool_schemas", False))
+        cfg = load_planner_config(model=self._explicit_model)
+        return cfg.provider == "openai_compat" and is_localhost_url(cfg.base_url or "")
 
     def build_tool_definitions(self, goal: str) -> list[ToolDefinition]:
         """Build the grounded tool list for ``goal``: <= 12 MCP tools + grounded OS tools."""
@@ -562,8 +1191,15 @@ class TaskPlanner:
                     seen.add(td.name)
 
         # Tier 1..3b: Grounded desktop/browser/local tools from ToolRegistry (cached)
-        for defn in self._get_sanitized_registry_tools():
-            if defn.name not in seen:
+        sanitized_tools = self._get_sanitized_registry_tools()
+        sanitized_by_name = {d.name: d for d in sanitized_tools}
+        selected_local = _select_registry_allowlist_for_goal(
+            goal,
+            sanitized_by_name,
+            compact_routing=self._uses_compact_tool_routing(),
+        )
+        for defn in sanitized_tools:
+            if defn.name in selected_local and defn.name not in seen:
                 tools.append(defn)
                 seen.add(defn.name)
 
@@ -692,16 +1328,29 @@ class TaskPlanner:
         goal_text = running.goal
         step_budget = running.max_steps
         provider = self._resolve_provider()
+        compact_context = self._uses_compact_tool_routing()
+        system_prompt = (
+            _COMPACT_PLANNER_SYSTEM_PROMPT if compact_context else _PLANNER_SYSTEM_PROMPT
+        )
 
         messages: list[Message] = [Message(role="user", content=goal_text)]
         combined_goal_for_routing = goal_text
         tools = self.build_tool_definitions(combined_goal_for_routing)
 
         consecutive_noops = 0
+        consecutive_snapshots = 0
+        last_snapshot_key: str | None = None
+        last_snapshot_app: str | None = None
+        last_snapshot_include_ocr: bool | None = None
+        last_snapshot_state_sig: str | None = None
+        pending_ui_action: tuple[str, str, str, bool] | None = None
+        unchanged_action_cycle_counts: dict[tuple[str, str, str], int] = {}
+        consecutive_unchanged_cycles = 0
         noop_target_counts: dict[tuple[str, str], int] = {}
         readonly_failure_counts: dict[tuple[str, str], int] = {}
-        last_snapshot_sig: tuple[Any, ...] | None = None
+        last_snapshot_progress_sig: tuple[Any, ...] | None = None
         consecutive_identical_snapshots = 0
+        soft_blocked_snapshot_warned = False
         any_tool_called = False
         any_mutating_called = False
         last_mutating_verified = False
@@ -744,13 +1393,6 @@ class TaskPlanner:
 
             _drain_steering()
 
-            if _hop > 0:
-                compact_superseded_ui_artifacts(
-                    messages,
-                    keep_latest_snapshots=1,
-                    keep_latest_images=1,
-                )
-
             text_parts: list[str] = []
             tool_calls: list[ToolCall] = []
             thought_sig: str | None = None
@@ -759,7 +1401,7 @@ class TaskPlanner:
                 async for chunk in provider.stream_turn(
                     messages=messages,
                     tools=tools,
-                    system_prompt=_PLANNER_SYSTEM_PROMPT,
+                    system_prompt=system_prompt,
                 ):
                     if running.cancel_event.is_set():
                         return await self._finish_cancelled(running)
@@ -918,7 +1560,10 @@ class TaskPlanner:
                             pair_key = (cand.name, cand_key)
                             in_run = seen_keys_in_run.get(pair_key, 0)
                             if (
-                                self._is_parallel_safe_call(cand.name, cand_args, is_mcp=cand_mcp)
+                                "_argument_parse_error" not in cand_args
+                                and self._is_parallel_safe_call(
+                                    cand.name, cand_args, is_mcp=cand_mcp
+                                )
                                 and _validate_grounded_tool_call(cand.name, cand_args) is None
                                 and (noop_target_counts.get(pair_key, 0) + in_run)
                                 < self._max_consecutive_noops
@@ -959,8 +1604,26 @@ class TaskPlanner:
                 target_key = _target_fingerprint(call.name, call_args)
                 is_mcp = self._mcp_host is not None and self._mcp_host.is_mcp_tool(call.name)
 
-                # Guard 1: Strictly block ungrounded raw coordinate clicks
-                rejection = _validate_grounded_tool_call(call.name, call_args)
+                # Guard 0: Reject malformed tool-call JSON arguments before invoking handler
+                rejection: dict[str, Any] | None = None
+                soft_blocked_snapshot = False
+                if "_argument_parse_error" in call_args:
+                    rejection = {
+                        "ok": False,
+                        "error": "malformed_tool_call_arguments",
+                        "details": str(
+                            call_args.get("_argument_parse_error") or "Invalid JSON arguments"
+                        ),
+                        "goal_verified": False,
+                        "verification_scope": "dispatch_only",
+                        "hint": (
+                            f"Tool call '{call.name}' contained invalid JSON arguments. "
+                            "Retry with strictly valid JSON matching the tool's parameter schema."
+                        ),
+                    }
+                else:
+                    # Guard 1: Strictly block ungrounded raw coordinate clicks
+                    rejection = _validate_grounded_tool_call(call.name, call_args)
                 if rejection is not None:
                     result_dict = rejection
                     is_error = True
@@ -1018,15 +1681,18 @@ class TaskPlanner:
                     tier = "mcp" if is_mcp else "os_direct"
                 elif (
                     call.name == "ui_snapshot"
+                    and not soft_blocked_snapshot_warned
                     and consecutive_identical_snapshots >= self._max_consecutive_noops
-                    and last_snapshot_sig is not None
-                    and last_snapshot_sig[:3]
+                    and last_snapshot_progress_sig is not None
+                    and last_snapshot_progress_sig[:3]
                     == (
                         str(call_args.get("app_name") or "").strip().lower(),
                         bool(call_args.get("include_ocr")),
                         bool(call_args.get("interactive_only")),
                     )
                 ):
+                    soft_blocked_snapshot = True
+                    soft_blocked_snapshot_warned = True
                     result_dict = {
                         "ok": False,
                         "status": "blocked_repeated_snapshot",
@@ -1058,6 +1724,14 @@ class TaskPlanner:
                     _record_tier(tier)
 
                 # Determine verification and no-op / escalation status
+                readonly_subaction = (
+                    call.name == "system_control"
+                    and str(call_args.get("action") or "").strip().lower() == "get"
+                ) or (
+                    call.name == "manage_window"
+                    and str(call_args.get("action") or "").strip().lower()
+                    in {"list", "inspect_layout", "layout"}
+                )
                 mcp_tool_info = (
                     self._mcp_host.get_tool(call.name)
                     if (is_mcp and self._mcp_host is not None)
@@ -1066,7 +1740,7 @@ class TaskPlanner:
                 is_readonly_mcp = (
                     mcp_tool_info is not None and mcp_tool_info.risk_tier == "read_only"
                 )
-                is_mutating = (
+                is_mutating = not readonly_subaction and (
                     (is_mcp and not is_readonly_mcp)
                     or (call.name in _MUTATING_DESKTOP_TOOLS)
                     or (
@@ -1129,7 +1803,7 @@ class TaskPlanner:
                         and result_dict.get("found") is not False
                         and not result_dict.get("is_error")
                     )
-                    if not last_readonly_ok:
+                    if not last_readonly_ok and not soft_blocked_snapshot:
                         ro_fail_count = readonly_failure_counts.get((call.name, target_key), 0) + 1
                         readonly_failure_counts[(call.name, target_key)] = ro_fail_count
                         if ro_fail_count >= 2 and "anti_loop_hint" not in result_dict:
@@ -1138,19 +1812,122 @@ class TaskPlanner:
                                 f"Read-only tool '{call.name}' failed {ro_fail_count} times for "
                                 "this target. Pivot strategy immediately."
                             )
-                    else:
+                    elif last_readonly_ok:
                         readonly_failure_counts.pop((call.name, target_key), None)
 
+                # Track back-to-back identical ui_snapshot calls with no intervening action
+                # AND unchanged ui_snapshot cycles after a UI-mutating action.
+                repeated_snapshot_noop = False
+                unchanged_cycle_noop = False
+                unchanged_cycle_abort = False
+                if call.name == "ui_snapshot" and not is_error and result_dict.get("ok") is True:
+                    snap_state_sig = _snapshot_state_signature(result_dict)
+                    snap_app = (
+                        str(
+                            call_args.get("app_name")
+                            or result_dict.get("app")
+                            or result_dict.get("process_name")
+                            or ""
+                        )
+                        .strip()
+                        .lower()
+                    )
+                    raw_inc_ocr = call_args.get("include_ocr")
+                    snap_inc_ocr = (
+                        bool(raw_inc_ocr)
+                        if isinstance(raw_inc_ocr, bool)
+                        else (int(result_dict.get("ocr_element_count") or 0) > 0)
+                    )
+                    # Allow a single back-to-back retry ONLY when upgrading include_ocr
+                    # from False -> True actually yields a different snapshot state.
+                    upgraded_ocr_changed = (
+                        last_snapshot_include_ocr is False
+                        and snap_inc_ocr is True
+                        and last_snapshot_state_sig is not None
+                        and snap_state_sig != last_snapshot_state_sig
+                    )
+                    if consecutive_snapshots >= 1 and (
+                        last_snapshot_key == target_key
+                        or (
+                            (
+                                last_snapshot_state_sig == snap_state_sig
+                                or last_snapshot_app == snap_app
+                            )
+                            and not upgraded_ocr_changed
+                        )
+                    ):
+                        consecutive_snapshots += 1
+                    else:
+                        consecutive_snapshots = 1
+                    last_snapshot_key = target_key
+                    last_snapshot_app = snap_app
+                    last_snapshot_include_ocr = snap_inc_ocr
+                    if consecutive_snapshots >= 2:
+                        repeated_snapshot_noop = True
+                        result_dict = dict(result_dict)
+                        result_dict["escalation_required"] = "locate_visual_target"
+                        result_dict["hint"] = (
+                            "Repeated ui_snapshot with no intervening UI action returned the "
+                            "same window. Do NOT call ui_snapshot again—if your target is an "
+                            "icon-only or unlabeled control missing from elements, call "
+                            "locate_visual_target(target_description, action='click') now, "
+                            "or act on an existing grounded ref."
+                        )
+
+                    if pending_ui_action is not None:
+                        act_name, act_target, pre_sig, act_was_noop = pending_ui_action
+                        pending_ui_action = None
+                        if snap_state_sig == pre_sig:
+                            cycle_key = (act_name, act_target, snap_state_sig)
+                            unchanged_action_cycle_counts[cycle_key] = (
+                                unchanged_action_cycle_counts.get(cycle_key, 0) + 1
+                            )
+                            consecutive_unchanged_cycles += 1
+                            cycle_count = unchanged_action_cycle_counts[cycle_key]
+                            if not act_was_noop:
+                                noop_target_counts[(act_name, act_target)] = (
+                                    noop_target_counts.get((act_name, act_target), 0) + 1
+                                )
+                            result_dict = dict(result_dict)
+                            result_dict["ui_state_unchanged_after_action"] = True
+                            result_dict["escalation_required"] = "locate_visual_target"
+                            result_dict["hint"] = (
+                                f"UI state is unchanged after {act_name}({act_target}). "
+                                f"Do NOT repeat {act_name}({act_target})—escalate immediately to "
+                                "locate_visual_target(target_description, action='click') or "
+                                "try a different grounded control."
+                            )
+                            last_noop_hint = (
+                                f"{act_name}({act_target}) followed by unchanged ui_snapshot"
+                            )
+                            if (
+                                cycle_count >= self._max_consecutive_noops
+                                or consecutive_unchanged_cycles > self._max_consecutive_noops
+                            ):
+                                unchanged_cycle_abort = True
+                            elif not act_was_noop:
+                                unchanged_cycle_noop = True
+                        else:
+                            consecutive_unchanged_cycles = 0
+
+                    last_snapshot_state_sig = snap_state_sig
+                elif not soft_blocked_snapshot:
+                    consecutive_snapshots = 0
+                    last_snapshot_key = None
+                    last_snapshot_app = None
+                    last_snapshot_include_ocr = None
+
                 # Track consecutive identical no-progress ui_snapshot spins
-                if call.name == "ui_snapshot" and result_dict.get("status") != (
-                    "blocked_repeated_snapshot"
-                ):
-                    snap_sig = (
+                if call.name == "ui_snapshot" and not soft_blocked_snapshot:
+                    snap_progress_sig = (
                         snapshot_progress_signature(call_args, result_dict)
                         if not is_error
                         else None
                     )
-                    if snap_sig is not None and snap_sig == last_snapshot_sig:
+                    if (
+                        snap_progress_sig is not None
+                        and snap_progress_sig == last_snapshot_progress_sig
+                    ):
                         consecutive_identical_snapshots += 1
                         if (
                             consecutive_identical_snapshots >= 2
@@ -1166,28 +1943,107 @@ class TaskPlanner:
                                 "(b#/e#/o#), escalate to locate_visual_target, navigate via "
                                 "open_url, or report the blocker."
                             )
-                    elif snap_sig is not None:
-                        last_snapshot_sig = snap_sig
+                    elif snap_progress_sig is not None:
+                        last_snapshot_progress_sig = snap_progress_sig
                         consecutive_identical_snapshots = 1
+                        soft_blocked_snapshot_warned = False
                     else:
-                        last_snapshot_sig = None
+                        last_snapshot_progress_sig = None
                         consecutive_identical_snapshots = 0
+                        soft_blocked_snapshot_warned = False
                 elif is_mutating or call.name == "locate_visual_target":
-                    last_snapshot_sig = None
+                    last_snapshot_progress_sig = None
                     consecutive_identical_snapshots = 0
+                    soft_blocked_snapshot_warned = False
 
-                step_is_noop = rejection is not None or (
-                    is_mutating and _is_noop_result(call.name, call_args, result_dict)
+                tool_failed = (
+                    is_error
+                    or result_dict.get("ok") is False
+                    or (call.name == "locate_visual_target" and result_dict.get("found") is False)
                 )
+                is_repeated_unchanged_action = (
+                    last_snapshot_state_sig is not None
+                    and unchanged_action_cycle_counts.get(
+                        (call.name, target_key, last_snapshot_state_sig), 0
+                    )
+                    > 0
+                )
+                repeated_unchanged_without_change = (
+                    is_repeated_unchanged_action and result_dict.get("view_changed") is not True
+                )
+                step_is_noop = (
+                    rejection is not None
+                    or tool_failed
+                    or repeated_snapshot_noop
+                    or unchanged_cycle_noop
+                    or unchanged_cycle_abort
+                    or repeated_unchanged_without_change
+                    or (is_mutating and _is_noop_result(call.name, call_args, result_dict))
+                )
+
+                # Record UI-mutating actions so the next ui_snapshot can detect unchanged cycles.
+                # Note: if locate_visual_target(action='click') already verified a view change,
+                # sparse OCR snapshots may still list identical static text labels, so do not
+                # flag a follow-up ui_snapshot as an unchanged-action loop.
+                is_ui_state_mutating = (
+                    call.name in _UI_STATE_MUTATING_TOOLS
+                    and not (
+                        call.name == "gui_action"
+                        and str(call_args.get("action") or "").strip().lower() == "wait"
+                    )
+                ) or (
+                    call.name == "locate_visual_target"
+                    and str(call_args.get("action") or "locate").strip().lower() != "locate"
+                    and not (
+                        result_dict.get("view_changed") is True
+                        and result_dict.get("goal_verified") is True
+                    )
+                )
+                if (
+                    is_ui_state_mutating
+                    and rejection is None
+                    and last_snapshot_state_sig is not None
+                ):
+                    pending_ui_action = (
+                        call.name,
+                        target_key,
+                        last_snapshot_state_sig,
+                        step_is_noop,
+                    )
+                elif (
+                    call.name
+                    in {"open_url", "open_or_focus_app", "manage_window", "locate_visual_target"}
+                    and not step_is_noop
+                ):
+                    pending_ui_action = None
+                    consecutive_unchanged_cycles = 0
 
                 if step_is_noop:
                     consecutive_noops += 1
-                    noop_target_counts[(call.name, target_key)] = (
-                        noop_target_counts.get((call.name, target_key), 0) + 1
-                    )
+                    if not unchanged_cycle_noop and not unchanged_cycle_abort:
+                        noop_target_counts[(call.name, target_key)] = (
+                            noop_target_counts.get((call.name, target_key), 0) + 1
+                        )
+                    if (
+                        call.name == "open_or_focus_app"
+                        and tool_failed
+                        and "hint" not in result_dict
+                    ):
+                        result_dict = dict(result_dict)
+                        result_dict["hint"] = (
+                            "Target app could not be opened or is not installed. Do NOT retry "
+                            "open_or_focus_app or call ui_snapshot/system_control; only fall "
+                            "back to open_url if the target is a web service with a URL, "
+                            "otherwise stop now and report honestly."
+                        )
                     last_noop_hint = str(
                         result_dict.get("error")
                         or result_dict.get("abort_reason")
+                        or (
+                            last_noop_hint
+                            if (unchanged_cycle_noop or unchanged_cycle_abort)
+                            else None
+                        )
                         or result_dict.get("hint")
                         or f"{call.name}({target_key}) produced no observed change"
                     )
@@ -1216,9 +2072,18 @@ class TaskPlanner:
                         )
 
                     # Hard anti-loop break after >= max_consecutive_noops
-                    if consecutive_noops >= self._max_consecutive_noops and (
-                        noop_target_counts[(call.name, target_key)] >= self._max_consecutive_noops
-                        or consecutive_noops > self._max_consecutive_noops
+                    # (skip once on Turn 3 soft-block so the model gets the blocked warning;
+                    # Turn 4 then trips Guard 2 / hard-abort if ignored).
+                    if not soft_blocked_snapshot and (
+                        unchanged_cycle_abort
+                        or (
+                            consecutive_noops >= self._max_consecutive_noops
+                            and (
+                                noop_target_counts.get((call.name, target_key), 0)
+                                >= self._max_consecutive_noops
+                                or consecutive_noops > self._max_consecutive_noops
+                            )
+                        )
                     ):
                         abort_summary = (
                             f"Stopped after {consecutive_noops} consecutive no-op steps "
@@ -1249,7 +2114,10 @@ class TaskPlanner:
                         )
                         return res
                 else:
-                    consecutive_noops = 0
+                    # Read-only ui_snapshot (and repeated actions on an unchanged snapshot)
+                    # MUST NOT reset consecutive_noops, preventing ui_act <-> ui_snapshot loops.
+                    if call.name != "ui_snapshot" and not is_repeated_unchanged_action:
+                        consecutive_noops = 0
 
                 await self._emit_progress(
                     TaskProgressData(
@@ -1266,18 +2134,77 @@ class TaskPlanner:
                     )
                 )
 
+                serialized_result = (
+                    _compact_tool_result_for_context(
+                        result_dict,
+                        tool_name=call.name,
+                        is_error=is_error,
+                    )
+                    if compact_context
+                    else result_dict
+                )
+                tool_content = (
+                    json.dumps(serialized_result, separators=(",", ":"), default=str)
+                    if compact_context
+                    else json.dumps(serialized_result, default=str)
+                )
                 messages.append(
                     Message(
                         role="tool",
-                        content=json.dumps(result_dict, default=str),
+                        content=tool_content,
                         tool_call_id=call.id,
                         tool_name=call.name,
                         is_error=is_error,
                     )
                 )
 
+                # Unified snapshot superseding (immediately after appending a successful
+                # ui_snapshot, before small-context history compaction can strip elements).
+                if call.name == "ui_snapshot" and not is_error and result_dict.get("ok") is True:
+                    if compact_context:
+                        superseded_content = (
+                            '{"ok":true,"superseded":true,"status":"superseded_snapshot"}'
+                        )
+                        for idx in range(len(messages) - 1):
+                            prev_msg = messages[idx]
+                            if (
+                                prev_msg.role == "tool"
+                                and prev_msg.tool_name == "ui_snapshot"
+                                and not prev_msg.is_error
+                                and not prev_msg.artifact_expired
+                            ):
+                                try:
+                                    prev_parsed = json.loads(prev_msg.content or "")
+                                except Exception:
+                                    prev_parsed = None
+                                if isinstance(prev_parsed, dict) and (
+                                    prev_parsed.get("ok") is False or prev_parsed.get("is_error")
+                                ):
+                                    continue
+                                messages[idx] = prev_msg.model_copy(
+                                    update={
+                                        "content": superseded_content,
+                                        "artifact_expired": True,
+                                    }
+                                )
+                        compact_superseded_ui_artifacts(
+                            messages,
+                            keep_latest_snapshots=1,
+                            keep_latest_images=1,
+                        )
+                    else:
+                        compact_superseded_ui_artifacts(
+                            messages,
+                            keep_latest_snapshots=1,
+                            keep_latest_images=1,
+                            min_snapshot_chars=0,
+                        )
+
                 if running.cancel_event.is_set():
                     return await self._finish_cancelled(running)
+
+            if compact_context:
+                _compact_history_for_small_context(messages)
 
             # Drain any steering strictly AFTER all tool responses in this turn are appended
             # so tool_call / tool_response turn ordering stays valid for Gemini API.

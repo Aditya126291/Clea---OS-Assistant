@@ -934,9 +934,9 @@ class AgentLoop:
             return is_custom_protocol_uri(raw_url)
         if norm in {"gui_action", "os.gui_action"}:
             action = str(args.get("action") or "").strip().lower()
-            if action in {"type_text", "scroll", "move", "drag"}:
+            if action in {"type_text", "scroll", "move", "drag", "wait"}:
                 return False
-            if action == "press_key":
+            if action == "press_keys":
                 key = str(args.get("key") or args.get("keys") or "").strip().lower()
                 return any(
                     tok in key

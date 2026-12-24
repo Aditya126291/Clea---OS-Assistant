@@ -1802,6 +1802,7 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
             void get().newSession();
           }
         }
+        void get().loadConversations({ trailing: true });
         break;
       }
       case "ui.navigate": {

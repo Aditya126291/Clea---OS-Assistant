@@ -35,6 +35,28 @@ def _sandbox_clea_environment(
     monkeypatch.delenv("CLEA_VAD_SILENCE_DURATION_MS", raising=False)
     monkeypatch.delenv("CLEA_MODEL", raising=False)
     monkeypatch.delenv("CLEA_VISION_GROUND_MODEL", raising=False)
+    for _planner_var in (
+        "CLEA_PLANNER_PROVIDER",
+        "CLEA_PLANNER_BASE_URL",
+        "CLEA_PLANNER_API_KEY",
+        "CLEA_PLANNER_MODEL",
+        "CLEA_PLANNER_REASONING_EFFORT",
+        "CLEA_PLANNER_TIMEOUT_S",
+        "CLEA_PLANNER_TEMPERATURE",
+        "CLEA_CONSOLIDATION_USE_PLANNER",
+        "CLEA_CONSOLIDATION_PROVIDER",
+        "CLEA_CONSOLIDATION_BASE_URL",
+        "CLEA_CONSOLIDATION_API_KEY",
+        "CLEA_CONSOLIDATION_MODEL",
+        "CLEA_CONSOLIDATION_REASONING_EFFORT",
+        "CLEA_CONSOLIDATION_TIMEOUT_S",
+        "CLEA_CONSOLIDATION_TIMEOUT_SECONDS",
+        "CLEA_CONSOLIDATION_TEMPERATURE",
+        "CLEA_GEMINI_FIRST_EVENT_TIMEOUT_S",
+        "CLEA_FIRST_EVENT_TIMEOUT",
+        "CLEA_STREAM_EVENT_TIMEOUT",
+    ):
+        monkeypatch.delenv(_planner_var, raising=False)
     # Never auto-attach to the user's live Chrome during pytest runs.
     monkeypatch.setenv("CLEA_CDP_DISABLE_AUTO_DISCOVERY", "1")
     monkeypatch.delenv("CLEA_CDP_WS_URL", raising=False)

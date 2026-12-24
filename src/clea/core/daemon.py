@@ -28,6 +28,11 @@ from websockets.datastructures import Headers
 from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Request, Response
 
+from clea.config import (
+    build_planner_provider,
+    load_planner_config,
+    resolve_consolidation_provider,
+)
 from clea.core import auth
 from clea.core.agent import AgentLoop
 from clea.core.protocol import (
@@ -94,7 +99,7 @@ from clea.core.protocol import (
     parse_frame,
 )
 from clea.core.sessions import Session, SessionManager
-from clea.core.task_planner import TaskPlanner, resolve_planner_model
+from clea.core.task_planner import TaskPlanner
 from clea.mcp.host import McpClientHost
 from clea.memory.consolidation import ConsolidationManager
 from clea.memory.database import is_synthetic_episodic_session, normalize_fact_category
@@ -104,6 +109,7 @@ from clea.memory.three_tier import build_extractive_session_summary
 from clea.memory.working import WorkingMemoryManager
 from clea.providers.base import LLMProvider, Message, ToolCall
 from clea.providers.gemini import GeminiProvider
+from clea.providers.openai_compat import OpenAICompatProvider
 from clea.tools import (
     ActionVerifier,
     ArtifactStore,
@@ -355,6 +361,7 @@ class CleaDaemon:
         mcp_config_path: Path | None = None,
         task_planner: TaskPlanner | None = None,
         planner_provider: LLMProvider | None = None,
+        consolidation_provider: LLMProvider | None = None,
     ) -> None:
         self.host = _validate_localhost(host)
         self.port = port
@@ -398,9 +405,25 @@ class CleaDaemon:
             )
         except ValueError:
             consolidation_timeout = 60.0
+        resolved_planner_provider: LLMProvider | None = planner_provider
+        if resolved_planner_provider is None:
+            planner_cfg = load_planner_config()
+            if planner_cfg.provider == "openai_compat":
+                resolved_planner_provider = build_planner_provider()
+            elif type(self.agent.provider) is not GeminiProvider:
+                # Reuse injected/mocked provider or subclass in tests/custom deployments
+                resolved_planner_provider = self.agent.provider
+            else:
+                agent_model = getattr(self.agent.provider, "model", None)
+                if agent_model is None or planner_cfg.model == agent_model:
+                    resolved_planner_provider = self.agent.provider
+        resolved_consolidation_provider = consolidation_provider or resolve_consolidation_provider(
+            default_provider=agent.provider,
+            planner_provider=resolved_planner_provider,
+        )
         self.consolidation = ConsolidationManager(
             memory=agent.memory,
-            provider=agent.provider,
+            provider=resolved_consolidation_provider,
             min_user_turns=min_turns,
             llm_timeout_seconds=consolidation_timeout,
         )
@@ -504,16 +527,6 @@ class CleaDaemon:
             data_dir=data_base_dir,
             audit_logger=self.agent.registry._audit,
         )
-        resolved_planner_provider: LLMProvider | None = planner_provider
-        if resolved_planner_provider is None:
-            if type(self.agent.provider) is not GeminiProvider:
-                # Reuse injected/mocked provider or subclass in tests/custom deployments
-                resolved_planner_provider = self.agent.provider
-            else:
-                planner_model = resolve_planner_model()
-                agent_model = getattr(self.agent.provider, "model", None)
-                if agent_model is None or planner_model == agent_model:
-                    resolved_planner_provider = self.agent.provider
         self.task_planner: TaskPlanner = task_planner or TaskPlanner(
             registry=self.agent.registry,
             mcp_host=self.mcp_host,
@@ -1862,10 +1875,13 @@ class CleaDaemon:
             )
         elif method == "memory.get":
             memory = self.agent.memory
-            long_term, days = await asyncio.to_thread(
-                lambda: (memory.read_long_term(), memory.list_days())
+            long_term, days, (last_cons, failed_cons) = await asyncio.to_thread(
+                lambda: (
+                    memory.read_long_term(),
+                    memory.list_days(),
+                    self.consolidation.get_status(),
+                )
             )
-            last_cons, failed_cons = self.consolidation.get_status()
             await self._respond(
                 ws,
                 req,
@@ -1907,7 +1923,7 @@ class CleaDaemon:
                 )
                 for sec_name, entries in sections_dict.items()
             ]
-            last_cons, failed_cons = self.consolidation.get_status()
+            last_cons, failed_cons = await asyncio.to_thread(self.consolidation.get_status)
             await self._respond(
                 ws,
                 req,
@@ -1932,7 +1948,7 @@ class CleaDaemon:
             ]
             await self._respond(ws, req, METHOD_RESULTS[method](entries=archive_items, raw=raw))
         elif method == "memory.status":
-            det = self.consolidation.get_detailed_status()
+            det = await asyncio.to_thread(self.consolidation.get_detailed_status)
             pending = [
                 ConsolidationSessionStatus(
                     session_id=p["session_id"],
@@ -6036,6 +6052,7 @@ def build_daemon(
     mcp_config_path: Path | None = None,
     task_planner: TaskPlanner | None = None,
     planner_provider: LLMProvider | None = None,
+    consolidation_provider: LLMProvider | None = None,
 ) -> CleaDaemon:
     """Assemble a CleaDaemon wired with default memory, tools, and Gemini provider."""
     resolved_memory = memory or MemoryStore()
@@ -6086,10 +6103,26 @@ def build_daemon(
             verifier=action_verifier,
         )
     resolved_provider = provider or GeminiProvider()
-    working_memory = WorkingMemoryManager(provider=resolved_provider)
+    resolved_planner_provider = planner_provider
+    if resolved_planner_provider is None and load_planner_config().provider == "openai_compat":
+        resolved_planner_provider = build_planner_provider()
+    resolved_consolidation_provider = consolidation_provider or resolve_consolidation_provider(
+        default_provider=resolved_provider,
+        planner_provider=resolved_planner_provider,
+    )
+    mem_llm_timeout_s = (
+        resolved_consolidation_provider.timeout_s
+        if isinstance(resolved_consolidation_provider, OpenAICompatProvider)
+        else None
+    )
+    working_memory = WorkingMemoryManager(
+        provider=resolved_consolidation_provider,
+        llm_timeout_seconds=max(15.0, mem_llm_timeout_s) if mem_llm_timeout_s is not None else 15.0,
+    )
     fact_reconciler = FactBankReconciler(
         db=resolved_memory.memory_db,
-        provider=resolved_provider,
+        provider=resolved_consolidation_provider,
+        llm_timeout_seconds=max(20.0, mem_llm_timeout_s) if mem_llm_timeout_s is not None else 20.0,
     )
     agent = AgentLoop(
         provider=resolved_provider,
@@ -6118,7 +6151,8 @@ def build_daemon(
         mcp_host=mcp_host,
         mcp_config_path=mcp_config_path,
         task_planner=task_planner,
-        planner_provider=planner_provider,
+        planner_provider=resolved_planner_provider,
+        consolidation_provider=resolved_consolidation_provider,
     )
 
 

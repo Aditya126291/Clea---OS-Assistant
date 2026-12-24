@@ -7,12 +7,14 @@ import base64
 import json
 import logging
 import os
+import random
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from datetime import datetime
 from typing import Any
 
 from google import genai
+from google.genai import types as genai_types
 
 from clea.providers.base import LLMProvider, Message, StreamChunk, TokenUsage, ToolCall
 from clea.tools.registry import ToolDefinition
@@ -141,8 +143,68 @@ def _merge_token_usage(acc: TokenUsage | None, hop: TokenUsage) -> TokenUsage:
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_FIRST_EVENT_TIMEOUT = 10.0
+DEFAULT_FIRST_EVENT_TIMEOUT = 20.0
 DEFAULT_STREAM_EVENT_TIMEOUT = 25.0
+DEFAULT_MAX_RETRIES = 3
+DEFAULT_RETRY_BACKOFF_SCHEDULE_S: tuple[float, ...] = (0.6, 1.5, 3.0)
+_RETRYABLE_HTTP_STATUS_CODES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504})
+
+
+def _extract_error_status_code(exc: BaseException) -> int | None:
+    """Extract an upstream HTTP status code from google-genai or httpx exceptions."""
+    for attr in ("code", "status_code"):
+        val = getattr(exc, attr, None)
+        if isinstance(val, int) and 100 <= val <= 599:
+            return val
+    resp = getattr(exc, "response", None)
+    if resp is not None:
+        val = getattr(resp, "status_code", None)
+        if isinstance(val, int) and 100 <= val <= 599:
+            return val
+    return None
+
+
+def _is_retryable_gemini_error(exc: BaseException) -> bool:
+    """Return True when a Gemini first-event error is transient and safe to retry."""
+    status_code = _extract_error_status_code(exc)
+    if status_code is not None:
+        return status_code in _RETRYABLE_HTTP_STATUS_CODES
+    if isinstance(exc, TimeoutError | asyncio.TimeoutError | ConnectionError | OSError):
+        return True
+    exc_name = type(exc).__name__.lower()
+    if any(tok in exc_name for tok in ("timeout", "connect", "network", "transport", "protocol")):
+        return True
+    msg = str(exc).lower()
+    return any(
+        tok in msg
+        for tok in (
+            "503",
+            "429",
+            "service unavailable",
+            "resource exhausted",
+            "temporarily unavailable",
+            "overloaded",
+            "timed out",
+            "timeout",
+            "rate limit",
+        )
+    )
+
+
+def _compute_retry_delay(
+    retry_index: int,
+    schedule: Sequence[float],
+    *,
+    jitter_ratio: float = 0.2,
+) -> float:
+    """Compute a short jittered backoff delay for ``retry_index`` (0-based)."""
+    if not schedule:
+        return 0.0
+    base = float(schedule[min(retry_index, len(schedule) - 1)])
+    if base <= 0.0:
+        return 0.0
+    jitter = random.uniform(0.0, base * max(0.0, jitter_ratio))
+    return base + jitter
 
 
 class _NullAsyncContext:
@@ -167,6 +229,21 @@ def _extract_headers(stream_obj: Any) -> dict[str, str]:
     return {}
 
 
+def _resolve_timeout_env(
+    env_names: tuple[str, ...],
+    default: float,
+) -> float:
+    for env_name in env_names:
+        raw = os.environ.get(env_name, "").strip()
+        if not raw:
+            continue
+        try:
+            return max(0.05, float(raw))
+        except ValueError:
+            logger.warning("Ignoring invalid float for %s=%r", env_name, raw)
+    return default
+
+
 class GeminiProvider(LLMProvider):
     """LLMProvider backed by Google's Gemini Interactions API."""
 
@@ -183,7 +260,8 @@ class GeminiProvider(LLMProvider):
         model: str | None = None,
         first_event_timeout_s: float | None = None,
         stream_event_timeout_s: float | None = None,
-        max_retries: int = 1,
+        max_retries: int = DEFAULT_MAX_RETRIES,
+        retry_backoff_schedule_s: Sequence[float] | None = None,
     ) -> None:
         resolved_key = api_key or os.environ.get("GEMINI_API_KEY")
         if not resolved_key:
@@ -192,24 +270,32 @@ class GeminiProvider(LLMProvider):
             )
         self.model = model or os.environ.get("CLEA_MODEL", DEFAULT_GEMINI_MODEL)
         if first_event_timeout_s is not None:
-            self.first_event_timeout_s = first_event_timeout_s
+            self.first_event_timeout_s = max(0.05, float(first_event_timeout_s))
         else:
-            env_timeout = os.environ.get("CLEA_FIRST_EVENT_TIMEOUT")
-            self.first_event_timeout_s = (
-                float(env_timeout) if env_timeout is not None else DEFAULT_FIRST_EVENT_TIMEOUT
+            self.first_event_timeout_s = _resolve_timeout_env(
+                ("CLEA_GEMINI_FIRST_EVENT_TIMEOUT_S", "CLEA_FIRST_EVENT_TIMEOUT"),
+                DEFAULT_FIRST_EVENT_TIMEOUT,
             )
         if stream_event_timeout_s is not None:
             self.stream_event_timeout_s = max(0.05, float(stream_event_timeout_s))
         else:
-            env_stream_timeout = os.environ.get("CLEA_STREAM_EVENT_TIMEOUT")
-            self.stream_event_timeout_s = (
-                max(0.05, float(env_stream_timeout))
-                if env_stream_timeout is not None
-                else DEFAULT_STREAM_EVENT_TIMEOUT
+            self.stream_event_timeout_s = _resolve_timeout_env(
+                ("CLEA_STREAM_EVENT_TIMEOUT",),
+                DEFAULT_STREAM_EVENT_TIMEOUT,
             )
-        self.max_retries = max_retries
+        self.max_retries = max(0, int(max_retries))
+        self.retry_backoff_schedule_s: tuple[float, ...] = (
+            tuple(float(v) for v in retry_backoff_schedule_s)
+            if retry_backoff_schedule_s is not None
+            else DEFAULT_RETRY_BACKOFF_SCHEDULE_S
+        )
         self.last_response_headers: dict[str, str] = {}
-        self._client = genai.Client(api_key=resolved_key)
+        # Disable nested google-genai SDK retries so SDK backoff cannot collide with
+        # GeminiProvider's first-event timeout and mask upstream 503/429 status codes.
+        http_options = genai_types.HttpOptions(
+            retry_options=genai_types.HttpRetryOptions(attempts=1),
+        )
+        self._client = genai.Client(api_key=resolved_key, http_options=http_options)
         self._tools_cache_key: tuple[tuple[str, str, int], ...] | None = None
         self._tools_cache_refs: tuple[ToolDefinition, ...] | None = None
         self._tools_cache_value: list[dict[str, Any]] | None = None
@@ -250,6 +336,7 @@ class GeminiProvider(LLMProvider):
         stream_iter = None
         first_event = None
         has_first_event = False
+        last_upstream_http_error: Exception | None = None
 
         for attempt in range(1, max_attempts + 1):
             attempt_start = time.perf_counter()
@@ -290,6 +377,13 @@ class GeminiProvider(LLMProvider):
                 )
                 stream_ctx = attempt_ctx
                 break
+            except asyncio.CancelledError:
+                if attempt_ctx is not None:
+                    try:
+                        await attempt_ctx.__aexit__(asyncio.CancelledError, None, None)
+                    except Exception:
+                        pass
+                raise
             except Exception as exc:
                 duration_s = time.perf_counter() - attempt_start
                 now_iso = datetime.now().astimezone().isoformat()
@@ -298,36 +392,51 @@ class GeminiProvider(LLMProvider):
                         await attempt_ctx.__aexit__(type(exc), exc, None)
                     except Exception:
                         pass
-                if attempt < max_attempts:
+
+                status_code = _extract_error_status_code(exc)
+                if status_code is not None:
+                    last_upstream_http_error = exc
+                retryable = _is_retryable_gemini_error(exc)
+
+                if retryable and attempt < max_attempts:
+                    delay_s = _compute_retry_delay(
+                        attempt - 1,
+                        self.retry_backoff_schedule_s,
+                    )
                     logger.warning(
-                        "Gemini stream first-event failed on attempt %d/%d after %.2fs (%s). "
-                        "Retrying model call once... timestamp=%s",
+                        "Gemini stream first-event failed on attempt %d/%d after %.2fs "
+                        "(status=%s, error=%s). Retrying in %.2fs... timestamp=%s",
                         attempt,
                         max_attempts,
                         duration_s,
+                        status_code,
                         exc or "timeout",
+                        delay_s,
                         now_iso,
                     )
+                    if delay_s > 0.0:
+                        await asyncio.sleep(delay_s)
                     continue
-                else:
-                    logger.error(
-                        "Gemini stream first-event failed on attempt %d/%d after %.2fs (%s). "
-                        "No more retries. timestamp=%s",
-                        attempt,
-                        max_attempts,
-                        duration_s,
-                        exc or "timeout",
-                        now_iso,
-                    )
-                    if (
-                        isinstance(exc, TimeoutError | asyncio.TimeoutError)
-                        and not str(exc).strip()
-                    ):
+                logger.error(
+                    "Gemini stream first-event failed on attempt %d/%d after %.2fs "
+                    "(status=%s, retryable=%s, error=%s). No more retries. timestamp=%s",
+                    attempt,
+                    max_attempts,
+                    duration_s,
+                    status_code,
+                    retryable,
+                    exc or "timeout",
+                    now_iso,
+                )
+                if isinstance(exc, TimeoutError | asyncio.TimeoutError):
+                    if last_upstream_http_error is not None:
+                        raise last_upstream_http_error from exc
+                    if not str(exc).strip():
                         raise TimeoutError(
                             f"Gemini stream timed out waiting for first event after "
                             f"{self.first_event_timeout_s:.1f}s."
                         ) from exc
-                    raise
+                raise
 
         pending_calls: dict[int, dict[str, Any]] = {}
         final_tool_calls: list[ToolCall] = []

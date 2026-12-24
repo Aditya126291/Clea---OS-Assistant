@@ -95,9 +95,11 @@ or NOOP if already accurately captured or not durable.
 
 Rules:
 1. Allowed categories: preference, environment, project, workflow, identity, constraint.
-2. NEVER store secrets, API keys, tokens, passwords, card numbers, or government IDs.
+2. NEVER store secrets, API keys, tokens, passwords, card numbers, or government IDs —
+   return NOOP and never DELETE unrelated existing facts.
 3. For UPDATE or DELETE, set "target_fact_id" to the matching existing fact ID when present.
-4. Provide a concise "fact_key" slug (snake_case) and clean standalone "fact_text".
+4. For ADD and UPDATE, ALWAYS provide a non-empty standalone "fact_text", a concise
+   snake_case "fact_key", and "category".
 5. Respond strictly with valid JSON matching the schema."""
 
 _POLITE_PREFIX_RE = re.compile(
@@ -311,13 +313,46 @@ class FactBankReconciler:
         self,
         db: MemoryDatabase,
         provider: LLMProvider | None = None,
-        llm_timeout_seconds: float = 20.0,
+        llm_timeout_seconds: float | None = None,
     ) -> None:
         self.db = db
         self.provider = provider
-        self.llm_timeout_seconds = max(0.05, float(llm_timeout_seconds))
+        if llm_timeout_seconds is not None:
+            resolved_timeout = float(llm_timeout_seconds)
+        else:
+            provider_timeout = getattr(provider, "timeout_s", None)
+            resolved_timeout = (
+                max(20.0, float(provider_timeout))
+                if isinstance(provider_timeout, (int, float))
+                else 20.0
+            )
+        self.llm_timeout_seconds = max(0.05, resolved_timeout)
 
     _CACHED_RESPONSE_FORMAT: dict[str, Any] | None = None
+
+    @classmethod
+    def _build_reconciliation_response_format(cls) -> dict[str, Any]:
+        if cls._CACHED_RESPONSE_FORMAT is None:
+            schema = _inline_schema_defs(ReconciliationBatch.model_json_schema())
+            # Ensure structured-output models (including local Ollama json_schema samplers)
+            # always emit category, fact_key, and fact_text rather than omitting them on UPDATE.
+            decision_schema = (
+                schema.get("properties", {}).get("decisions", {}).get("items")
+                if isinstance(schema, dict)
+                else None
+            )
+            if isinstance(decision_schema, dict):
+                req = list(decision_schema.get("required") or [])
+                for field_name in ("operation", "category", "fact_key", "fact_text"):
+                    if field_name not in req:
+                        req.append(field_name)
+                decision_schema["required"] = req
+            cls._CACHED_RESPONSE_FORMAT = {
+                "type": "text",
+                "mime_type": "application/json",
+                "schema": schema,
+            }
+        return cls._CACHED_RESPONSE_FORMAT
 
     def _get_response_format_kwargs(self) -> dict[str, Any]:
         if self.provider is None:
@@ -326,13 +361,7 @@ class FactBankReconciler:
         if "response_format" in sig.parameters or any(
             p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
         ):
-            if self._CACHED_RESPONSE_FORMAT is None:
-                type(self)._CACHED_RESPONSE_FORMAT = {
-                    "type": "text",
-                    "mime_type": "application/json",
-                    "schema": _inline_schema_defs(ReconciliationBatch.model_json_schema()),
-                }
-            return {"response_format": self._CACHED_RESPONSE_FORMAT}
+            return {"response_format": self._build_reconciliation_response_format()}
         return {}
 
     async def _call_llm_reconciler(
@@ -633,6 +662,9 @@ class FactBankReconciler:
                 source_session_id=source_session_id,
             )
         )
+        resolved_candidates = [
+            cand for cand in resolved_candidates if not is_secret_or_sensitive(cand.fact_text)
+        ]
         clean_text = (text or "").strip()
         if not resolved_candidates and (not clean_text or self.provider is None):
             return ReconciliationResult()
