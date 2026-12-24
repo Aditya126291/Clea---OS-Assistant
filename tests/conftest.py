@@ -34,7 +34,12 @@ def _sandbox_clea_environment(
     monkeypatch.delenv("CLEA_WAKEWORD_MODEL_PATH", raising=False)
     monkeypatch.delenv("CLEA_VAD_SILENCE_DURATION_MS", raising=False)
     monkeypatch.delenv("CLEA_MODEL", raising=False)
+    monkeypatch.delenv("CLEA_LIVE_MODEL", raising=False)
     monkeypatch.delenv("CLEA_VISION_GROUND_MODEL", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_LIVE_API_KEY", raising=False)
+    monkeypatch.delenv("CLEA_HOST", raising=False)
+    monkeypatch.delenv("CLEA_PORT", raising=False)
     for _planner_var in (
         "CLEA_PLANNER_PROVIDER",
         "CLEA_PLANNER_BASE_URL",
@@ -90,13 +95,6 @@ def _sandbox_clea_environment(
                         shutil.copy2(item, sandbox_models / item.name)
                     except OSError:
                         pass
-
-        if request.node.name == "test_voice_doctor_diagnostics_output":
-            host_token = host_clea / "session_token"
-            if host_token.exists():
-                (clea_data / "session_token").write_text(
-                    host_token.read_text(encoding="utf-8"), encoding="utf-8"
-                )
 
     import clea.tools.windows_os as _windows_os
 

@@ -35,7 +35,13 @@ _MAX_PAGINATION_PAGES = 20
 _DEFAULT_STOP_TIMEOUT_S = 5.0
 _MAX_AUDIT_ERROR_LEN = 200
 _SECRET_VALUE_RE = re.compile(
-    r"(?i)(bearer\s+[a-z0-9._\-+/=]+|(?:api[_-]?key|token|secret|password|authorization)\s*[:=]\s*\S+)"
+    r"(?i)("
+    r"authorization\s*[:=]\s*(?:bearer|basic|token)\s+\S+"
+    r"|bearer\s+[a-z0-9._\-+/=]+"
+    r"|(?:api[_-]?key|token|secret|password|passwd|authorization)\s*[:=]\s*\S+"
+    r"|\bsk-[a-z0-9_\-]{20,}\b"
+    r"|\baiza[0-9a-z_\-]{35,}\b"
+    r")"
 )
 
 

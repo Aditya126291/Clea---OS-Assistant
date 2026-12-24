@@ -10,6 +10,9 @@ Storage layout (all inside user data dir via platformdirs, never in repo):
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
+import contextvars
 import json
 import logging
 import os
@@ -17,9 +20,10 @@ import re
 import shutil
 import threading
 import time
+from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 from uuid import uuid4
 
 from pydantic import BaseModel
@@ -48,6 +52,8 @@ from clea.memory.retrieval import (
 )
 from clea.memory.three_tier import build_extractive_session_summary
 from clea.paths import default_data_dir
+
+_T = TypeVar("_T")
 
 logger = logging.getLogger(__name__)
 
@@ -109,18 +115,18 @@ def _format_time_local(dt: datetime) -> str:
     return dt.strftime("%H:%M")
 
 
-_DIR_PRUNE_LOCKS: dict[str, threading.Lock] = {}
+_DIR_PRUNE_LOCKS: dict[str, threading.RLock] = {}
 _DIR_DAILY_LOG_LOCKS: dict[str, threading.Lock] = {}
 _DIR_LOCKS_GUARD = threading.Lock()
 
 
-def _get_dir_prune_lock(base_dir: Path) -> threading.Lock:
-    """Return a process-wide thread lock keyed by data directory path."""
+def _get_dir_prune_lock(base_dir: Path) -> threading.RLock:
+    """Return a process-wide re-entrant thread lock keyed by data directory path."""
     resolved = str(base_dir.resolve())
     with _DIR_LOCKS_GUARD:
         lock = _DIR_PRUNE_LOCKS.get(resolved)
         if lock is None:
-            lock = threading.Lock()
+            lock = threading.RLock()
             _DIR_PRUNE_LOCKS[resolved] = lock
         return lock
 
@@ -187,6 +193,9 @@ class MemoryStore:
         self.memory_db = MemoryDatabase(self.db_path)
         self.token_cap = token_cap
         self._init_lock = threading.Lock()
+        self._bg_tasks_lock = threading.RLock()
+        self._io_executor: concurrent.futures.ThreadPoolExecutor | None = None
+        self._io_executor_lock = threading.Lock()
         self._initialized = False
         self._cache_lock = threading.Lock()
         self._long_term_cache: tuple[tuple[int, int] | None, str] | None = None
@@ -197,7 +206,7 @@ class MemoryStore:
         self._injected_ctx_cache: tuple[tuple[Any, ...], str] | None = None
 
     @property
-    def _prune_lock(self) -> threading.Lock:
+    def _prune_lock(self) -> threading.RLock:
         return _get_dir_prune_lock(self.base_dir)
 
     @property
@@ -371,8 +380,45 @@ class MemoryStore:
             self.memory_db.ensure_schema()
             self._initialized = True
 
+    def _submit_io(
+        self,
+        func: Callable[..., _T],
+        /,
+        *args: Any,
+        **kwargs: Any,
+    ) -> concurrent.futures.Future[_T]:
+        ctx = contextvars.copy_context()
+        with self._io_executor_lock:
+            if self._io_executor is None:
+                self._io_executor = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=4,
+                    thread_name_prefix="clea-mem-io",
+                )
+            return self._io_executor.submit(ctx.run, func, *args, **kwargs)
+
+    async def run_io(
+        self,
+        func: Callable[..., _T],
+        /,
+        *args: Any,
+        **kwargs: Any,
+    ) -> _T:
+        """Run a blocking storage operation on this store's managed thread pool.
+
+        ``close()`` waits for any in-flight worker threads submitted here to exit
+        before closing SQLite and returning, preventing Windows WinError 32 file
+        lock races when async tasks are cancelled during daemon shutdown.
+        """
+        cf_future = self._submit_io(func, *args, **kwargs)
+        return await asyncio.wrap_future(cf_future)
+
     def close(self) -> None:
-        """Close/checkpoint the underlying SQLite memory database."""
+        """Drain managed I/O worker threads and close/checkpoint the SQLite database."""
+        with self._io_executor_lock:
+            executor = self._io_executor
+            self._io_executor = None
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=True)
         self.memory_db.close()
 
     def index_episodic_session(
@@ -1388,49 +1434,52 @@ class MemoryStore:
         self.ensure_initialized()
         path = self.transcript_path(VOICE_COMPANION_SESSION_ID)
 
-        existing_vc = (
-            self._read_transcript_file(path, VOICE_COMPANION_SESSION_ID) if path.exists() else None
-        )
-        existing_for_call = (
-            [m for m in existing_vc.get("messages", []) if m.get("call_id") == call_id]
-            if existing_vc
-            else []
-        )
-        new_entries = entries[len(existing_for_call) :]
-        if not new_entries:
-            return False
+        with self._prune_lock:
+            existing_vc = (
+                self._read_transcript_file(path, VOICE_COMPANION_SESSION_ID)
+                if path.exists()
+                else None
+            )
+            existing_for_call = (
+                [m for m in existing_vc.get("messages", []) if m.get("call_id") == call_id]
+                if existing_vc
+                else []
+            )
+            new_entries = entries[len(existing_for_call) :]
+            if not new_entries:
+                return False
 
-        first_dt = new_entries[0][2]
-        last_dt = new_entries[-1][2]
+            first_dt = new_entries[0][2]
+            last_dt = new_entries[-1][2]
 
-        if not path.exists():
-            header = {
-                "session_id": VOICE_COMPANION_SESSION_ID,
-                "started_at": first_dt.isoformat(),
-                "title": VOICE_COMPANION_TITLE,
-                "pinned": False,
-                "updated_at": last_dt.isoformat(),
-            }
-            with path.open("w", encoding="utf-8") as handle:
-                handle.write(json.dumps(header, ensure_ascii=False) + "\n")
-
-        with path.open("a", encoding="utf-8") as handle:
-            for role, text, dt in new_entries:
-                msg_obj = {
-                    "role": role,
-                    "text": text,
-                    "timestamp": dt.isoformat(),
-                    "call_id": call_id,
-                    "tool_calls": [],
+            if not path.exists():
+                header = {
+                    "session_id": VOICE_COMPANION_SESSION_ID,
+                    "started_at": first_dt.isoformat(),
+                    "title": VOICE_COMPANION_TITLE,
+                    "pinned": False,
+                    "updated_at": last_dt.isoformat(),
                 }
-                handle.write(json.dumps(msg_obj, ensure_ascii=False) + "\n")
+                with path.open("w", encoding="utf-8") as handle:
+                    handle.write(json.dumps(header, ensure_ascii=False) + "\n")
 
-        self._mark_legacy_migration_complete()
-        try:
-            self.update_transcript_header(VOICE_COMPANION_SESSION_ID)
-        except Exception:
-            pass
-        return True
+            with path.open("a", encoding="utf-8") as handle:
+                for role, text, dt in new_entries:
+                    msg_obj = {
+                        "role": role,
+                        "text": text,
+                        "timestamp": dt.isoformat(),
+                        "call_id": call_id,
+                        "tool_calls": [],
+                    }
+                    handle.write(json.dumps(msg_obj, ensure_ascii=False) + "\n")
+
+            self._mark_legacy_migration_complete()
+            try:
+                self.update_transcript_header(VOICE_COMPANION_SESSION_ID)
+            except Exception:
+                pass
+            return True
 
     def get_voice_companion_tail(self, max_turns: int = 15) -> list[dict[str, Any]]:
         """Return the most recent voice companion turns for rolling startup context."""
@@ -1528,35 +1577,36 @@ class MemoryStore:
         """Atomically update header fields (title, pinned, updated_at) in a transcript file."""
         self.validate_session_id(session_id)
         path = self.transcript_path(session_id)
-        if not path.exists():
-            raise FileNotFoundError(f"Transcript for session {session_id} not found.")
+        with self._prune_lock:
+            if not path.exists():
+                raise FileNotFoundError(f"Transcript for session {session_id} not found.")
 
-        with path.open("r", encoding="utf-8") as handle:
-            first_line = handle.readline()
-            rest = handle.read()
+            with path.open("r", encoding="utf-8") as handle:
+                first_line = handle.readline()
+                rest = handle.read()
 
-        header: dict[str, Any] = json.loads(first_line) if first_line else {}
-        if title is not None:
-            clean_title = re.sub(r"<[^>]*>", "", title).strip()
-            if not clean_title:
-                raise ValueError("Title cannot be empty or contain only HTML tags.")
-            if len(clean_title) > 100:
-                clean_title = clean_title[:100]
-            header["title"] = clean_title
+            header: dict[str, Any] = json.loads(first_line) if first_line else {}
+            if title is not None:
+                clean_title = re.sub(r"<[^>]*>", "", title).strip()
+                if not clean_title:
+                    raise ValueError("Title cannot be empty or contain only HTML tags.")
+                if len(clean_title) > 100:
+                    clean_title = clean_title[:100]
+                header["title"] = clean_title
 
-        if pinned is not None:
-            header["pinned"] = bool(pinned)
+            if pinned is not None:
+                header["pinned"] = bool(pinned)
 
-        header["updated_at"] = datetime.now().astimezone().isoformat()
+            header["updated_at"] = datetime.now().astimezone().isoformat()
 
-        tmp = path.with_name(f"{session_id}.tmp.{uuid4().hex}")
-        with tmp.open("w", encoding="utf-8") as handle:
-            handle.write(json.dumps(header, ensure_ascii=False) + "\n")
-            handle.write(rest)
-        _atomic_replace_file(tmp, path)
-        with self._cache_lock:
-            self._transcript_meta_cache.pop(str(path), None)
-        return header
+            tmp = path.with_name(f"{session_id}.tmp.{uuid4().hex}")
+            with tmp.open("w", encoding="utf-8") as handle:
+                handle.write(json.dumps(header, ensure_ascii=False) + "\n")
+                handle.write(rest)
+            _atomic_replace_file(tmp, path)
+            with self._cache_lock:
+                self._transcript_meta_cache.pop(str(path), None)
+            return header
 
     def _prune_daily_log_blocks(
         self,
@@ -1871,6 +1921,8 @@ class MemoryStore:
         max_age_days: int = 7,
         max_entries: int = 500,
         now: datetime | None = None,
+        *,
+        logs_dir: Path | None = None,
     ) -> dict[str, int]:
         """Prune raw voice companion turns and diagnostic logs by TTL and max entry cap.
 
@@ -1975,8 +2027,8 @@ class MemoryStore:
                         )
 
             # 2. Prune logs/voice_metrics.jsonl
-            logs_dir = self.base_dir / "logs"
-            metrics_path = logs_dir / "voice_metrics.jsonl"
+            resolved_logs_dir = (logs_dir or (self.base_dir / "logs")).expanduser().resolve()
+            metrics_path = resolved_logs_dir / "voice_metrics.jsonl"
             if metrics_path.exists():
                 try:
                     with metrics_path.open("r", encoding="utf-8") as handle:
@@ -2016,7 +2068,7 @@ class MemoryStore:
                     logger.warning("Error pruning voice metrics in %s: %s", metrics_path, exc)
 
             # 3. Prune logs/audit.jsonl
-            audit_path = logs_dir / "audit.jsonl"
+            audit_path = resolved_logs_dir / "audit.jsonl"
             if audit_path.exists():
                 try:
                     with audit_path.open("r", encoding="utf-8") as handle:
@@ -2054,9 +2106,9 @@ class MemoryStore:
                     logger.warning("Error pruning audit logs in %s: %s", audit_path, exc)
 
             # 4. Prune rotated diagnostic files: logs/daemon.log.*, logs/voice.log.*
-            if logs_dir.is_dir():
+            if resolved_logs_dir.is_dir():
                 for pat in ("daemon.log.*", "voice.log.*", "daemon_*.log", "voice_*.log"):
-                    for p in logs_dir.glob(pat):
+                    for p in resolved_logs_dir.glob(pat):
                         try:
                             if p.stat().st_mtime < cutoff_epoch:
                                 p.unlink(missing_ok=True)
@@ -2066,7 +2118,7 @@ class MemoryStore:
 
                 # Clean up stale temporary files older than 1 hour left from interrupted runs
                 tmp_cutoff = ref_now.timestamp() - 3600.0
-                for tmp_file in list(logs_dir.glob("*.tmp.*")) + list(
+                for tmp_file in list(resolved_logs_dir.glob("*.tmp.*")) + list(
                     self.transcripts_dir.glob("*.tmp.*")
                 ):
                     try:
@@ -3156,41 +3208,47 @@ class MemoryStore:
 
     def load_background_tasks(self) -> dict[str, dict[str, Any]]:
         """Load persisted Activity/background task records keyed by task_id."""
-        if not self.background_tasks_path.exists():
-            return {}
-        try:
-            data = json.loads(self.background_tasks_path.read_text(encoding="utf-8"))
-        except Exception as exc:
-            logger.warning("Failed to load background_tasks.json: %s", exc)
-            return {}
-        tasks = data.get("tasks") if isinstance(data, dict) else None
-        if not isinstance(tasks, dict):
-            return {}
-        return {
-            str(k): dict(v) for k, v in tasks.items() if isinstance(k, str) and isinstance(v, dict)
-        }
+        with self._bg_tasks_lock:
+            if not self.background_tasks_path.exists():
+                return {}
+            try:
+                data = json.loads(self.background_tasks_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                logger.warning("Failed to load background_tasks.json: %s", exc)
+                return {}
+            tasks = data.get("tasks") if isinstance(data, dict) else None
+            if not isinstance(tasks, dict):
+                return {}
+            return {
+                str(k): dict(v)
+                for k, v in tasks.items()
+                if isinstance(k, str) and isinstance(v, dict)
+            }
 
     def save_background_tasks(self, tasks: dict[str, dict[str, Any]]) -> None:
         """Atomically persist Activity/background task records."""
-        self.memory_dir.mkdir(parents=True, exist_ok=True)
-        # Keep all active tasks plus up to 200 most recent finished tasks
-        active = {k: v for k, v in tasks.items() if v.get("status") in ("queued", "running")}
-        terminal = [
-            (k, v) for k, v in tasks.items() if v.get("status") not in ("queued", "running")
-        ]
-        if len(terminal) > 200:
-            terminal.sort(
-                key=lambda item: str(item[1].get("finished_at") or item[1].get("started_at") or ""),
-                reverse=True,
+        with self._bg_tasks_lock:
+            self.memory_dir.mkdir(parents=True, exist_ok=True)
+            # Keep all active tasks plus up to 200 most recent finished tasks
+            active = {k: v for k, v in tasks.items() if v.get("status") in ("queued", "running")}
+            terminal = [
+                (k, v) for k, v in tasks.items() if v.get("status") not in ("queued", "running")
+            ]
+            if len(terminal) > 200:
+                terminal.sort(
+                    key=lambda item: str(
+                        item[1].get("finished_at") or item[1].get("started_at") or ""
+                    ),
+                    reverse=True,
+                )
+                terminal = terminal[:200]
+            bounded = {**dict(terminal), **active}
+            tmp = self.background_tasks_path.with_suffix(f".json.{uuid4().hex[:8]}.tmp")
+            tmp.write_text(
+                json.dumps({"tasks": bounded}, indent=2, ensure_ascii=False),
+                encoding="utf-8",
             )
-            terminal = terminal[:200]
-        bounded = {**dict(terminal), **active}
-        tmp = self.background_tasks_path.with_suffix(f".json.{uuid4().hex[:8]}.tmp")
-        tmp.write_text(
-            json.dumps({"tasks": bounded}, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
-        _atomic_replace_file(tmp, self.background_tasks_path)
+            _atomic_replace_file(tmp, self.background_tasks_path)
 
     def record_background_task(
         self,
@@ -3205,29 +3263,32 @@ class MemoryStore:
         session_id: str | None = None,
     ) -> dict[str, Any]:
         """Insert or update a background task record on disk."""
-        tasks = self.load_background_tasks()
-        prev = tasks.get(task_id)
-        effective_started_at = started_at
-        if (
-            prev
-            and prev.get("status") in ("queued", "running")
-            and isinstance(prev.get("started_at"), str)
-            and prev["started_at"]
-        ):
-            effective_started_at = prev["started_at"]
-        record: dict[str, Any] = {
-            "task_id": task_id,
-            "title": title,
-            "status": status,
-            "kind": kind,
-            "started_at": effective_started_at,
-            "finished_at": finished_at,
-            "detail": detail,
-            "session_id": session_id if session_id is not None else (prev or {}).get("session_id"),
-        }
-        tasks[task_id] = record
-        self.save_background_tasks(tasks)
-        return record
+        with self._bg_tasks_lock:
+            tasks = self.load_background_tasks()
+            prev = tasks.get(task_id)
+            effective_started_at = started_at
+            if (
+                prev
+                and prev.get("status") in ("queued", "running")
+                and isinstance(prev.get("started_at"), str)
+                and prev["started_at"]
+            ):
+                effective_started_at = prev["started_at"]
+            record: dict[str, Any] = {
+                "task_id": task_id,
+                "title": title,
+                "status": status,
+                "kind": kind,
+                "started_at": effective_started_at,
+                "finished_at": finished_at,
+                "detail": detail,
+                "session_id": (
+                    session_id if session_id is not None else (prev or {}).get("session_id")
+                ),
+            }
+            tasks[task_id] = record
+            self.save_background_tasks(tasks)
+            return record
 
     def reconcile_orphaned_background_tasks(
         self,
@@ -3236,24 +3297,25 @@ class MemoryStore:
         finished_at: str | None = None,
     ) -> list[dict[str, Any]]:
         """Mark any orphaned running/queued background tasks as failed on startup."""
-        tasks = self.load_background_tasks()
-        if not tasks:
-            return []
-        now_iso = finished_at or datetime.now().astimezone().isoformat(timespec="seconds")
-        reconciled: list[dict[str, Any]] = []
-        for task_id, record in list(tasks.items()):
-            if record.get("status") in ("queued", "running"):
-                updated = {
-                    **record,
-                    "status": "failed",
-                    "finished_at": now_iso,
-                    "detail": reason,
-                }
-                tasks[task_id] = updated
-                reconciled.append(updated)
-        if reconciled:
-            self.save_background_tasks(tasks)
-        return reconciled
+        with self._bg_tasks_lock:
+            tasks = self.load_background_tasks()
+            if not tasks:
+                return []
+            now_iso = finished_at or datetime.now().astimezone().isoformat(timespec="seconds")
+            reconciled: list[dict[str, Any]] = []
+            for task_id, record in list(tasks.items()):
+                if record.get("status") in ("queued", "running"):
+                    updated = {
+                        **record,
+                        "status": "failed",
+                        "finished_at": now_iso,
+                        "detail": reason,
+                    }
+                    tasks[task_id] = updated
+                    reconciled.append(updated)
+            if reconciled:
+                self.save_background_tasks(tasks)
+            return reconciled
 
 
 _DAY_RE = re.compile(r"\d{4}-\d{2}-\d{2}")

@@ -369,10 +369,13 @@ app.whenReady().then(() => {
     "clea:save-file",
     async (_event, { defaultPath, content }: { defaultPath: string; content: string }) => {
       const win = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
-      const { canceled, filePath } = await dialog.showSaveDialog(win as BrowserWindow, {
+      const saveOptions = {
         defaultPath,
         filters: [{ name: "Markdown", extensions: ["md"] }],
-      });
+      };
+      const { canceled, filePath } = win
+        ? await dialog.showSaveDialog(win, saveOptions)
+        : await dialog.showSaveDialog(saveOptions);
       if (canceled || !filePath) return false;
       await fs.promises.writeFile(filePath, content, "utf-8");
       return true;

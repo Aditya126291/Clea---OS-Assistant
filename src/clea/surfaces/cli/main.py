@@ -40,6 +40,36 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 
 
+def _env_host() -> str:
+    return os.environ.get("CLEA_HOST", "").strip() or DEFAULT_HOST
+
+
+def _env_port() -> int:
+    raw = os.environ.get("CLEA_PORT", "").strip()
+    if not raw:
+        return DEFAULT_PORT
+    try:
+        parsed = int(raw)
+        return parsed if 1 <= parsed <= 65535 else DEFAULT_PORT
+    except ValueError:
+        return DEFAULT_PORT
+
+
+async def _recv_matching_response(ws: object, request_id: str) -> ResponseFrame | None:
+    """Read frames from ws, ignoring unsolicited broadcast events, until the matching response."""
+    recv_fn = ws.recv  # type: ignore[attr-defined]
+    while True:
+        raw = await recv_fn()
+        frame = parse_frame(raw)
+        if isinstance(frame, BaseEvent):
+            continue
+        if isinstance(frame, ResponseFrame):
+            if frame.id == request_id:
+                return frame
+            continue
+        return None
+
+
 def _load_token_or_exit(token_file: Path | None = None) -> str:
     target = token_file or auth.token_path()
     token = auth.read_token(target)
@@ -88,8 +118,7 @@ async def _send_and_stream(ws_url: str, *, token: str | None = None) -> None:
         ) as ws:
             new_session_req = SessionNewRequest()
             await ws.send(new_session_req.model_dump_json())
-            raw_init = await ws.recv()
-            init_frame = parse_frame(raw_init)
+            init_frame = await _recv_matching_response(ws, new_session_req.id)
             if not isinstance(init_frame, ResponseFrame) or not init_frame.ok:
                 print("Failed to create session with daemon.", file=sys.stderr)
                 return
@@ -186,8 +215,8 @@ async def _send_and_stream(ws_url: str, *, token: str | None = None) -> None:
 
 
 async def _run_memory_status_cmd(ws_url: str | None = None, *, token: str | None = None) -> None:
-    host = os.environ.get("CLEA_HOST", DEFAULT_HOST)
-    port = int(os.environ.get("CLEA_PORT", DEFAULT_PORT))
+    host = _env_host()
+    port = _env_port()
     resolved_url = ws_url or f"ws://{host}:{port}"
     resolved_token = token or _load_token_or_exit()
 
@@ -198,8 +227,7 @@ async def _run_memory_status_cmd(ws_url: str | None = None, *, token: str | None
         ) as ws:
             req = MemoryStatusRequest()
             await ws.send(req.model_dump_json())
-            raw = await ws.recv()
-            frame = parse_frame(raw)
+            frame = await _recv_matching_response(ws, req.id)
             if not isinstance(frame, ResponseFrame) or not frame.ok:
                 err = frame.error if isinstance(frame, ResponseFrame) else "Unknown error"
                 print(f"Error fetching memory status: {err}", file=sys.stderr)
@@ -249,8 +277,8 @@ async def _run_memory_status_cmd(ws_url: str | None = None, *, token: str | None
 async def _run_memory_reconsolidate_cmd(
     session_id: str, ws_url: str | None = None, *, token: str | None = None
 ) -> None:
-    host = os.environ.get("CLEA_HOST", DEFAULT_HOST)
-    port = int(os.environ.get("CLEA_PORT", DEFAULT_PORT))
+    host = _env_host()
+    port = _env_port()
     resolved_url = ws_url or f"ws://{host}:{port}"
     resolved_token = token or _load_token_or_exit()
 
@@ -263,8 +291,7 @@ async def _run_memory_reconsolidate_cmd(
                 params=MemoryReconsolidateParams(session_id=session_id)
             )
             await ws.send(req.model_dump_json())
-            raw = await ws.recv()
-            frame = parse_frame(raw)
+            frame = await _recv_matching_response(ws, req.id)
             if not isinstance(frame, ResponseFrame) or not frame.ok:
                 err = frame.error if isinstance(frame, ResponseFrame) else "Unknown error"
                 print(f"Reconsolidation failed for session {session_id}: {err}", file=sys.stderr)
@@ -402,13 +429,13 @@ def build_parser() -> argparse.ArgumentParser:
     daemon_parser = subparsers.add_parser("daemon", help="Start the localhost Clea daemon")
     daemon_parser.add_argument(
         "--host",
-        default=os.environ.get("CLEA_HOST", DEFAULT_HOST),
+        default=_env_host(),
         help="Bind address (localhost only, default: 127.0.0.1)",
     )
     daemon_parser.add_argument(
         "--port",
         type=int,
-        default=int(os.environ.get("CLEA_PORT", DEFAULT_PORT)),
+        default=_env_port(),
         help="WebSocket port (default: 8765)",
     )
     daemon_parser.add_argument(
@@ -452,7 +479,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Print candidate input devices, active selected device, wake-word engine/threshold, "
             "idle output state, 4s live RMS, and peak wake-word score "
-            "(read-only; never mutates %LOCALAPPDATA%\\clea)"
+            "(read-only; never mutates %%LOCALAPPDATA%%\\clea)"
         ),
     )
     voice_subparsers = voice_parser.add_subparsers(dest="voice_subcommand")
@@ -500,8 +527,8 @@ def main(argv: list[str] | None = None) -> None:
     if args.command == "daemon":
         _run_daemon_cmd(args.host, args.port, background=args.background)
     elif args.command == "chat":
-        host = os.environ.get("CLEA_HOST", DEFAULT_HOST)
-        port = int(os.environ.get("CLEA_PORT", DEFAULT_PORT))
+        host = _env_host()
+        port = _env_port()
         ws_url = args.url or f"ws://{host}:{port}"
         asyncio.run(_send_and_stream(ws_url))
     elif args.command == "autostart":
@@ -527,8 +554,8 @@ def main(argv: list[str] | None = None) -> None:
         elif args.voice_subcommand == "test":
             run_voice_test(debug_audio=debug_audio)
         else:
-            host = os.environ.get("CLEA_HOST", DEFAULT_HOST)
-            port = int(os.environ.get("CLEA_PORT", DEFAULT_PORT))
+            host = _env_host()
+            port = _env_port()
             run_voice_service(host=host, port=port, debug_audio=debug_audio)
 
 

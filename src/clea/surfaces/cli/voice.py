@@ -100,7 +100,7 @@ async def _check_daemon_ping(
     """Send health.ping over WebSocket to the running daemon."""
     from websockets.asyncio.client import connect
 
-    from clea.core.protocol import HealthPingRequest, ResponseFrame, parse_frame
+    from clea.core.protocol import BaseEvent, HealthPingRequest, ResponseFrame, parse_frame
 
     ws_url = f"ws://{host}:{port}"
     try:
@@ -111,11 +111,20 @@ async def _check_daemon_ping(
         ) as ws:
             req = HealthPingRequest()
             await ws.send(req.model_dump_json())
-            raw = await asyncio.wait_for(ws.recv(), timeout=2.0)
-            frame = parse_frame(raw)
-            if isinstance(frame, ResponseFrame) and frame.ok:
-                return True, f"Daemon answered health.ping over {ws_url} (healthy)."
-            return False, f"Daemon returned non-OK frame: {frame}"
+            deadline = asyncio.get_running_loop().time() + 2.0
+            while True:
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    raise TimeoutError("Timed out waiting for health.ping response")
+                raw = await asyncio.wait_for(ws.recv(), timeout=remaining)
+                frame = parse_frame(raw)
+                if isinstance(frame, BaseEvent):
+                    continue
+                if isinstance(frame, ResponseFrame) and frame.id == req.id:
+                    if frame.ok:
+                        return True, f"Daemon answered health.ping over {ws_url} (healthy)."
+                    return False, f"Daemon returned non-OK frame: {frame}"
+                return False, f"Daemon returned unexpected frame: {frame}"
     except Exception as exc:
         return False, f"Daemon did not respond to health.ping at {ws_url} ({exc})."
 
@@ -461,8 +470,17 @@ def run_voice_doctor(*, download_models: bool = False) -> None:
     token = auth.read_token()
     if token:
         print("[OK] Daemon session token found.")
+        daemon_host = os.environ.get("CLEA_HOST", "").strip() or "127.0.0.1"
+        raw_port = os.environ.get("CLEA_PORT", "").strip()
         try:
-            ping_ok, ping_msg = asyncio.run(_check_daemon_ping(token=token))
+            parsed_port = int(raw_port) if raw_port else 8765
+            daemon_port = parsed_port if 1 <= parsed_port <= 65535 else 8765
+        except ValueError:
+            daemon_port = 8765
+        try:
+            ping_ok, ping_msg = asyncio.run(
+                _check_daemon_ping(token=token, host=daemon_host, port=daemon_port)
+            )
             if ping_ok:
                 print(f"[OK] {ping_msg}")
             else:

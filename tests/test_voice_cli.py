@@ -52,8 +52,12 @@ def test_voice_doctor_does_not_download_silently(
 ) -> None:
     monkeypatch.setenv("CLEA_DATA_DIR", str(tmp_path))
 
-    # Run doctor without --download-models
-    run_voice_doctor(download_models=False)
+    # Run doctor without --download-models (mock host audio to keep tests offline/deterministic)
+    with (
+        patch("clea.surfaces.cli.voice.list_audio_devices", return_value=[]),
+        patch("clea.surfaces.cli.voice.resolve_audio_device", side_effect=RuntimeError("mocked")),
+    ):
+        run_voice_doctor(download_models=False)
     captured = capsys.readouterr().out
 
     assert "Clea Voice Doctor" in captured
@@ -71,7 +75,11 @@ def test_voice_doctor_with_download_models(
 ) -> None:
     monkeypatch.setenv("CLEA_DATA_DIR", str(tmp_path))
 
-    with patch("clea.surfaces.cli.voice.download_wake_word_models") as mock_dl:
+    with (
+        patch("clea.surfaces.cli.voice.list_audio_devices", return_value=[]),
+        patch("clea.surfaces.cli.voice.resolve_audio_device", side_effect=RuntimeError("mocked")),
+        patch("clea.surfaces.cli.voice.download_wake_word_models") as mock_dl,
+    ):
         run_voice_doctor(download_models=True)
         assert mock_dl.called
 
@@ -127,7 +135,8 @@ def test_voice_service_catches_missing_models(capsys: pytest.CaptureFixture[str]
     assert "missing models" in err
 
 
-def test_main_dispatches_voice_subcommands() -> None:
+def test_main_dispatches_voice_subcommands(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("clea.surfaces.cli.main.load_dotenv", lambda: None)
     with patch("clea.surfaces.cli.voice.run_voice_doctor") as mock_doc:
         main(["voice", "doctor", "--download-models"])
         assert mock_doc.called
@@ -143,11 +152,22 @@ def test_main_dispatches_voice_subcommands() -> None:
 
 
 def test_voice_doctor_diagnostics_output(
-    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("CLEA_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("GEMINI_API_KEY", "test-fake-key")
+    (tmp_path / "session_token").write_text("test-session-token", encoding="utf-8")
+    fake_device = {
+        "index": 1,
+        "name": "Microphone Array",
+        "hostapi_name": "Windows WASAPI",
+        "max_input_channels": 2,
+        "max_output_channels": 2,
+        "default_samplerate": 48000,
+    }
     with (
-        patch("clea.surfaces.cli.voice.resolve_audio_device") as mock_res,
+        patch("clea.surfaces.cli.voice.list_audio_devices", return_value=[fake_device]),
+        patch("clea.surfaces.cli.voice.resolve_audio_device", return_value=fake_device),
         patch("clea.surfaces.cli.voice._run_mic_check", return_value=(150.0, 500.0)),
         patch(
             "clea.surfaces.cli.voice._check_daemon_ping",
@@ -158,12 +178,6 @@ def test_voice_doctor_diagnostics_output(
             return_value=(True, "Connected successfully to Gemini Live API."),
         ),
     ):
-        mock_res.return_value = {
-            "index": 1,
-            "name": "Microphone Array",
-            "hostapi_name": "Windows WASAPI",
-            "default_samplerate": 48000,
-        }
         run_voice_doctor()
 
     out = capsys.readouterr().out

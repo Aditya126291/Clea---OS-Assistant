@@ -7,7 +7,7 @@ import inspect
 import json
 import logging
 import re
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
@@ -314,6 +314,7 @@ class FactBankReconciler:
         db: MemoryDatabase,
         provider: LLMProvider | None = None,
         llm_timeout_seconds: float | None = None,
+        io_runner: Callable[..., Awaitable[Any]] | None = None,
     ) -> None:
         self.db = db
         self.provider = provider
@@ -327,6 +328,12 @@ class FactBankReconciler:
                 else 20.0
             )
         self.llm_timeout_seconds = max(0.05, resolved_timeout)
+        self._io_runner = io_runner
+
+    async def _run_io(self, func: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+        if self._io_runner is not None:
+            return await self._io_runner(func, *args, **kwargs)
+        return await asyncio.to_thread(func, *args, **kwargs)
 
     _CACHED_RESPONSE_FORMAT: dict[str, Any] | None = None
 
@@ -671,7 +678,7 @@ class FactBankReconciler:
         if clean_text and is_secret_or_sensitive(clean_text) and not resolved_candidates:
             return ReconciliationResult()
 
-        existing = await asyncio.to_thread(
+        existing = await self._run_io(
             self._gather_relevant_facts,
             text=clean_text,
             candidates=resolved_candidates,
@@ -683,7 +690,7 @@ class FactBankReconciler:
                 existing_facts=existing,
             )
             if batch is not None and (batch.decisions or not resolved_candidates):
-                return await asyncio.to_thread(
+                return await self._run_io(
                     self._execute_decisions,
                     batch.decisions,
                     source_surface=source_surface,
@@ -693,8 +700,8 @@ class FactBankReconciler:
 
         if not resolved_candidates:
             return ReconciliationResult()
-        decisions = await asyncio.to_thread(self._decisions_from_candidates, resolved_candidates)
-        return await asyncio.to_thread(
+        decisions = await self._run_io(self._decisions_from_candidates, resolved_candidates)
+        return await self._run_io(
             self._execute_decisions,
             decisions,
             source_surface=source_surface,

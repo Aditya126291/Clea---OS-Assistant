@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import concurrent.futures
 import contextlib
 import ctypes
 import functools
@@ -107,12 +108,14 @@ from clea.memory.facts import FactBankReconciler
 from clea.memory.store import FIXED_SECTIONS, VOICE_COMPANION_SESSION_ID, MemoryStore
 from clea.memory.three_tier import build_extractive_session_summary
 from clea.memory.working import WorkingMemoryManager
+from clea.paths import default_data_dir
 from clea.providers.base import LLMProvider, Message, ToolCall
 from clea.providers.gemini import GeminiProvider
 from clea.providers.openai_compat import OpenAICompatProvider
 from clea.tools import (
     ActionVerifier,
     ArtifactStore,
+    AuditLogger,
     ClipboardService,
     FocusPreconditionBackend,
     MediaVerificationBackend,
@@ -330,6 +333,11 @@ class _TurnState:
         self.approval_wait: dict[str, float] = {}
 
 
+def _resolve_data_base_dir(memory_base_dir: Path) -> Path:
+    """Resolve the Clea root data directory, normalizing legacy ``.../memory`` layouts."""
+    return memory_base_dir.parent if memory_base_dir.name == "memory" else memory_base_dir
+
+
 class CleaDaemon:
     """WebSocket server exposing the typed protocol on 127.0.0.1."""
 
@@ -432,10 +440,14 @@ class CleaDaemon:
         self._consolidation_tasks: dict[str, asyncio.Task[None]] = {}
         self._consolidation_in_flight: set[str] = set()
         self._background_tasks: set[asyncio.Task[Any]] = set()
+        self._persist_tasks: set[asyncio.Task[Any]] = set()
         self._active_task_handles: dict[str, asyncio.Task[Any]] = {}
         self._task_metadata: dict[str, dict[str, Any]] = {}
         self._recent_task_records: dict[str, dict[str, Any]] = {}
         self._bg_task_write_lock = threading.Lock()
+        self._bg_persist_executor: concurrent.futures.ThreadPoolExecutor | None = None
+        self._bg_persist_executor_lock = threading.Lock()
+        self._stopping: bool = False
         self._os_input_exec_lock = asyncio.Lock()
         self._os_inflight_tasks: set[asyncio.Task[Any]] = set()
         self._cancelled_task_ids: set[str] = set()
@@ -445,16 +457,16 @@ class CleaDaemon:
         self._startup_task: asyncio.Task[None] | None = None
         self._app_cache_warmup_task: asyncio.Task[None] | None = None
         self._prune_task: asyncio.Task[Any] | None = None
+        data_base_dir = _resolve_data_base_dir(agent.memory.base_dir)
+        self._data_base_dir = data_base_dir
+        bind_audit_fn = getattr(self.agent.registry, "bind_default_audit_log_path", None)
+        if callable(bind_audit_fn):
+            bind_audit_fn(data_base_dir / "logs" / "audit.jsonl")
         if timer_manager is not None:
             self.timer_manager = timer_manager
         else:
-            timer_dir = (
-                agent.memory.base_dir.parent
-                if agent.memory.base_dir.name == "memory"
-                else agent.memory.base_dir
-            )
             self.timer_manager = TimerManager(
-                storage_path=timer_dir / "timers.json",
+                storage_path=data_base_dir / "timers.json",
                 on_event=self._broadcast,
             )
         if self.timer_manager.on_event is None:
@@ -472,11 +484,6 @@ class CleaDaemon:
             self.agent.registry.get("read_clipboard")
         except KeyError:
             register_clipboard_tools(self.agent.registry, self.clipboard_service)
-        data_base_dir = (
-            agent.memory.base_dir.parent
-            if agent.memory.base_dir.name == "memory"
-            else agent.memory.base_dir
-        )
         if screen_vision_service is not None:
             self.screen_vision_service = screen_vision_service
             self.artifact_store = getattr(
@@ -536,6 +543,31 @@ class CleaDaemon:
             audit_logger=self.agent.registry._audit,
         )
 
+    async def _run_memory_io(self, func: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+        """Run blocking memory/storage I/O on the store's managed thread pool."""
+        run_io = getattr(self.agent.memory, "run_io", None)
+        if callable(run_io):
+            return await run_io(func, *args, **kwargs)
+        return await asyncio.to_thread(func, *args, **kwargs)
+
+    def _submit_bg_persist(self, func: Callable[[], None]) -> concurrent.futures.Future[None]:
+        """Submit a background-task persistence write to a serialized single-worker pool."""
+        with self._bg_persist_executor_lock:
+            if self._bg_persist_executor is None:
+                self._bg_persist_executor = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=1,
+                    thread_name_prefix="clea-bg-persist",
+                )
+            return self._bg_persist_executor.submit(func)
+
+    def _shutdown_bg_persist_executor(self) -> None:
+        """Wait for all queued background-task persistence writes to finish and exit."""
+        with self._bg_persist_executor_lock:
+            executor = self._bg_persist_executor
+            self._bg_persist_executor = None
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=False)
+
     def _on_housekeeping_tick(self) -> None:
         """Periodic housekeeping tick called by background monitor loop."""
         self.clipboard_service.poll_sequence()
@@ -544,18 +576,26 @@ class CleaDaemon:
 
     async def _on_housekeeping_tick_async(self) -> None:
         """Offload periodic housekeeping off the asyncio event loop."""
-        await asyncio.to_thread(self._on_housekeeping_tick)
+        await self._run_memory_io(self._on_housekeeping_tick)
 
     def housekeeping_tick(self) -> None:
         """Explicit entry point for the periodic housekeeping tick."""
         self._on_housekeeping_tick()
 
+    def _prune_diagnostic_logs(self) -> dict[str, int]:
+        """Prune diagnostic logs targeting the daemon's resolved logs directory."""
+        if self._data_base_dir != self.agent.memory.base_dir:
+            return self.agent.memory.prune_diagnostic_logs(logs_dir=self._data_base_dir / "logs")
+        return self.agent.memory.prune_diagnostic_logs()
+
     def _schedule_diagnostic_log_pruning(self) -> asyncio.Task[Any] | None:
         """Schedule diagnostic log pruning in the background if not already running."""
+        if self._stopping:
+            return None
         if self._prune_task is not None and not self._prune_task.done():
             return self._prune_task
         task = self._spawn_background_task(
-            asyncio.to_thread(self.agent.memory.prune_diagnostic_logs),
+            self._run_memory_io(self._prune_diagnostic_logs),
             name="prune-diagnostic-logs",
         )
         self._prune_task = task
@@ -612,12 +652,13 @@ class CleaDaemon:
 
     async def start(self) -> None:
         """Acquire single-instance lock, listen on localhost, and write the session token."""
+        self._stopping = False
 
         def _startup_storage_init() -> None:
             self.agent.memory.ensure_initialized()
             self.agent.memory.purge_trash()
             try:
-                self.agent.memory.prune_diagnostic_logs()
+                self._prune_diagnostic_logs()
             except Exception as exc:
                 logger.warning("Failed pruning diagnostic logs on daemon startup: %s", exc)
             self._reconcile_orphaned_tasks()
@@ -628,7 +669,7 @@ class CleaDaemon:
 
         self._instance_lock.acquire(host=self.host, port=self.port)
         try:
-            await asyncio.to_thread(_startup_storage_init)
+            await self._run_memory_io(_startup_storage_init)
             self._server = await serve(
                 self._handle_connection,
                 self.host,
@@ -639,19 +680,6 @@ class CleaDaemon:
             )
             self._instance_lock.update_port(host=self.host, port=self.bound_port)
             auth.write_token(self.token, self.token_file)
-            self._startup_task = self._spawn_background_task(
-                self._run_startup_consolidation(),
-                name="startup-consolidation",
-            )
-            if os.environ.get("CLEA_DISABLE_STARTUP_APP_WARMUP", "").strip().lower() not in {
-                "1",
-                "true",
-                "yes",
-            }:
-                self._app_cache_warmup_task = self._spawn_background_task(
-                    self._warm_installed_apps_cache(),
-                    name="installed-apps-warmup",
-                )
             await self.timer_manager.start()
             if self.extension_bridge is not None:
                 try:
@@ -669,13 +697,44 @@ class CleaDaemon:
                 await self.mcp_host.start()
             except Exception as exc:
                 logger.warning("MCP client host startup failed (%s); continuing without MCP.", exc)
+            self._startup_task = self._spawn_background_task(
+                self._run_startup_consolidation(),
+                name="startup-consolidation",
+            )
+            if os.environ.get("CLEA_DISABLE_STARTUP_APP_WARMUP", "").strip().lower() not in {
+                "1",
+                "true",
+                "yes",
+            }:
+                self._app_cache_warmup_task = self._spawn_background_task(
+                    self._warm_installed_apps_cache(),
+                    name="installed-apps-warmup",
+                )
         except Exception:
+            with contextlib.suppress(Exception):
+                await self.mcp_host.stop()
+            if self.extension_bridge is not None:
+                if get_default_extension_bridge() is self.extension_bridge:
+                    set_default_extension_bridge(None)
+                with contextlib.suppress(Exception):
+                    await self.extension_bridge.stop()
+            with contextlib.suppress(Exception):
+                await self.timer_manager.stop()
+            if get_default_timer_manager() is self.timer_manager:
+                set_default_timer_manager(None)
+            if get_default_clipboard_service() is self.clipboard_service:
+                set_default_clipboard_service(None)
+            if get_default_screen_vision_service() is self.screen_vision_service:
+                set_default_screen_vision_service(None)
             if self._server is not None:
                 self._server.close()
                 await self._server.wait_closed()
                 self._server = None
             with contextlib.suppress(Exception):
+                await asyncio.to_thread(self._shutdown_bg_persist_executor)
+            with contextlib.suppress(Exception):
                 await asyncio.to_thread(self.agent.memory.close)
+            auth.remove_token(self.token_file, self.token)
             self._instance_lock.release()
             raise
         logger.info("Clea daemon listening on ws://%s:%d", self.host, self.bound_port)
@@ -705,6 +764,7 @@ class CleaDaemon:
 
     async def stop(self) -> None:
         """Gracefully close the WebSocket server and remove the token and lock files."""
+        self._stopping = True
         with contextlib.suppress(Exception):
             await self.task_planner.cancel_all(reason="daemon_shutdown")
         with contextlib.suppress(Exception):
@@ -744,35 +804,53 @@ class CleaDaemon:
                     ),
                     timeout=flush_timeout,
                 )
-        with contextlib.suppress(Exception):
-            cancel_inflight_os_actions()
-        pending_tasks = list(self._background_tasks)
-        for t in list(self._os_inflight_tasks):
-            if t not in pending_tasks:
-                pending_tasks.append(t)
-        for t in list(self._idle_tasks.values()):
-            if t not in pending_tasks:
-                pending_tasks.append(t)
-        if self._startup_task is not None and self._startup_task not in pending_tasks:
-            pending_tasks.append(self._startup_task)
-        if (
-            self._app_cache_warmup_task is not None
-            and self._app_cache_warmup_task not in pending_tasks
-        ):
-            pending_tasks.append(self._app_cache_warmup_task)
-        for t in pending_tasks:
-            if not t.done():
-                t.cancel()
-        if pending_tasks:
-            await asyncio.gather(*pending_tasks, return_exceptions=True)
+        # Close WebSocket server & active connection handlers BEFORE draining background
+        # tasks so closing connections cannot spawn new background work afterward.
         if self._server is not None:
             self._server.close()
             await self._server.wait_closed()
             self._server = None
+        with contextlib.suppress(Exception):
+            cancel_inflight_os_actions()
+        # Drain all non-persistence background tasks (looping in case cancellation
+        # handlers emit final cleanup tasks).
+        for _ in range(10):
+            pending_tasks: list[asyncio.Task[Any]] = []
+            for t in (
+                *list(self._background_tasks),
+                *list(self._os_inflight_tasks),
+                *list(self._idle_tasks.values()),
+            ):
+                if t not in pending_tasks and not t.done():
+                    pending_tasks.append(t)
+            if (
+                self._startup_task is not None
+                and not self._startup_task.done()
+                and self._startup_task not in pending_tasks
+            ):
+                pending_tasks.append(self._startup_task)
+            if (
+                self._app_cache_warmup_task is not None
+                and not self._app_cache_warmup_task.done()
+                and self._app_cache_warmup_task not in pending_tasks
+            ):
+                pending_tasks.append(self._app_cache_warmup_task)
+            if not pending_tasks:
+                break
+            for t in pending_tasks:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*pending_tasks, return_exceptions=True)
+        # Let tracked background-task persistence tasks finish instead of cancelling mid-write.
+        for _ in range(5):
+            pending_persist = [t for t in list(self._persist_tasks) if not t.done()]
+            if not pending_persist:
+                break
+            await asyncio.gather(*pending_persist, return_exceptions=True)
         for sid, sess in list(self.sessions._sessions.items()):
             if sess.messages and not is_synthetic_episodic_session(sid):
                 with contextlib.suppress(Exception):
-                    await asyncio.to_thread(
+                    await self._run_memory_io(
                         self._index_session_episodic,
                         sid,
                         surface="chat",
@@ -781,18 +859,27 @@ class CleaDaemon:
         self._consolidation_tasks.clear()
         self._consolidation_in_flight.clear()
         self._background_tasks.clear()
+        self._persist_tasks.clear()
         self._active_task_handles.clear()
         self._task_metadata.clear()
         self._cancelled_task_ids.clear()
         with contextlib.suppress(Exception):
             await self.agent.aclose()
+        # Guarantee all background_tasks.json writer threads have exited before final
+        # orphan reconciliation and closing MemoryStore.
         with contextlib.suppress(Exception):
-            await asyncio.to_thread(
-                self.agent.memory.reconcile_orphaned_background_tasks,
-                reason="Interrupted by daemon shutdown",
-            )
+            await asyncio.to_thread(self._shutdown_bg_persist_executor)
         with contextlib.suppress(Exception):
-            await asyncio.to_thread(
+
+            def _reconcile_bg_shutdown() -> None:
+                with self._bg_task_write_lock:
+                    self.agent.memory.reconcile_orphaned_background_tasks(
+                        reason="Interrupted by daemon shutdown",
+                    )
+
+            await self._run_memory_io(_reconcile_bg_shutdown)
+        with contextlib.suppress(Exception):
+            await self._run_memory_io(
                 self.consolidation.reconcile_orphaned_running,
                 reason="Interrupted by daemon shutdown",
             )
@@ -937,10 +1024,31 @@ class CleaDaemon:
                         session_id=session_id,
                     )
 
-        return self._spawn_background_task(
-            asyncio.to_thread(_persist),
+        cf_future = self._submit_bg_persist(_persist)
+
+        async def _await_persist() -> None:
+            await asyncio.wrap_future(cf_future)
+
+        task = asyncio.create_task(
+            _await_persist(),
             name=f"persist-bg-task-{task_id[:16]}",
         )
+        self._persist_tasks.add(task)
+
+        def _on_persist_done(done_task: asyncio.Task[Any]) -> None:
+            self._persist_tasks.discard(done_task)
+            if done_task.cancelled():
+                return
+            exc = done_task.exception()
+            if exc is not None:
+                logger.error(
+                    "Unhandled exception in background persistence task %s",
+                    done_task.get_name(),
+                    exc_info=exc,
+                )
+
+        task.add_done_callback(_on_persist_done)
+        return task
 
     async def _emit_consolidation_task_status(
         self,
@@ -1079,6 +1187,8 @@ class CleaDaemon:
                     self._consolidation_tasks.pop(key, None)
 
     def _reset_session_idle_timer(self, session_id: str) -> None:
+        if self._stopping:
+            return
         old_task = self._idle_tasks.pop(session_id, None)
         if old_task is not None and not old_task.done():
             old_task.cancel()
@@ -1127,6 +1237,8 @@ class CleaDaemon:
         *,
         force: bool = False,
     ) -> asyncio.Task[None] | None:
+        if self._stopping:
+            return None
         canonical_sid = self._canonical_consolidation_session_id(session_id)
         resolved_sid = self.agent.memory.resolve_session_id(canonical_sid)
         existing_now = (
@@ -1264,7 +1376,11 @@ class CleaDaemon:
                             )
         finally:
             self._connections.discard(conn)
-            if conn.is_voice and self._call_state != "idle":
+            if (
+                conn.is_voice
+                and self._call_state != "idle"
+                and not any(c.is_voice for c in self._connections)
+            ):
                 ended_call_id = self._voice_call_id or ""
                 duration_seconds = (
                     round(max(0.0, time.monotonic() - self._call_started_monotonic), 3)
@@ -1296,9 +1412,9 @@ class CleaDaemon:
                 self._shared_approvals.pop(approval_id, None)
             prev_sid = conn.current_session_id
             await conn.close()
-            if prev_sid:
+            if prev_sid and not self._stopping:
                 with contextlib.suppress(Exception):
-                    await asyncio.to_thread(
+                    await self._run_memory_io(
                         self._index_session_episodic,
                         prev_sid,
                         surface="chat",
@@ -1306,16 +1422,19 @@ class CleaDaemon:
                 self._schedule_consolidation_now(prev_sid)
 
     def _schedule_trash_purge(self, delay_seconds: float = 15.0) -> None:
+        if self._stopping:
+            return
+
         async def _purge_after_delay() -> None:
             await asyncio.sleep(delay_seconds)
-            purged = await asyncio.to_thread(self.agent.memory.purge_trash, min_age_seconds=10.0)
+            purged = await self._run_memory_io(self.agent.memory.purge_trash, min_age_seconds=10.0)
             if purged > 0:
                 logger.info("Purged %d transcripts from trash", purged)
 
         self._spawn_background_task(_purge_after_delay(), name="trash-purge")
 
     async def _broadcast_conversation_updated(self, session_id: str) -> None:
-        tr = await asyncio.to_thread(self.agent.memory.get_transcript, session_id)
+        tr = await self._run_memory_io(self.agent.memory.get_transcript, session_id)
         if not tr:
             return
         msgs = tr.get("messages", [])
@@ -1775,7 +1894,7 @@ class CleaDaemon:
             if conn.current_session_id:
                 prev_sid = conn.current_session_id
                 with contextlib.suppress(Exception):
-                    await asyncio.to_thread(
+                    await self._run_memory_io(
                         self._index_session_episodic,
                         prev_sid,
                         surface="chat",
@@ -1823,7 +1942,9 @@ class CleaDaemon:
                     return
                 image_mime_type = "image/png"
                 with contextlib.suppress(Exception):
-                    await asyncio.to_thread(self.artifact_store.save_png, image_bytes, "chat_paste")
+                    await self._run_memory_io(
+                        self.artifact_store.save_png, image_bytes, "chat_paste"
+                    )
                 if not text:
                     img_name = image_att.name or "clipboard_image.png"
                     text = (
@@ -1877,7 +1998,7 @@ class CleaDaemon:
             )
         elif method == "memory.get":
             memory = self.agent.memory
-            long_term, days, (last_cons, failed_cons) = await asyncio.to_thread(
+            long_term, days, (last_cons, failed_cons) = await self._run_memory_io(
                 lambda: (
                     memory.read_long_term(),
                     memory.list_days(),
@@ -1896,7 +2017,7 @@ class CleaDaemon:
             )
         elif method == "memory.episodes":
             limit = getattr(req.params, "limit", 20)
-            raw_eps = await asyncio.to_thread(self.agent.memory.get_recent_episodes, limit=limit)
+            raw_eps = await self._run_memory_io(self.agent.memory.get_recent_episodes, limit=limit)
             episodes = [
                 EpisodeItem(
                     date=ep.get("date", ""),
@@ -1909,7 +2030,7 @@ class CleaDaemon:
             ]
             await self._respond(ws, req, METHOD_RESULTS[method](episodes=episodes))
         elif method == "memory.facts":
-            sections_dict = await asyncio.to_thread(self.agent.memory.parse_sections)
+            sections_dict = await self._run_memory_io(self.agent.memory.parse_sections)
             sections = [
                 MemorySectionItem(
                     name=sec_name,
@@ -1925,7 +2046,7 @@ class CleaDaemon:
                 )
                 for sec_name, entries in sections_dict.items()
             ]
-            last_cons, failed_cons = await asyncio.to_thread(self.consolidation.get_status)
+            last_cons, failed_cons = await self._run_memory_io(self.consolidation.get_status)
             await self._respond(
                 ws,
                 req,
@@ -1936,7 +2057,7 @@ class CleaDaemon:
                 ),
             )
         elif method == "memory.archive":
-            entries, raw = await asyncio.to_thread(self.agent.memory.read_archive)
+            entries, raw = await self._run_memory_io(self.agent.memory.read_archive)
             archive_items = [
                 MemoryArchiveItem(
                     id=e.get("id", ""),
@@ -1950,7 +2071,7 @@ class CleaDaemon:
             ]
             await self._respond(ws, req, METHOD_RESULTS[method](entries=archive_items, raw=raw))
         elif method == "memory.status":
-            det = await asyncio.to_thread(self.consolidation.get_detailed_status)
+            det = await self._run_memory_io(self.consolidation.get_detailed_status)
             pending = [
                 ConsolidationSessionStatus(
                     session_id=p["session_id"],
@@ -2036,7 +2157,7 @@ class CleaDaemon:
             )
         elif method == "transcripts.list":
             limit = getattr(req.params, "limit", 50)
-            raw_trs = await asyncio.to_thread(self.agent.memory.list_transcripts, limit=limit)
+            raw_trs = await self._run_memory_io(self.agent.memory.list_transcripts, limit=limit)
             transcripts = [
                 TranscriptSummaryItem(
                     session_id=t.get("session_id", ""),
@@ -2048,7 +2169,7 @@ class CleaDaemon:
             ]
             await self._respond(ws, req, METHOD_RESULTS[method](transcripts=transcripts))
         elif method == "transcripts.get":
-            transcript = await asyncio.to_thread(
+            transcript = await self._run_memory_io(
                 self.agent.memory.get_transcript, req.params.session_id
             )
             if transcript is None:
@@ -2129,7 +2250,9 @@ class CleaDaemon:
             await self._respond(ws, req, METHOD_RESULTS[method](status="ok"))
         elif method == "memory.get_daily":
             try:
-                content = await asyncio.to_thread(self.agent.memory.read_daily_on, req.params.date)
+                content = await self._run_memory_io(
+                    self.agent.memory.read_daily_on, req.params.date
+                )
             except ValueError as exc:
                 await self._respond(ws, req, error=str(exc))
                 return
@@ -2137,7 +2260,7 @@ class CleaDaemon:
                 ws, req, METHOD_RESULTS[method](date=req.params.date, content=content)
             )
         elif method in ("conversations.list", "conversation.list"):
-            conversations = await asyncio.to_thread(self.agent.memory.list_conversations)
+            conversations = await self._run_memory_io(self.agent.memory.list_conversations)
             await self._respond(
                 ws,
                 req,
@@ -2146,7 +2269,7 @@ class CleaDaemon:
         elif method in ("conversations.get", "conversation.get"):
             try:
                 date_val = getattr(req.params, "date", "") or ""
-                turns = await asyncio.to_thread(
+                turns = await self._run_memory_io(
                     self.agent.memory.get_conversation, date_val, req.params.session_id
                 )
             except ValueError as exc:
@@ -2409,7 +2532,7 @@ class CleaDaemon:
                     ),
                 )
             )
-            memory_ctx = await asyncio.to_thread(
+            memory_ctx = await self._run_memory_io(
                 self.agent.memory.build_injected_context,
                 include_voice_tail=True,
                 voice_tail_turns=15,
@@ -2437,7 +2560,7 @@ class CleaDaemon:
                     await self._respond(ws, req, error=str(exc))
                     return
                 if req.params.reason == "transcript_sync":
-                    persisted = await asyncio.to_thread(
+                    persisted = await self._run_memory_io(
                         self._persist_voice_transcript,
                         req_call_id,
                         req.params.transcript,
@@ -2455,7 +2578,7 @@ class CleaDaemon:
                         await self._broadcast_conversation_updated(VOICE_COMPANION_SESSION_ID)
                         await self._broadcast_conversation_updated(req_call_id)
                     return
-                tr = await asyncio.to_thread(self.agent.memory.get_transcript, req_call_id)
+                tr = await self._run_memory_io(self.agent.memory.get_transcript, req_call_id)
                 cons_task = (
                     self._schedule_consolidation_now(req_call_id)
                     if tr and tr.get("messages")
@@ -2516,7 +2639,7 @@ class CleaDaemon:
             self._screen_capture_target = None
 
             # Persist transcript to logs/transcripts/ and schedule consolidation if non-empty
-            persisted = await asyncio.to_thread(
+            persisted = await self._run_memory_io(
                 self._persist_voice_transcript,
                 ended_id,
                 getattr(req.params, "transcript", None),
@@ -2566,7 +2689,7 @@ class CleaDaemon:
         elif method == "voice.history":
             limit = getattr(req.params, "limit", 100) or 100
             limit = max(1, min(int(limit), 500))
-            tail = await asyncio.to_thread(
+            tail = await self._run_memory_io(
                 self.agent.memory.get_voice_companion_tail, max_turns=limit
             )
             items: list[VoiceHistoryMessageItem] = []
@@ -2596,7 +2719,7 @@ class CleaDaemon:
         elif method == "voice.list_conversations":
             limit = getattr(req.params, "limit", 10) or 10
             limit = max(1, min(int(limit), 100))
-            convs_raw = await asyncio.to_thread(self.agent.memory.list_conversations, limit=limit)
+            convs_raw = await self._run_memory_io(self.agent.memory.list_conversations, limit=limit)
             items = [VoiceConversationListItem(**c) for c in convs_raw]
             await self._respond(
                 ws,
@@ -2607,7 +2730,7 @@ class CleaDaemon:
             query = getattr(req.params, "query", "")
             limit = getattr(req.params, "limit", 8) or 8
             limit = max(1, min(int(limit), 50))
-            hits_raw = await asyncio.to_thread(
+            hits_raw = await self._run_memory_io(
                 self.agent.memory.search_conversations, query=query, limit=limit
             )
             hits = [ConversationSearchHit(**hit) for hit in hits_raw]
@@ -2624,7 +2747,7 @@ class CleaDaemon:
             max_turns = getattr(req.params, "max_turns", 40) or 40
             max_turns = max(1, min(int(max_turns), 500))
             try:
-                data = await asyncio.to_thread(
+                data = await self._run_memory_io(
                     self.agent.memory.read_conversation,
                     conversation_id=cid,
                     max_turns=max_turns,
@@ -2662,7 +2785,7 @@ class CleaDaemon:
             query = getattr(req.params, "query", "")
             limit = getattr(req.params, "limit", 10) or 10
             limit = max(1, min(int(limit), 50))
-            hits_raw = await asyncio.to_thread(
+            hits_raw = await self._run_memory_io(
                 self.agent.memory.search_memory, query=query, limit=limit
             )
             hits = [MemorySearchHit(**hit) for hit in hits_raw]
@@ -2690,7 +2813,7 @@ class CleaDaemon:
                 )
                 return
             try:
-                res = await asyncio.to_thread(
+                res = await self._run_memory_io(
                     self.agent.memory.append_to_active_chat,
                     self._active_conversation_id,
                     content=content,
@@ -3212,7 +3335,7 @@ class CleaDaemon:
             return
         section = _resolve_memory_section(req.params.category)
         try:
-            entry = await asyncio.to_thread(
+            entry = await self._run_memory_io(
                 self.agent.memory.add_or_update_entry,
                 text=fact_text,
                 section=section,
@@ -3223,7 +3346,7 @@ class CleaDaemon:
             return
 
         with contextlib.suppress(Exception):
-            await asyncio.to_thread(
+            await self._run_memory_io(
                 self.agent.memory.memory_db.manage_fact,
                 "add",
                 fact_text=entry.text,
@@ -3263,7 +3386,7 @@ class CleaDaemon:
             await self._respond(ws, req, error="query_or_id must not be empty.")
             return
 
-        removed = await asyncio.to_thread(self.agent.memory.remove_entries, query_or_id)
+        removed = await self._run_memory_io(self.agent.memory.remove_entries, query_or_id)
         removed_ids = [e.id for e in removed]
         db_deleted: list[str] = []
         with contextlib.suppress(Exception):
@@ -3276,7 +3399,7 @@ class CleaDaemon:
                     deleted.extend(self.agent.memory.memory_db.delete_fact(query=query_or_id))
                     return list(dict.fromkeys(deleted))
 
-                db_deleted = await asyncio.to_thread(_mirror_delete)
+                db_deleted = await self._run_memory_io(_mirror_delete)
 
         effective_removed_ids = removed_ids if removed_ids else db_deleted
         if effective_removed_ids:
@@ -3301,7 +3424,7 @@ class CleaDaemon:
 
     async def _handle_memory_search_episodic(self, conn: _Connection, req: Any) -> None:
         ws = conn.ws
-        hits_raw = await asyncio.to_thread(
+        hits_raw = await self._run_memory_io(
             self.agent.memory.search_episodic_memory,
             req.params.query,
             limit=req.params.limit,
@@ -3318,7 +3441,7 @@ class CleaDaemon:
         ws = conn.ws
         p = req.params
         try:
-            res = await asyncio.to_thread(
+            res = await self._run_memory_io(
                 self.agent.memory.manage_fact,
                 p.action,
                 fact_text=p.fact_text,
@@ -3375,7 +3498,7 @@ class CleaDaemon:
 
     async def _handle_memory_list_facts(self, conn: _Connection, req: Any) -> None:
         ws = conn.ws
-        facts = await asyncio.to_thread(
+        facts = await self._run_memory_io(
             self.agent.memory.list_active_facts,
             limit=req.params.limit,
             category=req.params.category,
@@ -3391,7 +3514,7 @@ class CleaDaemon:
     async def _handle_activity_list(self, conn: _Connection, req: Any) -> None:
         ws = conn.ws
         limit = getattr(req.params, "limit", 10) or 10
-        raw_tasks = await asyncio.to_thread(self.agent.memory.load_background_tasks)
+        raw_tasks = await self._run_memory_io(self.agent.memory.load_background_tasks)
         records: dict[str, dict[str, Any]] = dict(raw_tasks)
         for tid, rec in list(self._recent_task_records.items()):
             records[tid] = dict(rec)
@@ -3449,18 +3572,18 @@ class CleaDaemon:
             session_id = meta.get("session_id")
             self._cancelled_task_ids.add(task_id)
             handle.cancel()
+            persist_task = self._schedule_record_background_task(
+                task_id=task_id,
+                title=title,
+                status="cancelled",
+                started_at=started_at,
+                finished_at=now_iso,
+                kind=kind,
+                detail="Cancelled by user",
+                session_id=session_id,
+            )
             with contextlib.suppress(Exception):
-                await asyncio.to_thread(
-                    self.agent.memory.record_background_task,
-                    task_id=task_id,
-                    title=title,
-                    status="cancelled",
-                    started_at=started_at,
-                    finished_at=now_iso,
-                    kind=kind,
-                    detail="Cancelled by user",
-                    session_id=session_id,
-                )
+                await persist_task
             await self._broadcast(
                 TaskStatusEvent(
                     session_id=session_id,
@@ -3487,7 +3610,7 @@ class CleaDaemon:
             )
             return
 
-        existing = (await asyncio.to_thread(self.agent.memory.load_background_tasks)).get(task_id)
+        existing = (await self._run_memory_io(self.agent.memory.load_background_tasks)).get(task_id)
         if existing is not None:
             prev_status = str(existing.get("status", ""))
             if prev_status in ("running", "queued"):
@@ -3495,8 +3618,7 @@ class CleaDaemon:
                 kind = str(existing.get("kind") or "background_task")
                 started_at = str(existing.get("started_at") or now_iso)
                 session_id = existing.get("session_id")
-                await asyncio.to_thread(
-                    self.agent.memory.record_background_task,
+                persist_task = self._schedule_record_background_task(
                     task_id=task_id,
                     title=title,
                     status="cancelled",
@@ -3506,6 +3628,8 @@ class CleaDaemon:
                     detail="Cancelled by user",
                     session_id=session_id,
                 )
+                with contextlib.suppress(Exception):
+                    await persist_task
                 await self._broadcast(
                     TaskStatusEvent(
                         session_id=session_id,
@@ -5578,19 +5702,18 @@ class CleaDaemon:
 
         async def task_status(status: str, detail: str | None = None) -> None:
             finished_at = None if status == "running" else _now_iso()
+            persist_task: asyncio.Task[Any] | None = None
             if broadcast_all_ui:
-                with contextlib.suppress(Exception):
-                    await asyncio.to_thread(
-                        self.agent.memory.record_background_task,
-                        task_id=request_id,
-                        title=title,
-                        status=status,
-                        started_at=started_at,
-                        finished_at=finished_at,
-                        kind="chat_turn",
-                        detail=detail,
-                        session_id=session.id,
-                    )
+                persist_task = self._schedule_record_background_task(
+                    task_id=request_id,
+                    title=title,
+                    status=status,
+                    started_at=started_at,
+                    finished_at=finished_at,
+                    kind="chat_turn",
+                    detail=detail,
+                    session_id=session.id,
+                )
             await broadcast_session_event(
                 TaskStatusEvent(
                     request_id=request_id,
@@ -5606,6 +5729,9 @@ class CleaDaemon:
                     ),
                 ),
             )
+            if persist_task is not None and status in ("succeeded", "failed", "cancelled"):
+                with contextlib.suppress(Exception):
+                    await persist_task
 
         async def on_text_delta(delta: str) -> None:
             if not delta:
@@ -5836,18 +5962,16 @@ class CleaDaemon:
 
         async def task_status(status: str, detail: str | None = None) -> None:
             finished_at = None if status == "running" else _now_iso()
-            with contextlib.suppress(Exception):
-                await asyncio.to_thread(
-                    self.agent.memory.record_background_task,
-                    task_id=req.id,
-                    title=title,
-                    status=status,
-                    started_at=started_at,
-                    finished_at=finished_at,
-                    kind="agent_run",
-                    detail=detail,
-                    session_id=session.id,
-                )
+            persist_task = self._schedule_record_background_task(
+                task_id=req.id,
+                title=title,
+                status=status,
+                started_at=started_at,
+                finished_at=finished_at,
+                kind="agent_run",
+                detail=detail,
+                session_id=session.id,
+            )
             await self._broadcast(
                 TaskStatusEvent(
                     request_id=req.id,
@@ -5863,6 +5987,9 @@ class CleaDaemon:
                     ),
                 )
             )
+            if status in ("succeeded", "failed", "cancelled"):
+                with contextlib.suppress(Exception):
+                    await persist_task
 
         def risk_of(name: str, arguments: dict[str, Any] | None = None) -> str:
             norm_name = (name or "").strip().lower()
@@ -6058,16 +6185,14 @@ def build_daemon(
 ) -> CleaDaemon:
     """Assemble a CleaDaemon wired with default memory, tools, and Gemini provider."""
     resolved_memory = memory or MemoryStore()
-    resolved_registry = registry or ToolRegistry()
+    data_base_dir = _resolve_data_base_dir(resolved_memory.base_dir)
+    resolved_registry = registry or ToolRegistry(
+        audit_logger=AuditLogger(log_path=data_base_dir / "logs" / "audit.jsonl")
+    )
     if timer_manager is not None:
         resolved_timer_manager = timer_manager
     else:
-        timer_dir = (
-            resolved_memory.base_dir.parent
-            if resolved_memory.base_dir.name == "memory"
-            else resolved_memory.base_dir
-        )
-        resolved_timer_manager = TimerManager(storage_path=timer_dir / "timers.json")
+        resolved_timer_manager = TimerManager(storage_path=data_base_dir / "timers.json")
     if not resolved_registry.list_definitions():
         register_builtin_tools(resolved_registry)
     try:
@@ -6125,6 +6250,7 @@ def build_daemon(
         db=resolved_memory.memory_db,
         provider=resolved_consolidation_provider,
         llm_timeout_seconds=max(20.0, mem_llm_timeout_s) if mem_llm_timeout_s is not None else 20.0,
+        io_runner=getattr(resolved_memory, "run_io", None),
     )
     agent = AgentLoop(
         provider=resolved_provider,
@@ -6160,8 +6286,8 @@ def build_daemon(
 
 def daemon_log_path(data_dir: Path | None = None) -> Path:
     """Return the path to the rotating background daemon log file."""
-    mem = MemoryStore(base_dir=data_dir)
-    return mem.base_dir / "logs" / "daemon.log"
+    base = (data_dir or default_data_dir()).expanduser().resolve()
+    return _resolve_data_base_dir(base) / "logs" / "daemon.log"
 
 
 def configure_daemon_logging(*, background: bool, data_dir: Path | None = None) -> Path | None:
