@@ -199,6 +199,17 @@ def _to_openai_response_format(
     return None
 
 
+def _encode_message_image_base64(msg: Message, image_bytes: bytes) -> str:
+    """Base64-encode a message image once per Message instance without global retention."""
+    cached = getattr(msg, "_image_b64_cache", None)
+    img_id = id(image_bytes)
+    if cached is not None and cached[0] == img_id:
+        return cached[1]
+    encoded = base64.b64encode(image_bytes).decode("ascii")
+    msg._image_b64_cache = (img_id, encoded)
+    return encoded
+
+
 def _to_openai_messages(
     messages: list[Message],
     system_prompt: str,
@@ -209,9 +220,10 @@ def _to_openai_messages(
 
     for msg in messages:
         if msg.role == "user":
-            if getattr(msg, "image_bytes", None):
+            img_bytes = getattr(msg, "image_bytes", None)
+            if img_bytes:
                 mime = getattr(msg, "image_mime_type", None) or "image/png"
-                b64 = base64.b64encode(msg.image_bytes).decode("ascii")
+                b64 = _encode_message_image_base64(msg, img_bytes)
                 wire.append(
                     {
                         "role": "user",

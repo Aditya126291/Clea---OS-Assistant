@@ -1875,10 +1875,13 @@ class CleaDaemon:
             )
         elif method == "memory.get":
             memory = self.agent.memory
-            long_term, days = await asyncio.to_thread(
-                lambda: (memory.read_long_term(), memory.list_days())
+            long_term, days, (last_cons, failed_cons) = await asyncio.to_thread(
+                lambda: (
+                    memory.read_long_term(),
+                    memory.list_days(),
+                    self.consolidation.get_status(),
+                )
             )
-            last_cons, failed_cons = self.consolidation.get_status()
             await self._respond(
                 ws,
                 req,
@@ -1920,7 +1923,7 @@ class CleaDaemon:
                 )
                 for sec_name, entries in sections_dict.items()
             ]
-            last_cons, failed_cons = self.consolidation.get_status()
+            last_cons, failed_cons = await asyncio.to_thread(self.consolidation.get_status)
             await self._respond(
                 ws,
                 req,
@@ -1945,7 +1948,7 @@ class CleaDaemon:
             ]
             await self._respond(ws, req, METHOD_RESULTS[method](entries=archive_items, raw=raw))
         elif method == "memory.status":
-            det = self.consolidation.get_detailed_status()
+            det = await asyncio.to_thread(self.consolidation.get_detailed_status)
             pending = [
                 ConsolidationSessionStatus(
                     session_id=p["session_id"],

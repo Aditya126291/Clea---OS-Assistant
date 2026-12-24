@@ -869,8 +869,34 @@ def snapshot_progress_signature(
 
 
 _NON_CLICK_UI_ACTIONS: frozenset[str] = frozenset(
-    {"type", "set_value", "clear", "scroll", "hover", "focus"}
+    {
+        "type",
+        "type_text",
+        "set_value",
+        "clear",
+        "scroll",
+        "hover",
+        "focus",
+        "wait",
+        "press_keys",
+        "hotkey",
+        "move",
+        "drag",
+    }
 )
+
+
+def _is_click_like_batch_step(step: dict[str, Any]) -> bool:
+    op = str(step.get("op") or "").strip().lower()
+    gui_act = str(step.get("gui_action") or "").strip().lower()
+    action = str(step.get("action") or "").strip().lower()
+    if op in {"", "ui_act", "act"}:
+        effective = action or "click"
+    elif op == "gui_action":
+        effective = gui_act or action or "click"
+    else:
+        effective = op
+    return effective not in _NON_CLICK_UI_ACTIONS
 
 
 def should_escalate_view_unchanged(
@@ -904,9 +930,7 @@ def should_escalate_view_unchanged(
         steps = args.get("steps")
         if isinstance(steps, list) and steps:
             has_click_like = any(
-                isinstance(s, dict)
-                and str(s.get("action") or "click").strip().lower() not in _NON_CLICK_UI_ACTIONS
-                for s in steps
+                isinstance(s, dict) and _is_click_like_batch_step(s) for s in steps
             )
             if not has_click_like:
                 return False
