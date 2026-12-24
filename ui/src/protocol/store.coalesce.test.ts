@@ -39,6 +39,14 @@ class DeferredSocket implements WebSocketLike {
     );
   }
 
+  respondError(id: string, error: string): void {
+    this.onmessage?.(
+      new MessageEvent("message", {
+        data: JSON.stringify({ frame_type: "response", id, ok: false, error }),
+      }),
+    );
+  }
+
   emitEvent(event: string, data: unknown): void {
     this.onmessage?.(
       new MessageEvent("message", {
@@ -241,5 +249,295 @@ describe("useCleaStore coalesceLoad trailing refresh", () => {
     await flushMicrotasks();
 
     expect(useCleaStore.getState().conversations).toEqual([]);
+  });
+
+  it("conversation_deleted optimistically updates transcripts/selections, refreshes memory+transcripts, and resets pinned/errored chat state", async () => {
+    const sock = new DeferredSocket();
+    useCleaStore.getState().connect({
+      resolveConnection: async () => ({
+        ok: true,
+        info: { token: "tok", wsUrl: "ws://127.0.0.1:8765" },
+      }),
+      createWebSocket: () => sock,
+    });
+    await flushMicrotasks();
+    sock.open();
+    await flushMicrotasks();
+
+    // Seed active/errored session, conversations, transcripts, and selected items
+    useCleaStore.setState({
+      sessionId: "sess-del",
+      resumedSessionId: "sess-del",
+      resumeError: "Conversation sess-del not found.",
+      conversations: [
+        {
+          session_id: "sess-del",
+          title: "To Delete",
+          turns: 1,
+          date: "2026-12-24",
+          last_time: "19:26",
+        },
+        {
+          session_id: "sess-keep",
+          title: "Keep Me",
+          turns: 2,
+          date: "2026-12-24",
+          last_time: "19:30",
+        },
+      ],
+      transcripts: [
+        {
+          session_id: "sess-del",
+          title: "To Delete",
+          started_at: "2026-12-24T19:26:00Z",
+          message_count: 2,
+        },
+        {
+          session_id: "sess-keep",
+          title: "Keep Me",
+          started_at: "2026-12-24T19:30:00Z",
+          message_count: 4,
+        },
+      ],
+      selectedTranscript: {
+        session_id: "sess-del",
+        title: "To Delete",
+        started_at: "2026-12-24T19:26:00Z",
+        messages: [],
+      },
+      selectedConversation: {
+        date: "2026-12-24",
+        sessionId: "sess-del",
+        title: "To Delete",
+        turns: [],
+      },
+      memoryDays: ["2026-12-24"],
+      selectedMemoryDay: "2026-12-24",
+      memoryDailyContent: "## 19:26 (session `sess-del`)",
+    });
+
+    // Clear initial startup RPCs and start an in-flight loadTranscripts + loadMemory
+    sock.sent.length = 0;
+    const inflightTr = useCleaStore.getState().loadTranscripts();
+    const inflightMem = useCleaStore.getState().loadMemory();
+    await flushMicrotasks();
+
+    // Emit conversation_deleted for sess-del
+    sock.emitEvent("conversation_deleted", { session_ids: ["sess-del"], all: false });
+    await flushMicrotasks();
+
+    // Optimistic state updates happened immediately
+    const st = useCleaStore.getState();
+    expect(st.conversations.map((c) => c.session_id)).toEqual(["sess-keep"]);
+    expect(st.transcripts.map((t) => t.session_id)).toEqual(["sess-keep"]);
+    expect(st.selectedTranscript).toBeNull();
+    expect(st.selectedConversation).toBeNull();
+    // Pinned / errored chat state reset via newSession() without leaving resumeError stuck
+    expect(st.resumeError).toBeNull();
+    expect(st.resumedSessionId).toBeNull();
+    expect(sock.sent.some((r) => r.method === "session.new")).toBe(true);
+
+    // Resolve first-wave in-flight transcripts.list & memory RPCs with stale pre-delete data
+    const firstWave = [...sock.sent];
+    for (const req of firstWave) {
+      if (req.method === "transcripts.list") {
+        sock.respond(req.id, {
+          transcripts: [
+            {
+              session_id: "sess-del",
+              title: "To Delete",
+              started_at: "2026-12-24T19:26:00Z",
+              message_count: 2,
+            },
+            {
+              session_id: "sess-keep",
+              title: "Keep Me",
+              started_at: "2026-12-24T19:30:00Z",
+              message_count: 4,
+            },
+          ],
+        });
+      } else if (req.method === "memory.get") {
+        sock.respond(req.id, { long_term: "", days: ["2026-12-24"] });
+      } else if (req.method === "memory.episodes") {
+        sock.respond(req.id, { episodes: [] });
+      } else if (req.method === "memory.facts") {
+        sock.respond(req.id, { sections: [] });
+      } else if (req.method === "memory.archive") {
+        sock.respond(req.id, { entries: [], raw: "" });
+      } else if (req.method === "memory.status") {
+        sock.respond(req.id, { pending: [], failed: [] });
+      } else if (req.method === "session.new") {
+        sock.respond(req.id, { session_id: "sess-fresh" });
+      }
+    }
+    await flushMicrotasks();
+
+    // First-wave memory.get triggers memory.get_daily for 2026-12-24; resolve it
+    for (const req of sock.sent.filter((r) => r.method === "memory.get_daily")) {
+      sock.respond(req.id, { date: "2026-12-24", content: "stale daily" });
+    }
+    await flushMicrotasks();
+
+    // Coalesced trailing refreshes MUST have fired for both transcripts.list and memory.get!
+    const trReqs = sock.sent.filter((r) => r.method === "transcripts.list");
+    const memReqs = sock.sent.filter((r) => r.method === "memory.get");
+    expect(trReqs).toHaveLength(2);
+    expect(memReqs).toHaveLength(2);
+
+    // Resolve trailing refreshes with pruned post-delete data
+    sock.respond(trReqs[1].id, {
+      transcripts: [
+        {
+          session_id: "sess-keep",
+          title: "Keep Me",
+          started_at: "2026-12-24T19:30:00Z",
+          message_count: 4,
+        },
+      ],
+    });
+    sock.respond(memReqs[1].id, { long_term: "", days: [] });
+    for (const req of sock.sent) {
+      if (req.method === "memory.episodes") sock.respond(req.id, { episodes: [] });
+      if (req.method === "memory.facts") sock.respond(req.id, { sections: [] });
+      if (req.method === "memory.archive") sock.respond(req.id, { entries: [], raw: "" });
+      if (req.method === "memory.status") sock.respond(req.id, { pending: [], failed: [] });
+    }
+    await Promise.all([inflightTr, inflightMem]);
+    await flushMicrotasks();
+
+    const finalState = useCleaStore.getState();
+    expect(finalState.transcripts.map((t) => t.session_id)).toEqual(["sess-keep"]);
+    expect(finalState.memoryDays).toEqual([]);
+    expect(finalState.selectedMemoryDay).toBeNull();
+    expect(finalState.memoryDailyContent).toBe("");
+    expect(finalState.sessionId).toBe("sess-fresh");
+    expect(finalState.resumeError).toBeNull();
+  });
+
+  it("conversation_deleted with all=true resets when resumedSessionId or resumeError is set even if sessionId is null", async () => {
+    const sock = new DeferredSocket();
+    useCleaStore.getState().connect({
+      resolveConnection: async () => ({
+        ok: true,
+        info: { token: "tok", wsUrl: "ws://127.0.0.1:8765" },
+      }),
+      createWebSocket: () => sock,
+    });
+    await flushMicrotasks();
+    sock.open();
+    await flushMicrotasks();
+
+    useCleaStore.setState({
+      sessionId: null,
+      resumedSessionId: "sess-orphan",
+      resumeError: "Conversation sess-orphan not found.",
+      transcripts: [
+        {
+          session_id: "sess-orphan",
+          title: "Orphan",
+          started_at: "2026-12-24T19:26:00Z",
+          message_count: 2,
+        },
+      ],
+      selectedTranscript: {
+        session_id: "sess-orphan",
+        title: "Orphan",
+        started_at: "2026-12-24T19:26:00Z",
+        messages: [],
+      },
+    });
+    sock.sent.length = 0;
+
+    sock.emitEvent("conversation_deleted", { session_ids: [], all: true });
+    await flushMicrotasks();
+
+    const st = useCleaStore.getState();
+    expect(st.conversations).toEqual([]);
+    expect(st.transcripts).toEqual([]);
+    expect(st.selectedTranscript).toBeNull();
+    expect(st.resumedSessionId).toBeNull();
+    expect(st.resumeError).toBeNull();
+    expect(sock.sent.some((r) => r.method === "session.new")).toBe(true);
+    expect(sock.sent.some((r) => r.method === "transcripts.list")).toBe(true);
+    expect(sock.sent.some((r) => r.method === "memory.get")).toBe(true);
+  });
+
+  it("clears stale pinned/errored chat state via newSession when deleteConversation or openConversation hits not found", async () => {
+    const sock = new DeferredSocket();
+    useCleaStore.getState().connect({
+      resolveConnection: async () => ({
+        ok: true,
+        info: { token: "tok", wsUrl: "ws://127.0.0.1:8765" },
+      }),
+      createWebSocket: () => sock,
+    });
+    await flushMicrotasks();
+    sock.open();
+    await flushMicrotasks();
+
+    // 1. deleteConversation hits "not found" on a session pinned in sessionId/resumedSessionId
+    useCleaStore.setState({
+      sessionId: "sess-ghost",
+      resumedSessionId: "sess-ghost",
+      resumeError: "Conversation sess-ghost not found.",
+      conversations: [
+        {
+          session_id: "sess-ghost",
+          title: "Ghost",
+          turns: 1,
+          date: "2026-12-24",
+          last_time: "19:26",
+        },
+      ],
+      transcripts: [
+        {
+          session_id: "sess-ghost",
+          title: "Ghost",
+          started_at: "2026-12-24T19:26:00Z",
+          message_count: 2,
+        },
+      ],
+    });
+    sock.sent.length = 0;
+
+    const delPromise = useCleaStore.getState().deleteConversation("sess-ghost", false);
+    await flushMicrotasks();
+    const delReq = sock.sent.find((r) => r.method === "conversation.delete");
+    expect(delReq).toBeDefined();
+    sock.respondError(delReq!.id, "Transcript for session sess-ghost not found.");
+    await delPromise;
+    await flushMicrotasks();
+
+    const afterDel = useCleaStore.getState();
+    expect(afterDel.conversations).toEqual([]);
+    expect(afterDel.transcripts).toEqual([]);
+    expect(afterDel.resumeError).toBeNull();
+    expect(afterDel.lastError).toBeNull();
+    expect(afterDel.resumedSessionId).toBeNull();
+    expect(sock.sent.some((r) => r.method === "session.new")).toBe(true);
+    expect(sock.sent.some((r) => r.method === "transcripts.list")).toBe(true);
+    expect(sock.sent.some((r) => r.method === "memory.get")).toBe(true);
+
+    // 2. openConversation hits "not found" -> clears stale session instead of leaving resumeError stuck
+    sock.sent.length = 0;
+    const openPromise = useCleaStore.getState().openConversation({
+      session_id: "sess-missing",
+      title: "Missing",
+      turns: 1,
+      date: "2026-12-24",
+      last_time: "19:26",
+    });
+    await flushMicrotasks();
+    const resumeReq = sock.sent.find((r) => r.method === "conversation.resume");
+    expect(resumeReq).toBeDefined();
+    sock.respondError(resumeReq!.id, "Conversation sess-missing not found.");
+    await openPromise;
+    await flushMicrotasks();
+
+    const afterOpen = useCleaStore.getState();
+    expect(afterOpen.resumeError).toBeNull();
+    expect(afterOpen.resumedSessionId).toBeNull();
+    expect(sock.sent.some((r) => r.method === "session.new")).toBe(true);
   });
 });

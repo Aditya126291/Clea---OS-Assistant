@@ -166,6 +166,7 @@ class MemoryStore:
         self.long_term_path = self.memory_dir / "MEMORY.md"
         self.archive_path = self.memory_dir / "MEMORY_ARCHIVE.md"
         self.backup_legacy_dir = self.memory_dir / "backup_legacy_logs"
+        self.legacy_migration_marker_path = self.memory_dir / ".legacy_daily_logs_migrated"
         self.background_tasks_path = self.memory_dir / "background_tasks.json"
         self.embeddings_path = self.memory_dir / "embeddings.json"
         self.embedding_store = EmbeddingStore(self.embeddings_path)
@@ -281,6 +282,37 @@ class MemoryStore:
                 summary_map[sid] = summary
         return summary_map
 
+    def _mark_legacy_migration_complete(self) -> None:
+        """Persist a one-time marker indicating legacy daily-log migration is complete."""
+        if self.legacy_migration_marker_path.exists():
+            return
+        try:
+            self.memory_dir.mkdir(parents=True, exist_ok=True)
+            tmp = self.legacy_migration_marker_path.with_name(
+                f"{self.legacy_migration_marker_path.name}.tmp.{uuid4().hex}"
+            )
+            tmp.write_text(
+                json.dumps(
+                    {
+                        "migrated_at": datetime.now().astimezone().isoformat(),
+                        "version": 1,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            _atomic_replace_file(tmp, self.legacy_migration_marker_path)
+        except Exception as exc:
+            logger.debug("Could not write legacy migration marker: %s", exc)
+
+    def _allow_legacy_daily_log_fallback(self) -> bool:
+        """Allow daily-log conversation fallback only for unmigrated legacy stores."""
+        if self.legacy_migration_marker_path.exists():
+            return False
+        if self.transcripts_dir.is_dir():
+            return False
+        return True
+
     def ensure_initialized(self) -> None:
         """Create directories and default MEMORY.md if missing (idempotent fast-path)."""
         if self._initialized and self.long_term_path.exists() and self.db_path.exists():
@@ -288,10 +320,17 @@ class MemoryStore:
         with self._init_lock:
             if self._initialized and self.long_term_path.exists() and self.db_path.exists():
                 return
+            had_transcripts_dir = self.transcripts_dir.is_dir()
             self.memory_dir.mkdir(parents=True, exist_ok=True)
             self.episodes_dir.mkdir(parents=True, exist_ok=True)
             self.transcripts_dir.mkdir(parents=True, exist_ok=True)
             self.trash_dir.mkdir(parents=True, exist_ok=True)
+
+            # If structured transcripts storage already existed before this startup,
+            # mark legacy migration complete so deleted transcripts are never
+            # resurrected from historical daily logs on upgrade/restart.
+            if had_transcripts_dir and not self.legacy_migration_marker_path.exists():
+                self._mark_legacy_migration_complete()
 
             # Migrate legacy root MEMORY.md if present
             legacy_root_long_term = self.base_dir / "MEMORY.md"
@@ -1236,6 +1275,7 @@ class MemoryStore:
         with path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(msg_obj, ensure_ascii=False) + "\n")
 
+        self._mark_legacy_migration_complete()
         with self._cache_lock:
             self._transcript_meta_cache.pop(str(path), None)
         return path
@@ -1368,6 +1408,7 @@ class MemoryStore:
                 }
                 handle.write(json.dumps(msg_obj, ensure_ascii=False) + "\n")
 
+        self._mark_legacy_migration_complete()
         try:
             self.update_transcript_header(VOICE_COMPANION_SESSION_ID)
         except Exception:
@@ -1500,6 +1541,150 @@ class MemoryStore:
             self._transcript_meta_cache.pop(str(path), None)
         return header
 
+    def _prune_daily_log_blocks(
+        self,
+        session_ids: list[str] | set[str],
+        *,
+        backup_in_trash: bool = True,
+    ) -> dict[str, dict[str, list[str]]]:
+        """Atomically prune exact session_id blocks from memory/YYYY-MM-DD.md files.
+
+        Preserves all other sessions and notes cleanly, removes day files that become
+        empty (or header-only), and optionally writes per-session undo backups to trash.
+        """
+        target_sids = {
+            sid for sid in session_ids if sid and sid != VOICE_COMPANION_SESSION_ID
+        }
+        if not target_sids:
+            return {}
+
+        if backup_in_trash and self.trash_dir.is_dir():
+            for sid in target_sids:
+                (self.trash_dir / f"{sid}.daily.json").unlink(missing_ok=True)
+
+        if not self.memory_dir.is_dir():
+            return {}
+
+        pruned_by_session: dict[str, dict[str, list[str]]] = {}
+        day_files = sorted(
+            [p for p in self.memory_dir.glob("*.md") if _DAY_RE.fullmatch(p.stem)]
+        )
+
+        for day_file in day_files:
+            day = day_file.stem
+            try:
+                content = day_file.read_text(encoding="utf-8")
+            except Exception as exc:
+                logger.warning("Error reading daily log %s during prune: %s", day_file, exc)
+                continue
+
+            matches = list(_HEADING_RE.finditer(content))
+            if not matches:
+                continue
+
+            preamble = content[: matches[0].start()]
+            kept_blocks: list[str] = []
+            file_modified = False
+
+            for idx, match in enumerate(matches):
+                end = matches[idx + 1].start() if idx + 1 < len(matches) else len(content)
+                sid = match.group("sid")
+                raw_block = content[match.start() : end].strip()
+                if sid in target_sids:
+                    pruned_by_session.setdefault(sid, {}).setdefault(day, []).append(raw_block)
+                    file_modified = True
+                else:
+                    kept_blocks.append(raw_block)
+
+            if not file_modified:
+                continue
+
+            preamble_stripped = preamble.strip()
+            try:
+                if kept_blocks:
+                    if preamble_stripped:
+                        new_content = (
+                            f"{preamble_stripped}\n\n" + "\n\n".join(kept_blocks) + "\n"
+                        )
+                    else:
+                        new_content = "\n\n".join(kept_blocks) + "\n"
+                    tmp_path = day_file.with_name(f"{day_file.name}.tmp.{uuid4().hex}")
+                    tmp_path.write_text(new_content, encoding="utf-8")
+                    _atomic_replace_file(tmp_path, day_file)
+                else:
+                    is_header_only = not preamble_stripped or bool(
+                        re.fullmatch(
+                            rf"#\s+Daily Log\s+[—-]\s+{re.escape(day)}",
+                            preamble_stripped,
+                        )
+                    )
+                    if is_header_only:
+                        day_file.unlink(missing_ok=True)
+                    else:
+                        tmp_path = day_file.with_name(f"{day_file.name}.tmp.{uuid4().hex}")
+                        tmp_path.write_text(preamble_stripped + "\n", encoding="utf-8")
+                        _atomic_replace_file(tmp_path, day_file)
+            except Exception as exc:
+                logger.warning("Error updating daily log %s during prune: %s", day_file, exc)
+
+        if backup_in_trash and pruned_by_session:
+            self.trash_dir.mkdir(parents=True, exist_ok=True)
+            for sid, days_map in pruned_by_session.items():
+                backup_path = self.trash_dir / f"{sid}.daily.json"
+                tmp_backup = backup_path.with_name(f"{sid}.daily.json.tmp.{uuid4().hex}")
+                try:
+                    tmp_backup.write_text(
+                        json.dumps(
+                            {"session_id": sid, "days": days_map},
+                            ensure_ascii=False,
+                        ),
+                        encoding="utf-8",
+                    )
+                    _atomic_replace_file(tmp_backup, backup_path)
+                except Exception as exc:
+                    logger.warning(
+                        "Could not write daily-log undo backup for session %s: %s", sid, exc
+                    )
+
+        return pruned_by_session
+
+    def _restore_daily_log_from_trash(self, session_id: str) -> bool:
+        """Restore pruned daily-log block(s) for a session from trash atomically."""
+        daily_backup = self.trash_dir / f"{session_id}.daily.json"
+        if not daily_backup.exists():
+            return False
+        try:
+            data = json.loads(daily_backup.read_text(encoding="utf-8"))
+            days_map = data.get("days")
+            if isinstance(days_map, dict):
+                self.memory_dir.mkdir(parents=True, exist_ok=True)
+                for day, raw_blocks in sorted(days_map.items()):
+                    if not isinstance(day, str) or not isinstance(raw_blocks, list):
+                        continue
+                    parse_day(day)
+                    blocks = [str(b).strip() for b in raw_blocks if str(b).strip()]
+                    if not blocks:
+                        continue
+                    day_path = self.memory_dir / f"{day}.md"
+                    if not day_path.exists():
+                        new_content = f"# Daily Log — {day}\n\n" + "\n\n".join(blocks) + "\n"
+                    else:
+                        current_text = day_path.read_text(encoding="utf-8")
+                        to_add = [b for b in blocks if b not in current_text]
+                        if not to_add:
+                            continue
+                        base = current_text.rstrip()
+                        prefix = f"{base}\n\n" if base else f"# Daily Log — {day}\n\n"
+                        new_content = prefix + "\n\n".join(to_add) + "\n"
+                    tmp_path = day_path.with_name(f"{day_path.name}.tmp.{uuid4().hex}")
+                    tmp_path.write_text(new_content, encoding="utf-8")
+                    _atomic_replace_file(tmp_path, day_path)
+            daily_backup.unlink(missing_ok=True)
+            return True
+        except Exception as exc:
+            logger.warning("Could not restore daily log for session %s: %s", session_id, exc)
+            return False
+
     def delete_transcript(self, session_id: str, *, delete_episodes: bool = False) -> Path:
         """Soft delete a transcript into the trash folder, optionally deleting episode summary."""
         self.validate_session_id(session_id)
@@ -1525,8 +1710,13 @@ class MemoryStore:
         }
         meta_path.write_text(json.dumps(meta_data), encoding="utf-8")
 
+        self._mark_legacy_migration_complete()
+        self._prune_daily_log_blocks([session_id], backup_in_trash=True)
+
         if delete_episodes:
             self.delete_episode(session_id, backup_in_trash=True)
+        else:
+            (self.trash_dir / f"{session_id}.episode.json").unlink(missing_ok=True)
 
         return dst_path
 
@@ -1534,7 +1724,7 @@ class MemoryStore:
         """Soft delete all transcripts into trash, excluding Voice Companion."""
         self.trash_dir.mkdir(parents=True, exist_ok=True)
         now_ts = time.time()
-        count = 0
+        deleted_sids: list[str] = []
         if self.transcripts_dir.is_dir():
             for p in self.transcripts_dir.glob("*.jsonl"):
                 if p.stem == VOICE_COMPANION_SESSION_ID:
@@ -1553,8 +1743,12 @@ class MemoryStore:
                     "delete_episodes": False,
                 }
                 meta_path.write_text(json.dumps(meta_data), encoding="utf-8")
-                count += 1
-        return count
+                (self.trash_dir / f"{sid}.episode.json").unlink(missing_ok=True)
+                deleted_sids.append(sid)
+        self._mark_legacy_migration_complete()
+        if deleted_sids:
+            self._prune_daily_log_blocks(deleted_sids, backup_in_trash=True)
+        return len(deleted_sids)
 
     def undo_delete_transcript(self, session_id: str | None = None) -> list[str]:
         """Restore transcript(s) from trash back to transcripts directory."""
@@ -1575,6 +1769,7 @@ class MemoryStore:
                 with self._cache_lock:
                     self._transcript_meta_cache.pop(str(dst), None)
                 self._restore_episode_from_trash(session_id)
+                self._restore_daily_log_from_trash(session_id)
                 (self.trash_dir / f"{session_id}.meta.json").unlink(missing_ok=True)
                 restored.append(session_id)
         else:
@@ -1589,6 +1784,7 @@ class MemoryStore:
                     with self._cache_lock:
                         self._transcript_meta_cache.pop(str(dst), None)
                     self._restore_episode_from_trash(sid)
+                    self._restore_daily_log_from_trash(sid)
                     (self.trash_dir / f"{sid}.meta.json").unlink(missing_ok=True)
                     restored.append(sid)
                 except Exception:
@@ -1616,6 +1812,7 @@ class MemoryStore:
                     p.unlink(missing_ok=True)
                     meta_path.unlink(missing_ok=True)
                     (self.trash_dir / f"{sid}.episode.json").unlink(missing_ok=True)
+                    (self.trash_dir / f"{sid}.daily.json").unlink(missing_ok=True)
                     count += 1
                 except Exception as exc:
                     logger.warning("Could not purge trash file %s: %s", p, exc)
@@ -2107,6 +2304,9 @@ class MemoryStore:
             pinned_list = [c for c in conversations if c.get("pinned")]
             unpinned_list = [c for c in conversations if not c.get("pinned")]
             return pinned_list + unpinned_list
+
+        if not self._allow_legacy_daily_log_fallback():
+            return []
 
         for day in self.list_days():
             by_session: dict[str, dict[str, Any]] = {}
@@ -2698,6 +2898,7 @@ class MemoryStore:
             }
             with path.open("w", encoding="utf-8") as handle:
                 handle.write(json.dumps(header, ensure_ascii=False) + "\n")
+            self._mark_legacy_migration_complete()
         else:
             self.update_transcript_header(session_id, title=clean_title)
 
@@ -2776,6 +2977,9 @@ class MemoryStore:
                 )
             return turns
 
+        if not self._allow_legacy_daily_log_fallback():
+            return []
+
         return [
             {"time": time, "user": user, "assistant": assistant}
             for sid, time, user, assistant in _parse_turns(self.read_daily_on(day))
@@ -2783,7 +2987,9 @@ class MemoryStore:
         ]
 
     def migrate_legacy_daily_logs(self) -> dict[str, int]:
-        """Convert existing memory/YYYY-MM-DD.md logs into logs/transcripts/ idempotently."""
+        """Convert existing memory/YYYY-MM-DD.md logs into logs/transcripts/ once."""
+        if self.legacy_migration_marker_path.exists():
+            return {"migrated_sessions": 0, "migrated_files": 0}
         if not self.memory_dir.is_dir():
             return {"migrated_sessions": 0, "migrated_files": 0}
 
@@ -2888,6 +3094,7 @@ class MemoryStore:
                 shutil.copyfile(f, bak_dest)
             migrated_files += 1
 
+        self._mark_legacy_migration_complete()
         log_fn = logger.info if migrated_sessions > 0 else logger.debug
         log_fn(
             "Legacy daily log migration complete: %d sessions from %d files",

@@ -199,7 +199,7 @@ export function MemoryView() {
 
   const handleRefresh = () => {
     void loadMemory({ trailing: true });
-    void loadTranscripts();
+    void loadTranscripts({ trailing: true });
   };
 
   // Identify unresolved consolidation error for banner

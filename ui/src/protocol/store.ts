@@ -135,7 +135,7 @@ export interface CleaStoreState {
   loadMemoryStatus: (options?: { trailing?: boolean }) => Promise<void>;
   reconsolidate: (sessionId: string) => Promise<boolean>;
   forgetFact: (id: string, query?: string) => Promise<boolean>;
-  loadTranscripts: () => Promise<void>;
+  loadTranscripts: (options?: { trailing?: boolean }) => Promise<void>;
   openTranscript: (sessionId: string) => Promise<void>;
   emitDevSampleTask: () => Promise<void>;
   loadSettings: () => Promise<void>;
@@ -968,9 +968,34 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
         resumeError: null,
       });
     } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (/not found/i.test(message)) {
+        set((state) => ({
+          conversations: state.conversations.filter((c) => c.session_id !== summary.session_id),
+          transcripts: state.transcripts.filter((t) => t.session_id !== summary.session_id),
+          selectedTranscript:
+            state.selectedTranscript?.session_id === summary.session_id
+              ? null
+              : state.selectedTranscript,
+          selectedConversation:
+            state.selectedConversation?.sessionId === summary.session_id
+              ? null
+              : state.selectedConversation,
+          resumeLoading: false,
+        }));
+        if (
+          get().sessionId === summary.session_id ||
+          get().resumedSessionId === summary.session_id
+        ) {
+          void get().newSession();
+        }
+        void get().loadConversations({ trailing: true });
+        void get().loadTranscripts({ trailing: true });
+        return;
+      }
       set({
         resumeLoading: false,
-        resumeError: err instanceof Error ? err.message : String(err),
+        resumeError: message,
       });
     }
   },
@@ -1002,9 +1027,27 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
         resumeError: null,
       });
     } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (/not found/i.test(message)) {
+        set((state) => ({
+          conversations: state.conversations.filter((c) => c.session_id !== sid),
+          transcripts: state.transcripts.filter((t) => t.session_id !== sid),
+          selectedTranscript:
+            state.selectedTranscript?.session_id === sid ? null : state.selectedTranscript,
+          selectedConversation:
+            state.selectedConversation?.sessionId === sid ? null : state.selectedConversation,
+          resumeLoading: false,
+        }));
+        if (get().sessionId === sid || get().resumedSessionId === sid) {
+          void get().newSession();
+        }
+        void get().loadConversations({ trailing: true });
+        void get().loadTranscripts({ trailing: true });
+        return;
+      }
       set({
         resumeLoading: false,
-        resumeError: err instanceof Error ? err.message : String(err),
+        resumeError: message,
       });
     }
   },
@@ -1079,6 +1122,15 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
         delete_episodes: !!deleteEpisodes,
       });
 
+      set((state) => ({
+        conversations: state.conversations.filter((c) => c.session_id !== sessionId),
+        transcripts: state.transcripts.filter((t) => t.session_id !== sessionId),
+        selectedTranscript:
+          state.selectedTranscript?.session_id === sessionId ? null : state.selectedTranscript,
+        selectedConversation:
+          state.selectedConversation?.sessionId === sessionId ? null : state.selectedConversation,
+      }));
+
       if (get().sessionId === sessionId || get().resumedSessionId === sessionId) {
         void get().newSession();
       }
@@ -1100,8 +1152,29 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
       }, 10_000);
 
       void get().loadConversations({ trailing: true });
+      void get().loadTranscripts({ trailing: true });
+      void get().loadMemory({ trailing: true });
     } catch (err) {
-      set({ lastError: err instanceof Error ? err.message : String(err) });
+      const message = err instanceof Error ? err.message : String(err);
+      if (/not found/i.test(message)) {
+        set((state) => ({
+          conversations: state.conversations.filter((c) => c.session_id !== sessionId),
+          transcripts: state.transcripts.filter((t) => t.session_id !== sessionId),
+          selectedTranscript:
+            state.selectedTranscript?.session_id === sessionId ? null : state.selectedTranscript,
+          selectedConversation:
+            state.selectedConversation?.sessionId === sessionId ? null : state.selectedConversation,
+          lastError: null,
+        }));
+        if (get().sessionId === sessionId || get().resumedSessionId === sessionId) {
+          void get().newSession();
+        }
+        void get().loadConversations({ trailing: true });
+        void get().loadTranscripts({ trailing: true });
+        void get().loadMemory({ trailing: true });
+      } else {
+        set({ lastError: message });
+      }
     }
   },
 
@@ -1110,6 +1183,12 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
     try {
       await activeClient.request("conversation.delete_all", {
         confirmation: "DELETE",
+      });
+      set({
+        conversations: [],
+        transcripts: [],
+        selectedTranscript: null,
+        selectedConversation: null,
       });
       void get().newSession();
 
@@ -1130,6 +1209,8 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
       }, 10_000);
 
       void get().loadConversations({ trailing: true });
+      void get().loadTranscripts({ trailing: true });
+      void get().loadMemory({ trailing: true });
     } catch (err) {
       set({ lastError: err instanceof Error ? err.message : String(err) });
     }
@@ -1150,6 +1231,8 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
         "conversation.undo_delete",
         paramSid ? { session_id: paramSid } : {},
       );
+      void get().loadTranscripts({ trailing: true });
+      void get().loadMemory({ trailing: true });
       await get().loadConversations({ trailing: true });
     } catch (err) {
       set({ lastError: err instanceof Error ? err.message : String(err) });
@@ -1180,16 +1263,17 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
         try {
           const res = await activeClient.request("memory.get", {});
           const days = res.days ?? [];
-          const firstDay = days[0] ?? null;
+          const prevDay = get().selectedMemoryDay;
+          const activeDay = prevDay && days.includes(prevDay) ? prevDay : (days[0] ?? null);
           let dailyContent = "";
-          if (firstDay) {
-            const daily = await activeClient.request("memory.get_daily", { date: firstDay });
+          if (activeDay) {
+            const daily = await activeClient.request("memory.get_daily", { date: activeDay });
             dailyContent = daily.content;
           }
           set({
             memoryLongTerm: res.long_term,
             memoryDays: days,
-            selectedMemoryDay: firstDay,
+            selectedMemoryDay: activeDay,
             memoryDailyContent: dailyContent,
             lastConsolidated: res.last_consolidated ?? null,
             failedConsolidation: res.failed_consolidation ?? null,
@@ -1320,14 +1404,21 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
     }
   },
 
-  loadTranscripts: async () => {
+  loadTranscripts: async (options) => {
     if (!activeClient?.isConnected) return;
-    try {
-      const res = await activeClient.request("transcripts.list", { limit: 50 });
-      set({ transcripts: res.transcripts });
-    } catch {
-      // keep existing transcripts
-    }
+    return coalesceLoad(
+      "transcripts.list",
+      async () => {
+        if (!activeClient?.isConnected) return;
+        try {
+          const res = await activeClient.request("transcripts.list", { limit: 50 });
+          set({ transcripts: res.transcripts });
+        } catch {
+          // keep existing transcripts
+        }
+      },
+      options,
+    );
   },
 
   openTranscript: async (sessionId: string) => {
@@ -1787,14 +1878,28 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
       case "conversation_deleted": {
         const d = event.data;
         if (d.all) {
-          set({ conversations: [] });
-          if (get().sessionId) {
+          set({
+            conversations: [],
+            transcripts: [],
+            selectedTranscript: null,
+            selectedConversation: null,
+          });
+          if (get().sessionId || get().resumedSessionId || get().resumeError) {
             void get().newSession();
           }
         } else if (d.session_ids && d.session_ids.length > 0) {
           const idSet = new Set(d.session_ids);
           set((state) => ({
             conversations: state.conversations.filter((c) => !idSet.has(c.session_id)),
+            transcripts: state.transcripts.filter((t) => !idSet.has(t.session_id)),
+            selectedTranscript:
+              state.selectedTranscript && idSet.has(state.selectedTranscript.session_id)
+                ? null
+                : state.selectedTranscript,
+            selectedConversation:
+              state.selectedConversation && idSet.has(state.selectedConversation.sessionId)
+                ? null
+                : state.selectedConversation,
           }));
           const current = get().sessionId;
           const resumed = get().resumedSessionId;
@@ -1803,6 +1908,8 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
           }
         }
         void get().loadConversations({ trailing: true });
+        void get().loadTranscripts({ trailing: true });
+        void get().loadMemory({ trailing: true });
         break;
       }
       case "ui.navigate": {
