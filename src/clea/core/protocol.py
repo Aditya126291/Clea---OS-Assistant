@@ -339,9 +339,7 @@ class OsControlSystemParams(_Model):
     title: str | None = Field(
         default=None, description="Window title or substring (alias for window_title)"
     )
-    title_query: str | None = Field(
-        default=None, description="Window title or app substring alias"
-    )
+    title_query: str | None = Field(default=None, description="Window title or app substring alias")
     hwnd: int | None = Field(default=None, description="Window handle (HWND)")
     app_name: str | None = Field(default=None, description="Application name for window action")
     page: str | None = Field(
@@ -451,9 +449,7 @@ class OsGuiActionParams(_Model):
     )
 
 
-UiActAction = Literal[
-    "click", "set_value", "type", "clear", "double_click", "right_click", "press"
-]
+UiActAction = Literal["click", "set_value", "type", "clear", "double_click", "right_click", "press"]
 VisualGroundAction = Literal["locate", "click", "double_click", "right_click"]
 UiBatchOp = Literal[
     "act",
