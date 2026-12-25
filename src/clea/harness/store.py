@@ -1,0 +1,627 @@
+"""Isolated SQLite WAL append-only trajectory store backing Clea Harness runs.
+
+Stores high-frequency run projections (``harness_runs``) and append-only replay
+events (``harness_events``) in ``%LOCALAPPDATA%\\clea\\harness.db``, keeping
+``memory.db`` completely free of Harness write contention.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import sqlite3
+import threading
+import weakref
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from clea.paths import default_data_dir
+from clea.tools.registry import _sanitize_audit_string, _sanitize_audit_value
+
+logger = logging.getLogger(__name__)
+
+_UPDATABLE_RUN_COLUMNS: frozenset[str] = frozenset(
+    {
+        "title",
+        "status",
+        "interaction_mode",
+        "permission_mode",
+        "model_route",
+        "workspace_path",
+        "branch_name",
+        "provider_route",
+        "source_chat_session_id",
+        "goal",
+        "steps_taken",
+        "max_steps",
+        "goal_verified",
+        "verification_scope",
+        "input_tokens",
+        "output_tokens",
+        "cloud_tokens",
+        "summary",
+        "error",
+        "finished_at",
+    }
+)
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(UTC).isoformat(timespec="milliseconds")
+
+
+def _new_id() -> str:
+    return uuid4().hex
+
+
+def _close_sqlite_conn_quietly(conn_box: list[sqlite3.Connection | None]) -> None:
+    conn = conn_box[0]
+    conn_box[0] = None
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _sanitize_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Redact secrets/credentials before persisting any payload into harness.db."""
+    cleaned = _sanitize_audit_value(payload, redact_input_keys=False)
+    return cleaned if isinstance(cleaned, dict) else {}
+
+
+def _row_to_run_dict(row: sqlite3.Row) -> dict[str, Any]:
+    raw_gv = row["goal_verified"]
+    goal_verified: bool | None = None if raw_gv is None else bool(raw_gv)
+    return {
+        "run_id": str(row["run_id"]),
+        "title": str(row["title"]),
+        "status": str(row["status"]),
+        "interaction_mode": str(row["interaction_mode"]),
+        "permission_mode": str(row["permission_mode"]),
+        "model_route": str(row["model_route"]),
+        "workspace_path": row["workspace_path"],
+        "branch_name": row["branch_name"],
+        "provider_route": str(row["provider_route"]),
+        "source_chat_session_id": row["source_chat_session_id"],
+        "goal": str(row["goal"]),
+        "steps_taken": int(row["steps_taken"]),
+        "max_steps": int(row["max_steps"]),
+        "goal_verified": goal_verified,
+        "verification_scope": str(row["verification_scope"]),
+        "input_tokens": int(row["input_tokens"]),
+        "output_tokens": int(row["output_tokens"]),
+        "cloud_tokens": int(row["cloud_tokens"]),
+        "latest_seq": int(row["latest_seq"]),
+        "summary": str(row["summary"]),
+        "error": row["error"],
+        "created_at": str(row["created_at"]),
+        "updated_at": str(row["updated_at"]),
+        "finished_at": row["finished_at"],
+    }
+
+
+def _row_to_event_dict(row: sqlite3.Row) -> dict[str, Any]:
+    try:
+        payload = json.loads(row["payload_json"])
+    except Exception:
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    return {
+        "run_id": str(row["run_id"]),
+        "seq": int(row["seq"]),
+        "event_id": str(row["event_id"]),
+        "item_id": row["item_id"],
+        "event_type": str(row["event_type"]),
+        "occurred_at": str(row["occurred_at"]),
+        "payload": payload,
+    }
+
+
+class HarnessEventStore:
+    """Thread-safe SQLite WAL store for Harness run projections and event replay."""
+
+    def __init__(self, db_path: Path | str | None = None) -> None:
+        resolved = (
+            Path(db_path).expanduser().resolve()
+            if db_path is not None
+            else (default_data_dir() / "harness.db").resolve()
+        )
+        self.db_path = resolved
+        self._lock = threading.RLock()
+        self._schema_ensured = False
+        self._wal_configured = False
+        self._conn_box: list[sqlite3.Connection | None] = [None]
+        self._mutation_version: int = 0
+        self._finalizer = weakref.finalize(self, _close_sqlite_conn_quietly, self._conn_box)
+
+    def _open_persistent_conn_locked(self) -> sqlite3.Connection:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        need_wal = not self._wal_configured or not self.db_path.exists()
+        conn = sqlite3.connect(str(self.db_path), timeout=5.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA busy_timeout=5000;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA foreign_keys=ON;")
+            conn.execute("PRAGMA temp_store=MEMORY;")
+            conn.execute("PRAGMA cache_size=-8000;")
+            if need_wal:
+                conn.execute("PRAGMA journal_mode=WAL;")
+                self._wal_configured = True
+        except Exception:
+            conn.close()
+            raise
+        self._conn_box[0] = conn
+        return conn
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        with self._lock:
+            conn = self._conn_box[0]
+            if conn is not None and not self.db_path.exists():
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                self._conn_box[0] = None
+                conn = None
+                self._schema_ensured = False
+                self._wal_configured = False
+            if conn is None:
+                conn = self._open_persistent_conn_locked()
+            changes_before = conn.total_changes
+            try:
+                yield conn
+                if conn.in_transaction:
+                    conn.commit()
+                if conn.total_changes != changes_before:
+                    self._mutation_version += 1
+            except sqlite3.ProgrammingError:
+                try:
+                    if conn.in_transaction:
+                        conn.rollback()
+                except Exception:
+                    pass
+                self._conn_box[0] = None
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                raise
+            except Exception:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+
+    def ensure_schema(self) -> None:
+        """Create ``harness_meta``, ``harness_runs``, and ``harness_events`` tables."""
+        with self._lock:
+            if self._schema_ensured and self.db_path.exists():
+                return
+            with self._connect() as conn:
+                conn.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS harness_meta (
+                        key TEXT PRIMARY KEY,
+                        value TEXT NOT NULL
+                    );
+
+                    INSERT OR IGNORE INTO harness_meta (key, value)
+                    VALUES ('global_seq', '0');
+
+                    CREATE TABLE IF NOT EXISTS harness_runs (
+                        run_id TEXT PRIMARY KEY,
+                        title TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        interaction_mode TEXT NOT NULL DEFAULT 'execute',
+                        permission_mode TEXT NOT NULL DEFAULT 'supervised',
+                        model_route TEXT NOT NULL DEFAULT 'auto',
+                        workspace_path TEXT,
+                        branch_name TEXT,
+                        provider_route TEXT NOT NULL DEFAULT 'local',
+                        source_chat_session_id TEXT,
+                        goal TEXT NOT NULL,
+                        steps_taken INTEGER NOT NULL DEFAULT 0,
+                        max_steps INTEGER NOT NULL DEFAULT 12,
+                        goal_verified INTEGER,
+                        verification_scope TEXT NOT NULL DEFAULT 'dispatch_only',
+                        input_tokens INTEGER NOT NULL DEFAULT 0,
+                        output_tokens INTEGER NOT NULL DEFAULT 0,
+                        cloud_tokens INTEGER NOT NULL DEFAULT 0,
+                        latest_seq INTEGER NOT NULL DEFAULT 0,
+                        summary TEXT NOT NULL DEFAULT '',
+                        error TEXT,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        finished_at TEXT
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_harness_runs_updated
+                        ON harness_runs(updated_at DESC);
+
+                    CREATE TABLE IF NOT EXISTS harness_events (
+                        run_id TEXT NOT NULL,
+                        seq INTEGER NOT NULL,
+                        event_id TEXT NOT NULL,
+                        item_id TEXT,
+                        event_type TEXT NOT NULL,
+                        occurred_at TEXT NOT NULL,
+                        payload_json TEXT NOT NULL,
+                        PRIMARY KEY (run_id, seq),
+                        FOREIGN KEY (run_id) REFERENCES harness_runs(run_id) ON DELETE CASCADE
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_harness_events_run_item
+                        ON harness_events(run_id, item_id);
+
+                    CREATE INDEX IF NOT EXISTS idx_harness_events_run_type_seq
+                        ON harness_events(run_id, event_type, seq);
+                    """
+                )
+            self._schema_ensured = True
+
+    def _bump_global_seq_locked(self, conn: sqlite3.Connection) -> int:
+        conn.execute(
+            """
+            UPDATE harness_meta
+            SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)
+            WHERE key = 'global_seq'
+            """
+        )
+        row = conn.execute("SELECT value FROM harness_meta WHERE key = 'global_seq'").fetchone()
+        return int(row["value"]) if row is not None else 0
+
+    def get_global_seq(self) -> int:
+        """Return the current monotonically increasing global sequence number."""
+        self.ensure_schema()
+        with self._connect() as conn:
+            row = conn.execute("SELECT value FROM harness_meta WHERE key = 'global_seq'").fetchone()
+            return int(row["value"]) if row is not None else 0
+
+    def create_run(
+        self,
+        *,
+        goal: str,
+        run_id: str | None = None,
+        title: str | None = None,
+        status: str = "running",
+        interaction_mode: str = "execute",
+        permission_mode: str = "supervised",
+        model_route: str = "auto",
+        provider_route: str = "local",
+        workspace_path: str | None = None,
+        branch_name: str | None = None,
+        source_chat_session_id: str | None = None,
+        max_steps: int = 12,
+    ) -> dict[str, Any]:
+        """Insert a new ``harness_runs`` row and return its projection dict."""
+        self.ensure_schema()
+        rid = (run_id or "").strip() or _new_id()
+        safe_goal = _sanitize_audit_string(goal.strip())
+        safe_title = _sanitize_audit_string((title or safe_goal[:80] or "Harness Run").strip())
+        now = _utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO harness_runs (
+                    run_id, title, status, interaction_mode, permission_mode,
+                    model_route, workspace_path, branch_name, provider_route,
+                    source_chat_session_id, goal, steps_taken, max_steps,
+                    goal_verified, verification_scope, input_tokens, output_tokens,
+                    cloud_tokens, latest_seq, summary, error,
+                    created_at, updated_at, finished_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, 'dispatch_only',
+                          0, 0, 0, 0, '', NULL, ?, ?, NULL)
+                """,
+                (
+                    rid,
+                    safe_title,
+                    status,
+                    interaction_mode,
+                    permission_mode,
+                    model_route,
+                    workspace_path,
+                    branch_name,
+                    provider_route,
+                    source_chat_session_id,
+                    safe_goal,
+                    max(1, int(max_steps)),
+                    now,
+                    now,
+                ),
+            )
+            self._bump_global_seq_locked(conn)
+            row = conn.execute("SELECT * FROM harness_runs WHERE run_id = ?", (rid,)).fetchone()
+        assert row is not None
+        return _row_to_run_dict(row)
+
+    def get_run(self, run_id: str) -> dict[str, Any] | None:
+        """Fetch one ``harness_runs`` projection by ``run_id``."""
+        self.ensure_schema()
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM harness_runs WHERE run_id = ?", (run_id,)).fetchone()
+        return _row_to_run_dict(row) if row is not None else None
+
+    def list_runs(self, *, limit: int = 50) -> tuple[list[dict[str, Any]], int]:
+        """Return ``(runs, global_seq)`` ordered by most recently updated first."""
+        self.ensure_schema()
+        lim = max(1, min(500, int(limit)))
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM harness_runs ORDER BY updated_at DESC, rowid DESC LIMIT ?",
+                (lim,),
+            ).fetchall()
+            gseq_row = conn.execute(
+                "SELECT value FROM harness_meta WHERE key = 'global_seq'"
+            ).fetchone()
+            global_seq = int(gseq_row["value"]) if gseq_row is not None else 0
+        return ([_row_to_run_dict(r) for r in rows], global_seq)
+
+    def update_run(self, run_id: str, **fields: Any) -> dict[str, Any] | None:
+        """Update allowed projection columns on ``harness_runs`` and bump ``global_seq``."""
+        self.ensure_schema()
+        updates: dict[str, Any] = {}
+        for key, val in fields.items():
+            if key not in _UPDATABLE_RUN_COLUMNS:
+                raise ValueError(f"Unsupported harness_runs column: {key!r}")
+            if key == "goal_verified":
+                updates[key] = None if val is None else (1 if bool(val) else 0)
+            elif key in {"title", "goal", "summary", "error"} and isinstance(val, str):
+                updates[key] = _sanitize_audit_string(val)
+            else:
+                updates[key] = val
+        if not updates:
+            return self.get_run(run_id)
+        updates["updated_at"] = _utc_now_iso()
+        cols_sql = ", ".join(f"{col} = ?" for col in updates)
+        params = [*updates.values(), run_id]
+        with self._connect() as conn:
+            cur = conn.execute(
+                f"UPDATE harness_runs SET {cols_sql} WHERE run_id = ?",  # noqa: S608
+                params,
+            )
+            if cur.rowcount == 0:
+                return None
+            self._bump_global_seq_locked(conn)
+            row = conn.execute("SELECT * FROM harness_runs WHERE run_id = ?", (run_id,)).fetchone()
+        return _row_to_run_dict(row) if row is not None else None
+
+    def append_event(
+        self,
+        run_id: str,
+        event_type: str,
+        payload: dict[str, Any],
+        *,
+        item_id: str | None = None,
+        event_id: str | None = None,
+        occurred_at: str | None = None,
+    ) -> dict[str, Any]:
+        """Append one monotonic event to ``harness_events`` and advance ``latest_seq``."""
+        self.ensure_schema()
+        eid = (event_id or "").strip() or _new_id()
+        ts = occurred_at or _utc_now_iso()
+        sanitized = _sanitize_payload(payload)
+        payload_json = json.dumps(sanitized, default=str, ensure_ascii=False)
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT latest_seq FROM harness_runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown harness run_id: {run_id!r}")
+            next_seq = int(row["latest_seq"]) + 1
+            conn.execute(
+                """
+                INSERT INTO harness_events (
+                    run_id, seq, event_id, item_id, event_type, occurred_at, payload_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (run_id, next_seq, eid, item_id, event_type, ts, payload_json),
+            )
+            conn.execute(
+                "UPDATE harness_runs SET latest_seq = ?, updated_at = ? WHERE run_id = ?",
+                (next_seq, ts, run_id),
+            )
+            self._bump_global_seq_locked(conn)
+        return {
+            "run_id": run_id,
+            "seq": next_seq,
+            "event_id": eid,
+            "item_id": item_id,
+            "event_type": event_type,
+            "occurred_at": ts,
+            "payload": sanitized,
+        }
+
+    def get_events_after(
+        self,
+        run_id: str,
+        after_sequence: int = 0,
+        *,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """Cursor-paged exact replay of raw append-only events strictly after ``after_sequence``."""
+        self.ensure_schema()
+        after_seq = max(0, int(after_sequence))
+        lim = max(1, min(1_000, int(limit)))
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM harness_events
+                WHERE run_id = ? AND seq > ?
+                ORDER BY seq ASC
+                LIMIT ?
+                """,
+                (run_id, after_seq, lim),
+            ).fetchall()
+        return [_row_to_event_dict(r) for r in rows]
+
+    def _materialize_items_locked(
+        self,
+        conn: sqlite3.Connection,
+        run_id: str,
+    ) -> list[tuple[int, dict[str, Any]]]:
+        """Materialize latest payload per ``item_id``, ordered by item creation ``first_seq``."""
+        rows = conn.execute(
+            """
+            SELECT seq, item_id, occurred_at, payload_json
+            FROM harness_events
+            WHERE run_id = ? AND event_type = 'item_updated' AND item_id IS NOT NULL
+            ORDER BY seq ASC
+            """,
+            (run_id,),
+        ).fetchall()
+        by_item: dict[str, tuple[int, dict[str, Any]]] = {}
+        for row in rows:
+            item_id = str(row["item_id"])
+            seq = int(row["seq"])
+            try:
+                payload = json.loads(row["payload_json"])
+            except Exception:
+                continue
+            if not isinstance(payload, dict):
+                continue
+            item_copy = dict(payload)
+            item_copy.setdefault("item_id", item_id)
+            item_copy["seq"] = seq
+            if item_id in by_item:
+                first_seq = by_item[item_id][0]
+                by_item[item_id] = (first_seq, item_copy)
+            else:
+                by_item[item_id] = (seq, item_copy)
+        return sorted(by_item.values(), key=lambda pair: pair[0])
+
+    def get_items_window(
+        self,
+        run_id: str,
+        *,
+        limit: int = 80,
+    ) -> tuple[list[dict[str, Any]], int, bool] | None:
+        """Return ``(latest_items, snapshot_seq, has_older)`` or ``None`` if run is missing."""
+        self.ensure_schema()
+        lim = max(1, min(500, int(limit)))
+        with self._connect() as conn:
+            run_row = conn.execute(
+                "SELECT latest_seq FROM harness_runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if run_row is None:
+                return None
+            snapshot_seq = int(run_row["latest_seq"])
+            materialized = self._materialize_items_locked(conn, run_id)
+        has_older = len(materialized) > lim
+        window = materialized[-lim:] if has_older else materialized
+        return ([item for _, item in window], snapshot_seq, has_older)
+
+    def get_items_before(
+        self,
+        run_id: str,
+        *,
+        before_seq: int,
+        limit: int = 50,
+    ) -> tuple[list[dict[str, Any]], bool] | None:
+        """Cursor-paged older timeline items whose creation seq is strictly ``< before_seq``."""
+        self.ensure_schema()
+        cutoff = max(0, int(before_seq))
+        lim = max(1, min(500, int(limit)))
+        with self._connect() as conn:
+            run_row = conn.execute(
+                "SELECT 1 FROM harness_runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if run_row is None:
+                return None
+            materialized = self._materialize_items_locked(conn, run_id)
+        older = [(first_seq, item) for first_seq, item in materialized if first_seq < cutoff]
+        has_older = len(older) > lim
+        page = older[-lim:] if has_older else older
+        return ([item for _, item in page], has_older)
+
+    def reconcile_orphaned_running(
+        self,
+        reason: str = "Interrupted by daemon shutdown",
+    ) -> list[str]:
+        """Mark orphaned ``running`` / ``awaiting_approval`` runs as ``failed`` on startup."""
+        self.ensure_schema()
+        safe_reason = _sanitize_audit_string(reason)
+        now = _utc_now_iso()
+        reconciled: list[str] = []
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT run_id, latest_seq FROM harness_runs
+                WHERE status IN ('running', 'awaiting_approval')
+                """
+            ).fetchall()
+            for row in rows:
+                rid = str(row["run_id"])
+                next_seq = int(row["latest_seq"]) + 1
+                conn.execute(
+                    """
+                    UPDATE harness_runs
+                    SET status = 'failed',
+                        goal_verified = 0,
+                        error = ?,
+                        summary = ?,
+                        latest_seq = ?,
+                        updated_at = ?,
+                        finished_at = ?
+                    WHERE run_id = ?
+                    """,
+                    (safe_reason, safe_reason, next_seq, now, now, rid),
+                )
+                event_payload = json.dumps(
+                    {
+                        "status": "failed",
+                        "goal_verified": False,
+                        "error": safe_reason,
+                        "reconciled": True,
+                    },
+                    ensure_ascii=False,
+                )
+                conn.execute(
+                    """
+                    INSERT INTO harness_events (
+                        run_id, seq, event_id, item_id, event_type, occurred_at, payload_json
+                    ) VALUES (?, ?, ?, NULL, 'run_updated', ?, ?)
+                    """,
+                    (rid, next_seq, _new_id(), now, event_payload),
+                )
+                self._bump_global_seq_locked(conn)
+                reconciled.append(rid)
+        return reconciled
+
+    def export_trajectory_jsonl(self, run_id: str) -> str:
+        """Export all persisted events for *run_id* as sanitized JSONL lines."""
+        self.ensure_schema()
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM harness_events WHERE run_id = ? ORDER BY seq ASC",
+                (run_id,),
+            ).fetchall()
+        lines = [json.dumps(_row_to_event_dict(r), ensure_ascii=False) for r in rows]
+        return "\n".join(lines) + ("\n" if lines else "")
+
+    def close(self) -> None:
+        """Checkpoint WAL cleanly (TRUNCATE) and close the persistent SQLite handle."""
+        with self._lock:
+            conn = self._conn_box[0]
+            self._conn_box[0] = None
+            self._schema_ensured = False
+            self._wal_configured = False
+            if conn is not None:
+                try:
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                except Exception as exc:
+                    logger.debug("harness.db WAL checkpoint on close failed: %s", exc)
+                finally:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
