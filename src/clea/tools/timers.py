@@ -170,9 +170,7 @@ def parse_when(when: str, now: datetime | None = None) -> datetime:
         if not normalized:
             normalized = "9:00 AM"
     elif re.match(r"^today(\s+(at\s+)?|\s+|$)", normalized, re.IGNORECASE):
-        normalized = re.sub(
-            r"^today(\s+(at\s+)?|\s*)", "", normalized, flags=re.IGNORECASE
-        ).strip()
+        normalized = re.sub(r"^today(\s+(at\s+)?|\s*)", "", normalized, flags=re.IGNORECASE).strip()
     elif re.match(r"^tonight(\s+(at\s+)?|\s+|$)", normalized, re.IGNORECASE):
         normalized = re.sub(
             r"^tonight(\s+(at\s+)?|\s*)", "", normalized, flags=re.IGNORECASE
