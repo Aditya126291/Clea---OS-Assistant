@@ -1,0 +1,552 @@
+import { Cloud, Cpu, FileDiff, Gauge, Globe, Monitor, Search, Sparkles, X } from "lucide-react";
+import { startTransition, useDeferredValue, useMemo, useState } from "react";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { cn } from "@/lib/utils";
+import {
+  useHarnessActiveRunId,
+  useHarnessArtifacts,
+  useHarnessLastSeq,
+  useHarnessRun,
+  useHarnessRunItemIds,
+  useHarnessStore,
+  useHarnessTokenBudget,
+} from "@/protocol/harnessStore";
+import type { HarnessTimelineItem } from "@/protocol/types";
+
+export type InspectorTab = "diff" | "refs" | "context";
+
+export interface InspectorPanelProps {
+  activeTab: InspectorTab;
+  onTabChange: (tab: InspectorTab) => void;
+  width: number;
+  onClose: () => void;
+}
+
+const DEFAULT_LOCAL_CEILING = 12288;
+const DEFAULT_LOCAL_WINDOW = 16384;
+
+function formatTokenCount(n: number): string {
+  if (n >= 1000) {
+    return `${(n / 1000).toFixed(1)}K`;
+  }
+  return String(n);
+}
+
+interface SnapshotRefRow {
+  ref: string;
+  role: string;
+  name: string;
+  source: string;
+}
+
+function extractRefsFromRun(
+  artifacts: Record<string, unknown> | undefined,
+  itemIds: string[],
+  itemsById: Record<string, HarnessTimelineItem>,
+): {
+  windowTitle: string | null;
+  transport: string | null;
+  elementCount: number;
+  capturedAt: string | null;
+  refs: SnapshotRefRow[];
+} {
+  const snapshot =
+    artifacts &&
+    typeof artifacts.latest_ui_snapshot === "object" &&
+    artifacts.latest_ui_snapshot !== null
+      ? (artifacts.latest_ui_snapshot as Record<string, unknown>)
+      : null;
+
+  const refs: SnapshotRefRow[] = [];
+  const seen = new Set<string>();
+
+  if (snapshot && Array.isArray(snapshot.elements)) {
+    for (const raw of snapshot.elements) {
+      if (!raw || typeof raw !== "object") continue;
+      const el = raw as Record<string, unknown>;
+      const ref = typeof el.ref === "string" ? el.ref : "";
+      if (!ref || seen.has(ref)) continue;
+      seen.add(ref);
+      refs.push({
+        ref,
+        role: typeof el.role === "string" ? el.role : "element",
+        name: typeof el.name === "string" ? el.name : typeof el.text === "string" ? el.text : "",
+        source: typeof snapshot.transport === "string" ? snapshot.transport : "snapshot",
+      });
+    }
+  }
+
+  for (const id of itemIds) {
+    const item = itemsById[id];
+    if (!item) continue;
+    if (
+      item.kind !== "browser_action" &&
+      item.kind !== "uia_action" &&
+      item.kind !== "visual_ground"
+    ) {
+      continue;
+    }
+    const argRef =
+      item.arguments && typeof item.arguments.ref === "string" ? item.arguments.ref : null;
+    if (argRef && !seen.has(argRef)) {
+      seen.add(argRef);
+      refs.push({
+        ref: argRef,
+        role: item.kind,
+        name:
+          (typeof item.arguments?.name === "string" && item.arguments.name) ||
+          (typeof item.arguments?.action === "string" && item.arguments.action) ||
+          item.tool ||
+          item.title ||
+          "",
+        source: item.tier || item.kind,
+      });
+    }
+    if (item.result && typeof item.result === "object") {
+      const res = item.result as Record<string, unknown>;
+      if (Array.isArray(res.elements)) {
+        for (const raw of res.elements) {
+          if (!raw || typeof raw !== "object") continue;
+          const el = raw as Record<string, unknown>;
+          const ref = typeof el.ref === "string" ? el.ref : "";
+          if (!ref || seen.has(ref)) continue;
+          seen.add(ref);
+          refs.push({
+            ref,
+            role: typeof el.role === "string" ? el.role : "element",
+            name: typeof el.name === "string" ? el.name : "",
+            source: typeof res.transport === "string" ? res.transport : item.tool || "snapshot",
+          });
+        }
+      }
+    }
+  }
+
+  return {
+    windowTitle:
+      snapshot && typeof snapshot.window_title === "string" ? snapshot.window_title : null,
+    transport: snapshot && typeof snapshot.transport === "string" ? snapshot.transport : null,
+    elementCount:
+      snapshot && typeof snapshot.element_count === "number" ? snapshot.element_count : refs.length,
+    capturedAt: snapshot && typeof snapshot.captured_at === "string" ? snapshot.captured_at : null,
+    refs,
+  };
+}
+
+function DiffTabContent({ runId }: { runId: string }) {
+  const itemIds = useHarnessRunItemIds(runId);
+  const itemsById = useHarnessStore((s) => s.itemsById);
+  const artifacts = useHarnessArtifacts(runId);
+  const [filterText, setFilterText] = useState("");
+  const deferredFilter = useDeferredValue(filterText.trim().toLowerCase());
+
+  const diffEntries = useMemo(() => {
+    const entries: Array<{ id: string; title: string; path: string; body: string }> = [];
+    for (const id of itemIds) {
+      const item = itemsById[id];
+      if (!item || item.kind !== "file_diff") continue;
+      const path =
+        (item.arguments && typeof item.arguments.path === "string" && item.arguments.path) ||
+        item.title ||
+        "file_diff";
+      const diffText =
+        (item.result &&
+          typeof item.result === "object" &&
+          typeof (item.result as Record<string, unknown>).diff === "string" &&
+          String((item.result as Record<string, unknown>).diff)) ||
+        item.text ||
+        JSON.stringify(item.arguments ?? {}, null, 2);
+      entries.push({
+        id: item.item_id,
+        title: item.title || item.tool || "File Change",
+        path,
+        body: diffText,
+      });
+    }
+    if (artifacts && typeof artifacts.latest_diff === "string" && artifacts.latest_diff.trim()) {
+      entries.push({
+        id: "artifact-latest-diff",
+        title: "Workspace Diff",
+        path: "workspace",
+        body: artifacts.latest_diff,
+      });
+    }
+    if (!deferredFilter) return entries;
+    return entries.filter(
+      (e) =>
+        e.path.toLowerCase().includes(deferredFilter) ||
+        e.title.toLowerCase().includes(deferredFilter) ||
+        e.body.toLowerCase().includes(deferredFilter),
+    );
+  }, [itemIds, itemsById, artifacts, deferredFilter]);
+
+  return (
+    <div className="flex h-full flex-col gap-3">
+      <div className="relative">
+        <Search
+          className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-[var(--text-subtle)]"
+          aria-hidden="true"
+        />
+        <input
+          type="search"
+          value={filterText}
+          onChange={(e) => setFilterText(e.target.value)}
+          placeholder="Filter diffs by file or text…"
+          aria-label="Filter diffs"
+          className="h-7.5 w-full rounded-md border border-[var(--border)] bg-[var(--bg)] pl-8 pr-2.5 text-xs text-[var(--text)] placeholder:text-[var(--text-subtle)] focus:border-[var(--border-strong)] focus:outline-none"
+        />
+      </div>
+
+      {diffEntries.length === 0 ? (
+        <div className="flex flex-1 flex-col items-center justify-center rounded-lg border border-dashed border-[var(--border)] px-4 py-8 text-center text-xs text-[var(--text-subtle)]">
+          <FileDiff className="mb-2 h-5 w-5 opacity-60" aria-hidden="true" />
+          <p className="font-medium text-[var(--text-muted)]">No file diffs captured yet</p>
+          <p className="mt-1 text-[11px]">
+            Workspace edits from <code className="font-mono">manage_file</code> appear here.
+          </p>
+        </div>
+      ) : (
+        <div className="space-y-2.5">
+          {diffEntries.map((entry) => (
+            <div
+              key={entry.id}
+              className="overflow-hidden rounded-lg border border-[var(--border)] bg-[var(--bg)]"
+            >
+              <div className="flex items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-[11px]">
+                <span className="truncate font-mono font-medium text-[var(--text)]">
+                  {entry.path}
+                </span>
+                <Badge variant="neutral">{entry.title}</Badge>
+              </div>
+              <pre className="max-h-60 overflow-auto p-2.5 font-mono text-[11px] leading-relaxed">
+                {entry.body.split("\n").map((line, idx) => (
+                  <div
+                    key={idx}
+                    className={cn(
+                      line.startsWith("+") && !line.startsWith("+++")
+                        ? "bg-emerald-500/10 text-[var(--success)]"
+                        : line.startsWith("-") && !line.startsWith("---")
+                          ? "bg-red-500/10 text-[var(--danger)]"
+                          : "text-[var(--text-muted)]",
+                    )}
+                  >
+                    {line || " "}
+                  </div>
+                ))}
+              </pre>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ScreenRefsTabContent({ runId }: { runId: string }) {
+  const itemIds = useHarnessRunItemIds(runId);
+  const itemsById = useHarnessStore((s) => s.itemsById);
+  const artifacts = useHarnessArtifacts(runId);
+  const [filterText, setFilterText] = useState("");
+  const deferredFilter = useDeferredValue(filterText.trim().toLowerCase());
+
+  const { windowTitle, transport, elementCount, capturedAt, refs } = useMemo(
+    () => extractRefsFromRun(artifacts, itemIds, itemsById),
+    [artifacts, itemIds, itemsById],
+  );
+
+  const filteredRefs = useMemo(() => {
+    if (!deferredFilter) return refs;
+    return refs.filter(
+      (r) =>
+        r.ref.toLowerCase().includes(deferredFilter) ||
+        r.role.toLowerCase().includes(deferredFilter) ||
+        r.name.toLowerCase().includes(deferredFilter) ||
+        r.source.toLowerCase().includes(deferredFilter),
+    );
+  }, [refs, deferredFilter]);
+
+  return (
+    <div className="flex h-full flex-col gap-3">
+      <div className="rounded-lg border border-[var(--border)] bg-[var(--bg)] p-2.5 text-xs">
+        <div className="flex items-center justify-between gap-2">
+          <span className="flex items-center gap-1.5 font-medium text-[var(--text)]">
+            {transport === "mv3_extension" || transport === "cdp" ? (
+              <Globe className="h-3.5 w-3.5 text-[var(--ring)]" aria-hidden="true" />
+            ) : (
+              <Monitor className="h-3.5 w-3.5 text-[var(--text-muted)]" aria-hidden="true" />
+            )}
+            <span className="truncate">{windowTitle || "Latest UI Snapshot"}</span>
+          </span>
+          {transport && (
+            <Badge variant="neutral" className="font-mono shrink-0">
+              {transport}
+            </Badge>
+          )}
+        </div>
+        <div className="mt-1.5 flex items-center justify-between text-[11px] text-[var(--text-subtle)]">
+          <span>{elementCount} interactive refs</span>
+          {capturedAt && <span className="font-mono text-[10px]">{capturedAt.slice(11, 19)}</span>}
+        </div>
+      </div>
+
+      <div className="relative">
+        <Search
+          className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-[var(--text-subtle)]"
+          aria-hidden="true"
+        />
+        <input
+          type="search"
+          value={filterText}
+          onChange={(e) => setFilterText(e.target.value)}
+          placeholder="Filter refs (b#, e#, o#, v#, role)…"
+          aria-label="Filter DOM and UIA refs"
+          className="h-7.5 w-full rounded-md border border-[var(--border)] bg-[var(--bg)] pl-8 pr-2.5 text-xs text-[var(--text)] placeholder:text-[var(--text-subtle)] focus:border-[var(--border-strong)] focus:outline-none"
+        />
+      </div>
+
+      {filteredRefs.length === 0 ? (
+        <div className="flex flex-1 flex-col items-center justify-center rounded-lg border border-dashed border-[var(--border)] px-4 py-8 text-center text-xs text-[var(--text-subtle)]">
+          <Monitor className="mb-2 h-5 w-5 opacity-60" aria-hidden="true" />
+          <p className="font-medium text-[var(--text-muted)]">No DOM / UIA refs captured</p>
+          <p className="mt-1 text-[11px]">
+            Browser (<code className="font-mono">b#</code>), UIA (
+            <code className="font-mono">e#</code>), OCR (<code className="font-mono">o#</code>), and
+            visual (<code className="font-mono">v#</code>) refs populate live during execution.
+          </p>
+        </div>
+      ) : (
+        <ul className="space-y-1.5" aria-label="DOM and UIA refs">
+          {filteredRefs.map((entry) => (
+            <li
+              key={entry.ref}
+              className="flex items-center justify-between gap-2 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-xs"
+            >
+              <div className="flex min-w-0 items-center gap-2">
+                <code className="shrink-0 rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[11px] font-semibold text-[var(--text)] border border-[var(--border)]">
+                  {entry.ref}
+                </code>
+                <span className="truncate text-[var(--text)]">{entry.name || entry.role}</span>
+              </div>
+              <Badge variant="neutral" className="shrink-0 font-mono text-[10px]">
+                {entry.role}
+              </Badge>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+function ContextBudgetTabContent({ runId }: { runId: string }) {
+  const run = useHarnessRun(runId);
+  const budget = useHarnessTokenBudget(runId);
+  const lastSeq = useHarnessLastSeq(runId);
+
+  const inputTokens = budget?.input_tokens ?? run?.input_tokens ?? 0;
+  const outputTokens = budget?.output_tokens ?? run?.output_tokens ?? 0;
+  const cloudTokens = budget?.cloud_tokens ?? run?.cloud_tokens ?? 0;
+  const localCeiling = budget?.local_ceiling_tokens ?? DEFAULT_LOCAL_CEILING;
+  const localWindow = budget?.local_context_window ?? DEFAULT_LOCAL_WINDOW;
+
+  const windowPct = Math.min(100, Math.round((inputTokens / Math.max(1, localWindow)) * 100));
+  const ceilingPct = Math.min(100, Math.round((inputTokens / Math.max(1, localCeiling)) * 100));
+  const barTone =
+    ceilingPct >= 85
+      ? "bg-[var(--danger)]"
+      : ceilingPct >= 60
+        ? "bg-[var(--warning)]"
+        : "bg-[var(--success)]";
+
+  const providerRoute = run?.provider_route || "local";
+  const isCloudActive =
+    providerRoute.toLowerCase().includes("cloud") || providerRoute.toLowerCase().includes("gemini");
+  // Approximate cloud flash cost indicator ($0.15 / 1M blended estimate for quick glance)
+  const estCloudUsd = ((cloudTokens / 1_000_000) * 0.15).toFixed(4);
+
+  return (
+    <div className="space-y-3 text-xs">
+      <div
+        data-testid="inspector-local-context-card"
+        className="rounded-lg border border-[var(--border)] bg-[var(--bg)] p-3 space-y-2.5"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 font-medium text-[var(--text)]">
+            <Cpu className="h-3.5 w-3.5 text-[var(--ring)]" aria-hidden="true" />
+            <span>qwen3.5:4b · 16K Context</span>
+          </div>
+          <Badge variant={ceilingPct >= 85 ? "danger" : ceilingPct >= 60 ? "warning" : "success"}>
+            {windowPct}% of 16K
+          </Badge>
+        </div>
+
+        <div
+          role="progressbar"
+          aria-label="Local 16K context utilization"
+          aria-valuemin={0}
+          aria-valuemax={localWindow}
+          aria-valuenow={inputTokens}
+          className="h-2 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)] border border-[var(--border)]"
+        >
+          <div
+            className={cn("h-full transition-all", barTone)}
+            style={{ width: `${windowPct}%` }}
+          />
+        </div>
+
+        <div className="grid grid-cols-2 gap-2 text-[11px]">
+          <div className="rounded border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5">
+            <div className="text-[10px] text-[var(--text-subtle)]">Input / Ceiling</div>
+            <div className="mt-0.5 font-mono font-medium text-[var(--text)]">
+              {formatTokenCount(inputTokens)} / {formatTokenCount(localCeiling)}
+            </div>
+          </div>
+          <div className="rounded border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5">
+            <div className="text-[10px] text-[var(--text-subtle)]">Output Tokens</div>
+            <div className="mt-0.5 font-mono font-medium text-[var(--text)]">
+              {formatTokenCount(outputTokens)}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div
+        data-testid="inspector-cloud-spend-card"
+        className="rounded-lg border border-[var(--border)] bg-[var(--bg)] p-3 space-y-2"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 font-medium text-[var(--text)]">
+            <Cloud className="h-3.5 w-3.5 text-[var(--text-muted)]" aria-hidden="true" />
+            <span>Cloud Spend Meter</span>
+          </div>
+          <Badge variant={cloudTokens > 0 ? "warning" : "success"}>
+            {cloudTokens > 0 ? `${formatTokenCount(cloudTokens)} tok` : "$0 Local"}
+          </Badge>
+        </div>
+        <div className="flex items-center justify-between text-[11px] text-[var(--text-subtle)]">
+          <span>Active Route</span>
+          <span className="inline-flex items-center gap-1 font-mono text-[var(--text)]">
+            {isCloudActive && (
+              <Sparkles className="h-3 w-3 text-[var(--warning)]" aria-hidden="true" />
+            )}
+            {providerRoute}
+          </span>
+        </div>
+        <div className="flex items-center justify-between text-[11px] text-[var(--text-subtle)]">
+          <span>Est. Cloud Spend</span>
+          <span className="font-mono text-[var(--text)]">
+            {cloudTokens > 0 ? `~$${estCloudUsd}` : "$0.0000"}
+          </span>
+        </div>
+      </div>
+
+      {run && (
+        <div className="rounded-lg border border-[var(--border)] bg-[var(--bg)] p-3 space-y-1.5 text-[11px]">
+          <div className="font-semibold uppercase tracking-wider text-[10px] text-[var(--text-subtle)]">
+            Run Telemetry
+          </div>
+          <div className="flex items-center justify-between">
+            <span className="text-[var(--text-subtle)]">Mode</span>
+            <span className="font-mono text-[var(--text)]">
+              {run.interaction_mode ?? "execute"} · {run.permission_mode ?? "supervised"}
+            </span>
+          </div>
+          <div className="flex items-center justify-between">
+            <span className="text-[var(--text-subtle)]">Route Policy</span>
+            <span className="font-mono text-[var(--text)]">{run.model_route ?? "auto"}</span>
+          </div>
+          <div className="flex items-center justify-between">
+            <span className="text-[var(--text-subtle)]">Verification</span>
+            <span className="font-mono text-[var(--text)]">
+              {run.verification_scope ?? "dispatch_only"}
+            </span>
+          </div>
+          <div className="flex items-center justify-between">
+            <span className="text-[var(--text-subtle)]">Sequence Cursor</span>
+            <span className="font-mono text-[var(--text)]">seq #{lastSeq}</span>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+const TABS: Array<{ id: InspectorTab; label: string; icon: typeof FileDiff }> = [
+  { id: "diff", label: "Diff", icon: FileDiff },
+  { id: "refs", label: "Screen / Refs", icon: Monitor },
+  { id: "context", label: "Context", icon: Gauge },
+];
+
+export function InspectorPanel({ activeTab, onTabChange, width, onClose }: InspectorPanelProps) {
+  const activeRunId = useHarnessActiveRunId();
+
+  const handleSelectTab = (tab: InspectorTab) => {
+    startTransition(() => {
+      onTabChange(tab);
+    });
+  };
+
+  return (
+    <aside
+      aria-label="Run inspector"
+      data-testid="harness-inspector-panel"
+      style={{ width: `${width}px` }}
+      className="flex h-full shrink-0 flex-col border-l border-[var(--border)] bg-[var(--surface)]"
+    >
+      <div className="flex shrink-0 items-center justify-between gap-1 border-b border-[var(--border)] px-2 py-2">
+        <div role="tablist" aria-label="Inspector sections" className="flex items-center gap-1">
+          {TABS.map((tab) => {
+            const Icon = tab.icon;
+            const selected = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                onClick={() => handleSelectTab(tab.id)}
+                className={cn(
+                  "inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium transition-colors cursor-pointer",
+                  selected
+                    ? "bg-[var(--bg-subtle)] text-[var(--text)] border border-[var(--border)]"
+                    : "text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]/60 hover:text-[var(--text)] border border-transparent",
+                )}
+              >
+                <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{tab.label}</span>
+              </button>
+            );
+          })}
+        </div>
+        <Button
+          size="icon"
+          variant="ghost"
+          onClick={onClose}
+          aria-label="Close inspector"
+          className="h-6 w-6"
+        >
+          <X className="h-3.5 w-3.5" aria-hidden="true" />
+        </Button>
+      </div>
+
+      <div className="min-h-0 flex-1 overflow-y-auto p-3">
+        {!activeRunId ? (
+          <div className="flex h-full flex-col items-center justify-center text-center text-xs text-[var(--text-subtle)]">
+            <Gauge className="mb-2 h-5 w-5 opacity-60" aria-hidden="true" />
+            <p className="font-medium text-[var(--text-muted)]">No run selected</p>
+            <p className="mt-1 text-[11px]">
+              Select or start a run to inspect diffs, live DOM/UIA refs, and token budgets.
+            </p>
+          </div>
+        ) : activeTab === "diff" ? (
+          <DiffTabContent runId={activeRunId} />
+        ) : activeTab === "refs" ? (
+          <ScreenRefsTabContent runId={activeRunId} />
+        ) : (
+          <ContextBudgetTabContent runId={activeRunId} />
+        )}
+      </div>
+    </aside>
+  );
+}
