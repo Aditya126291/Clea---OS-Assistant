@@ -1,6 +1,6 @@
 # Clea Repository Agent Rules
 
-Read [CLAUDE.md](./CLAUDE.md) for deep protocol, security, and voice pipeline background. This file is the authoritative operational contract for agents working in `C:\Projects\Clea` (and modular domain rules live in `.agent/rules/`, workflows in `.agent/workflows/`, and playbooks in `.agent/skills/`).
+Read [CLAUDE.md](./CLAUDE.md) for deep protocol, security, and voice pipeline background. This file is the authoritative operational contract for agents working in the Clea repository (and modular domain rules live in `.agent/rules/`, workflows in `.agent/workflows/`, and playbooks in `.agent/skills/`).
 
 ## Real Architecture Summary
 

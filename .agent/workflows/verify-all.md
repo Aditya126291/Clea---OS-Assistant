@@ -4,7 +4,7 @@ description: Run Clea's full Python, protocol codegen, and UI/Electron verificat
 
 # Full Verification Workflow (`verify-all`)
 
-Run all checks from the repository root (`C:\Projects\Clea`, or your isolated feature worktree) in Windows PowerShell. Never launch Electron HUD or touch `%LOCALAPPDATA%\clea\*`.
+Run all checks from the repository root (or your isolated feature worktree) in Windows PowerShell. Never launch Electron HUD or touch `%LOCALAPPDATA%\clea\*`.
 
 > **Junctioned worktree note:** If running inside a junctioned git worktree (see `.agents/skills/clea-worktree-workflow/SKILL.md`), set `$env:PYTHONPATH = "src"` before running direct Python scripts like `scripts/gen_ts_types.py`.
 

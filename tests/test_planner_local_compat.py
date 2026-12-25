@@ -535,7 +535,7 @@ def test_compact_tool_routing_does_not_attach_file_tools_for_web_urls(
 
     # Real local paths and file extensions still trigger the file tool group
     local_file_tools = {
-        t.name for t in planner.build_tool_definitions("Open C:\\Users\\ajeet\\notes.txt")
+        t.name for t in planner.build_tool_definitions("Open C:\\Users\\user\\notes.txt")
     }
     assert "search_files" in local_file_tools
     assert "manage_file" in local_file_tools
