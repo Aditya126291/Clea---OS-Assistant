@@ -427,7 +427,11 @@ export function HarnessComposer() {
                 value={steerInput}
                 onChange={(e) => setSteerInput(e.target.value)}
                 onKeyDown={handleKeyDown}
-                placeholder="Queue a mid-flight steering instruction…"
+                placeholder={
+                  activeRun?.status === "awaiting_plan"
+                    ? "Refine the proposed plan, or click Approve & Execute…"
+                    : "Queue a mid-flight steering instruction…"
+                }
                 aria-label="Steer active run"
                 className="max-h-32 min-h-[34px] min-w-0 flex-1 resize-none bg-transparent px-1 py-1.5 text-sm text-[var(--text)] placeholder:text-[var(--text-subtle)] focus:outline-none"
               />

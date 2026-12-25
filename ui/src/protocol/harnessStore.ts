@@ -151,6 +151,7 @@ const DEFAULT_DRAFT: HarnessDraftConfig = {
 
 let boundClient: CleaClient | null = null;
 let openRunEpoch = 0;
+let pendingShellLoadOnConnect = false;
 
 interface QueuedCommandOutput {
   runId: string;
@@ -394,7 +395,11 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
 
   loadShellSnapshot: async (limit = DEFAULT_SHELL_LIMIT) => {
     const client = boundClient;
-    if (!client?.isConnected) return;
+    if (!client?.isConnected) {
+      pendingShellLoadOnConnect = true;
+      return;
+    }
+    pendingShellLoadOnConnect = false;
     set({ shellLoading: true, shellError: null });
     try {
       const res = await client.request("harness.shell_snapshot", { limit });
@@ -455,15 +460,29 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
 
       set((state) => {
         const nextItemsById = { ...state.itemsById };
+        const resSnapshotSeq = res.snapshot_seq ?? 0;
         const snapshotIds: string[] = [];
         for (const item of items) {
-          nextItemsById[item.item_id] = item;
+          const existing = state.itemsById[item.item_id];
+          if (existing && (existing.seq ?? 0) > (item.seq ?? 0)) {
+            nextItemsById[item.item_id] = existing;
+          } else {
+            nextItemsById[item.item_id] = item;
+          }
           snapshotIds.push(item.item_id);
+        }
+        // Preserve any live in-flight items with seq > snapshot_seq that arrived while loading
+        for (const existingId of state.itemIdsByRun[runId] ?? EMPTY_STRING_ARRAY) {
+          const existing = state.itemsById[existingId];
+          if (existing && (existing.seq ?? 0) > resSnapshotSeq) {
+            nextItemsById[existingId] = existing;
+            snapshotIds.push(existingId);
+          }
         }
         const orderedIds = sortItemIdsBySeq(snapshotIds, nextItemsById);
         const snapshotSeq = Math.max(
           state.lastSeqByRun[runId] ?? 0,
-          res.snapshot_seq ?? 0,
+          resSnapshotSeq,
           res.run.latest_seq ?? 0,
         );
         const nextRunOrder = state.runOrder.includes(runId)
@@ -804,10 +823,12 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
         const runId = d.run_id;
         set((state) => {
           const prevRun = state.runsById[runId];
+          const nextStatus = d.status ?? prevRun?.status ?? "running";
+          const nextIsTerminal = isTerminalHarnessStatus(nextStatus);
           const updatedRun: HarnessRunSummary = {
             run_id: runId,
-            title: prevRun?.title ?? d.summary ?? runId,
-            status: d.status ?? prevRun?.status ?? "running",
+            title: prevRun?.title || d.summary || runId,
+            status: nextStatus,
             interaction_mode: d.interaction_mode ?? prevRun?.interaction_mode ?? "execute",
             permission_mode: d.permission_mode ?? prevRun?.permission_mode ?? "supervised",
             model_route: d.model_route ?? prevRun?.model_route ?? "auto",
@@ -830,13 +851,15 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
             error: d.error !== undefined ? d.error : (prevRun?.error ?? null),
             created_at: prevRun?.created_at ?? d.updated_at ?? "",
             updated_at: d.updated_at ?? prevRun?.updated_at ?? "",
-            finished_at: prevRun?.finished_at ?? null,
+            finished_at: prevRun?.finished_at ?? (nextIsTerminal ? (d.updated_at ?? null) : null),
           };
 
           const nextSeq = Math.max(state.lastSeqByRun[runId] ?? 0, d.seq ?? 0);
           const nextOrder = state.runOrder.includes(runId)
             ? state.runOrder
             : [runId, ...state.runOrder];
+          const shouldClearApprovals =
+            nextIsTerminal && (state.pendingApprovalsByRun[runId]?.length ?? 0) > 0;
 
           return {
             runsById: { ...state.runsById, [runId]: updatedRun },
@@ -848,6 +871,9 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
             tokenBudgetByRun: d.token_budget
               ? { ...state.tokenBudgetByRun, [runId]: d.token_budget }
               : state.tokenBudgetByRun,
+            pendingApprovalsByRun: shouldClearApprovals
+              ? { ...state.pendingApprovalsByRun, [runId]: EMPTY_APPROVALS }
+              : state.pendingApprovalsByRun,
           };
         });
         break;
@@ -861,10 +887,14 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
         const delta = d.delta ?? "";
         set((state) => {
           const prevItem = state.itemsById[itemId];
+          const incomingSeq = d.seq ?? 0;
+          if (prevItem && !delta && incomingSeq <= (state.lastSeqByRun[runId] ?? 0)) {
+            return state;
+          }
           const baseItem: HarnessTimelineItem = prevItem ?? {
             item_id: itemId,
             kind: "reasoning",
-            seq: d.seq ?? 0,
+            seq: incomingSeq,
             status: "running",
             title: "",
             text: "",
@@ -1023,7 +1053,13 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
       state.activeRunId !== null ||
       state.runOrder.length > 0 ||
       Object.keys(state.lastSeqByRun).length > 0;
-    if (!shouldResync) return;
+    if (!shouldResync) {
+      if (pendingShellLoadOnConnect) {
+        pendingShellLoadOnConnect = false;
+        await get().loadShellSnapshot();
+      }
+      return;
+    }
 
     const cursors: Record<string, number> = { ...state.lastSeqByRun };
     set((prev) => ({
@@ -1040,6 +1076,7 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
 
   reset: () => {
     openRunEpoch += 1;
+    pendingShellLoadOnConnect = false;
     pendingCommandQueue = [];
     cancelScheduledCommandFlush();
     set(makeInitialState());

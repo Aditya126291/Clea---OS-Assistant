@@ -105,6 +105,23 @@ function extractRefsFromRun(
     }
     if (item.result && typeof item.result === "object") {
       const res = item.result as Record<string, unknown>;
+      // Extract single ref returned by locate_visual_target (v#) or ui_act
+      const resRef = typeof res.ref === "string" ? res.ref : "";
+      if (resRef && !seen.has(resRef)) {
+        seen.add(resRef);
+        refs.push({
+          ref: resRef,
+          role: typeof res.role === "string" ? res.role : item.kind,
+          name:
+            (typeof res.matched_label === "string" && res.matched_label) ||
+            (typeof res.name === "string" && res.name) ||
+            (typeof res.target_description === "string" && res.target_description) ||
+            item.tool ||
+            item.title ||
+            "",
+          source: typeof res.transport === "string" ? res.transport : item.tier || item.kind,
+        });
+      }
       if (Array.isArray(res.elements)) {
         for (const raw of res.elements) {
           if (!raw || typeof raw !== "object") continue;
@@ -115,7 +132,8 @@ function extractRefsFromRun(
           refs.push({
             ref,
             role: typeof el.role === "string" ? el.role : "element",
-            name: typeof el.name === "string" ? el.name : "",
+            name:
+              typeof el.name === "string" ? el.name : typeof el.text === "string" ? el.text : "",
             source: typeof res.transport === "string" ? res.transport : item.tool || "snapshot",
           });
         }
@@ -134,9 +152,23 @@ function extractRefsFromRun(
   };
 }
 
+function refBadgeTone(ref: string): string {
+  if (ref.startsWith("b")) {
+    return "border-blue-500/35 bg-blue-500/10 text-[var(--ring)]";
+  }
+  if (ref.startsWith("v")) {
+    return "border-amber-500/40 bg-amber-500/10 text-[var(--warning)]";
+  }
+  if (ref.startsWith("o")) {
+    return "border-emerald-500/35 bg-emerald-500/10 text-[var(--success)]";
+  }
+  return "border-[var(--border)] bg-[var(--bg-subtle)] text-[var(--text)]";
+}
+
 function DiffTabContent({ runId }: { runId: string }) {
   const itemIds = useHarnessRunItemIds(runId);
-  const itemsById = useHarnessStore((s) => s.itemsById);
+  const rawItemsById = useHarnessStore((s) => s.itemsById);
+  const itemsById = useDeferredValue(rawItemsById);
   const artifacts = useHarnessArtifacts(runId);
   const [filterText, setFilterText] = useState("");
   const deferredFilter = useDeferredValue(filterText.trim().toLowerCase());
@@ -245,7 +277,8 @@ function DiffTabContent({ runId }: { runId: string }) {
 
 function ScreenRefsTabContent({ runId }: { runId: string }) {
   const itemIds = useHarnessRunItemIds(runId);
-  const itemsById = useHarnessStore((s) => s.itemsById);
+  const rawItemsById = useHarnessStore((s) => s.itemsById);
+  const itemsById = useDeferredValue(rawItemsById);
   const artifacts = useHarnessArtifacts(runId);
   const [filterText, setFilterText] = useState("");
   const deferredFilter = useDeferredValue(filterText.trim().toLowerCase());
@@ -323,7 +356,12 @@ function ScreenRefsTabContent({ runId }: { runId: string }) {
               className="flex items-center justify-between gap-2 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-xs"
             >
               <div className="flex min-w-0 items-center gap-2">
-                <code className="shrink-0 rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[11px] font-semibold text-[var(--text)] border border-[var(--border)]">
+                <code
+                  className={cn(
+                    "shrink-0 rounded border px-1.5 py-0.5 font-mono text-[11px] font-semibold",
+                    refBadgeTone(entry.ref),
+                  )}
+                >
                   {entry.ref}
                 </code>
                 <span className="truncate text-[var(--text)]">{entry.name || entry.role}</span>
@@ -351,6 +389,10 @@ function ContextBudgetTabContent({ runId }: { runId: string }) {
   const localWindow = budget?.local_context_window ?? DEFAULT_LOCAL_WINDOW;
 
   const windowPct = Math.min(100, Math.round((inputTokens / Math.max(1, localWindow)) * 100));
+  const ceilingMarkerPct = Math.min(
+    100,
+    Math.round((localCeiling / Math.max(1, localWindow)) * 100),
+  );
   const ceilingPct = Math.min(100, Math.round((inputTokens / Math.max(1, localCeiling)) * 100));
   const barTone =
     ceilingPct >= 85
@@ -387,11 +429,17 @@ function ContextBudgetTabContent({ runId }: { runId: string }) {
           aria-valuemin={0}
           aria-valuemax={localWindow}
           aria-valuenow={inputTokens}
-          className="h-2 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)] border border-[var(--border)]"
+          className="relative h-2 w-full overflow-hidden rounded-full border border-[var(--border)] bg-[var(--bg-subtle)]"
         >
           <div
             className={cn("h-full transition-all", barTone)}
             style={{ width: `${windowPct}%` }}
+          />
+          <div
+            aria-hidden="true"
+            title={`Local prompt ceiling (${formatTokenCount(localCeiling)} tokens)`}
+            style={{ left: `${ceilingMarkerPct}%` }}
+            className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-[var(--text-subtle)]/70"
           />
         </div>
 
@@ -530,7 +578,11 @@ export function InspectorPanel({ activeTab, onTabChange, width, onClose }: Inspe
         </Button>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto p-3">
+      <div
+        role="tabpanel"
+        aria-label={`${TABS.find((t) => t.id === activeTab)?.label ?? "Inspector"} panel`}
+        className="min-h-0 flex-1 overflow-y-auto p-3"
+      >
         {!activeRunId ? (
           <div className="flex h-full flex-col items-center justify-center text-center text-xs text-[var(--text-subtle)]">
             <Gauge className="mb-2 h-5 w-5 opacity-60" aria-hidden="true" />

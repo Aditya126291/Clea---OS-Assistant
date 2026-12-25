@@ -10,6 +10,7 @@ import { flushCommandOutputQueue, useHarnessStore } from "@/protocol/harnessStor
 import { useCleaStore } from "@/protocol/store";
 import type { HarnessRunSummary, HarnessTimelineItem } from "@/protocol/types";
 import { HarnessView } from "./HarnessView";
+import { RunsSidebar } from "./RunsSidebar";
 import { TimelineItemRow } from "./TimelineItemRow";
 
 function makeRun(overrides: Partial<HarnessRunSummary> = {}): HarnessRunSummary {
@@ -473,7 +474,65 @@ describe("HarnessView & Cockpit integration", () => {
     expect(screen.getByTestId("timeline-item-it-sum")).toHaveTextContent("All steps verified.");
   });
 
-  it("proves render isolation: streaming harness.item_delta into item N does NOT re-render ChatView or sibling TimelineItemRows", () => {
+  it("extracts visual grounding v# refs in Inspector and isolates CommandOutputDrawer buffers across runs", () => {
+    useHarnessStore.setState({
+      shellLoaded: true,
+      activeRunId: "run-1",
+      runsById: {
+        "run-1": makeRun({ run_id: "run-1", title: "Run One" }),
+        "run-2": makeRun({ run_id: "run-2", title: "Run Two" }),
+      },
+      runOrder: ["run-1", "run-2"],
+      itemsById: {
+        "it-vis": makeItem({
+          item_id: "it-vis",
+          kind: "visual_ground",
+          seq: 1,
+          title: "locate_visual_target",
+          result: { ref: "v3", matched_label: "Play button", role: "button" },
+        }),
+        "it-cmd-1": makeItem({
+          item_id: "it-cmd-1",
+          kind: "command",
+          seq: 2,
+          title: "pytest",
+        }),
+      },
+      itemIdsByRun: {
+        "run-1": ["it-vis", "it-cmd-1"],
+        "run-2": [],
+      },
+    });
+
+    act(() => {
+      useHarnessStore.getState().applyHarnessEvent({
+        frame_type: "event",
+        event: "harness.command_output",
+        data: { run_id: "run-1", item_id: "it-cmd-1", stream: "stdout", chunk: "run-1 output\n" },
+      });
+      flushCommandOutputQueue();
+    });
+
+    render(<HarnessView />);
+
+    const inspector = screen.getByTestId("harness-inspector-panel");
+    fireEvent.click(within(inspector).getByRole("tab", { name: /Screen \/ Refs/i }));
+    expect(within(inspector).getByText("v3")).toBeInTheDocument();
+    expect(within(inspector).getByText("Play button")).toBeInTheDocument();
+
+    // Open command output for run-1, then switch activeRunId to run-2 -> run-1 output must NOT leak
+    fireEvent.click(screen.getByRole("button", { name: /^Output$/i }));
+    expect(screen.getByTestId("harness-command-output-body")).toHaveTextContent("run-1 output");
+
+    act(() => {
+      useHarnessStore.setState({ activeRunId: "run-2" });
+    });
+    expect(screen.getByTestId("harness-command-output-body")).toHaveTextContent(
+      "No live command output for this run.",
+    );
+  });
+
+  it("proves render isolation: streaming harness.item_delta into item N does NOT re-render ChatView, RunsSidebar, or sibling TimelineItemRows", () => {
     useHarnessStore.setState({
       shellLoaded: true,
       activeRunId: "run-iso",
@@ -495,6 +554,7 @@ describe("HarnessView & Cockpit integration", () => {
 
     const renderCounts: Record<string, number> = {
       chat: 0,
+      sidebar: 0,
       "item-1": 0,
       "item-2": 0,
       "item-3": 0,
@@ -504,11 +564,16 @@ describe("HarnessView & Cockpit integration", () => {
       renderCounts[id] = (renderCounts[id] ?? 0) + 1;
     };
 
+    const noop = () => {};
+
     render(
       <ThemeProvider>
         <div>
           <Profiler id="chat" onRender={onRender}>
             <ChatView />
+          </Profiler>
+          <Profiler id="sidebar" onRender={onRender}>
+            <RunsSidebar onSelectRun={noop} onNewRun={noop} />
           </Profiler>
           <Profiler id="item-1" onRender={onRender}>
             <TimelineItemRow itemId="item-1" />
@@ -525,6 +590,7 @@ describe("HarnessView & Cockpit integration", () => {
 
     const baseline = { ...renderCounts };
     expect(baseline.chat).toBeGreaterThanOrEqual(1);
+    expect(baseline.sidebar).toBe(1);
     expect(baseline["item-1"]).toBe(1);
     expect(baseline["item-2"]).toBe(1);
     expect(baseline["item-3"]).toBe(1);
@@ -552,9 +618,10 @@ describe("HarnessView & Cockpit integration", () => {
     );
     expect(renderCounts["item-2"]).toBeGreaterThan(baseline["item-2"]);
 
-    // Sibling rows and ChatView experienced ZERO re-renders
+    // Sibling rows, RunsSidebar, and ChatView experienced ZERO re-renders
     expect(renderCounts["item-1"]).toBe(baseline["item-1"]);
     expect(renderCounts["item-3"]).toBe(baseline["item-3"]);
+    expect(renderCounts.sidebar).toBe(baseline.sidebar);
     expect(renderCounts.chat).toBe(baseline.chat);
   });
 });

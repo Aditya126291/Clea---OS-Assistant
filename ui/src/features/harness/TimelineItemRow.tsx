@@ -4,6 +4,7 @@ import {
   Brain,
   CheckCircle2,
   ChevronRight,
+  Clock,
   Compass,
   Crosshair,
   FileDiff,
@@ -92,10 +93,18 @@ function renderStatusDot(status: string | undefined) {
       <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[var(--ring)]" aria-hidden="true" />
     );
   }
+  if (status === "pending" || status === "proposed") {
+    return <Clock className="h-3 w-3 shrink-0 text-[var(--warning)]" aria-hidden="true" />;
+  }
   if (status === "error" || status === "failed" || status === "denied") {
     return <XCircle className="h-3 w-3 shrink-0 text-[var(--danger)]" aria-hidden="true" />;
   }
-  if (status === "completed" || status === "succeeded" || status === "allowed") {
+  if (
+    status === "completed" ||
+    status === "succeeded" ||
+    status === "allowed" ||
+    status === "approved"
+  ) {
     return <CheckCircle2 className="h-3 w-3 shrink-0 text-[var(--success)]" aria-hidden="true" />;
   }
   return null;
@@ -158,7 +167,7 @@ export const TimelineItemRow = memo(function TimelineItemRow({
       <article
         data-testid={`timeline-item-${item.item_id}`}
         data-item-kind="user_goal"
-        className="rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] p-3.5 shadow-xs"
+        className="rounded-xl border border-[var(--border-strong)] border-l-[3px] border-l-[var(--accent)] bg-[var(--surface)] p-3.5 shadow-xs"
       >
         <div className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-wider text-[var(--text-subtle)]">
           <Target className="h-3.5 w-3.5 text-[var(--text)]" aria-hidden="true" />
@@ -313,7 +322,9 @@ export const TimelineItemRow = memo(function TimelineItemRow({
       data-item-kind={displayKind}
       className={cn(
         "rounded-lg border bg-[var(--surface)] text-xs transition-colors",
-        isSelected ? "border-[var(--ring)]" : "border-[var(--border)]",
+        displayKind === "steering" && "border-l-[3px] border-l-[var(--ring)]",
+        displayKind === "approval" && "border-l-[3px] border-l-[var(--warning)]",
+        isSelected ? "border-[var(--ring)] shadow-xs" : "border-[var(--border)]",
       )}
     >
       <div className="flex items-center justify-between gap-2 px-3 py-2">

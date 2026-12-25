@@ -78,8 +78,13 @@ export function RightPanelResizeHandle({ width, onResize }: RightPanelResizeHand
       data-testid="right-panel-resize-handle"
       onPointerDown={handlePointerDown}
       onKeyDown={handleKeyDown}
-      className="w-1.5 shrink-0 cursor-col-resize bg-transparent transition-colors hover:bg-[var(--ring)]/35 focus-visible:bg-[var(--ring)]/50"
-    />
+      className="group relative w-1.5 shrink-0 cursor-col-resize bg-transparent transition-colors hover:bg-[var(--ring)]/30 focus-visible:bg-[var(--ring)]/50"
+    >
+      <span
+        aria-hidden="true"
+        className="pointer-events-none absolute top-1/2 left-1/2 h-8 w-0.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-[var(--border-strong)] opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100"
+      />
+    </div>
   );
 }
 

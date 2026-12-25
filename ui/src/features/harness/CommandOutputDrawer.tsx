@@ -1,5 +1,5 @@
 import { ChevronDown, ChevronUp, Terminal, Trash2 } from "lucide-react";
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
@@ -16,6 +16,11 @@ export function CommandOutputDrawer({ open, onToggle, focusedItemId }: CommandOu
   const commandChunksByItem = useHarnessStore((s) => s.commandChunksByItem);
   const clearCommandOutput = useHarnessStore((s) => s.clearCommandOutput);
   const outputEndRef = useRef<HTMLDivElement>(null);
+  const [manualSelection, setManualSelection] = useState<{
+    forRunId: string | null;
+    forFocusedId: string | null;
+    itemId: string;
+  } | null>(null);
 
   const runBuffers = useMemo(() => {
     if (!activeRunId) return [];
@@ -23,17 +28,25 @@ export function CommandOutputDrawer({ open, onToggle, focusedItemId }: CommandOu
   }, [activeRunId, commandChunksByItem]);
 
   const activeBuffer = useMemo(() => {
-    if (focusedItemId && commandChunksByItem[focusedItemId]) {
+    if (
+      manualSelection &&
+      manualSelection.forRunId === activeRunId &&
+      manualSelection.forFocusedId === focusedItemId &&
+      commandChunksByItem[manualSelection.itemId]?.runId === activeRunId
+    ) {
+      return commandChunksByItem[manualSelection.itemId];
+    }
+    if (focusedItemId && commandChunksByItem[focusedItemId]?.runId === activeRunId) {
       return commandChunksByItem[focusedItemId];
     }
     return runBuffers.length > 0 ? runBuffers[runBuffers.length - 1] : undefined;
-  }, [focusedItemId, commandChunksByItem, runBuffers]);
+  }, [manualSelection, focusedItemId, commandChunksByItem, activeRunId, runBuffers]);
 
   const chunkCount = activeBuffer?.chunks.length ?? 0;
 
   useEffect(() => {
-    if (open && chunkCount > 0) {
-      outputEndRef.current?.scrollIntoView({ behavior: "auto" });
+    if (open && chunkCount > 0 && typeof outputEndRef.current?.scrollIntoView === "function") {
+      outputEndRef.current.scrollIntoView({ behavior: "auto" });
     }
   }, [open, chunkCount]);
 
@@ -74,18 +87,53 @@ export function CommandOutputDrawer({ open, onToggle, focusedItemId }: CommandOu
           )}
         </button>
 
-        {activeBuffer && open && (
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() => clearCommandOutput(activeBuffer.itemId)}
-            aria-label="Clear command output"
-            className="h-6 gap-1 px-2 text-[11px]"
-          >
-            <Trash2 className="h-3 w-3" aria-hidden="true" />
-            Clear
-          </Button>
-        )}
+        <div className="flex items-center gap-1.5">
+          {open && runBuffers.length > 1 && (
+            <div className="flex items-center gap-1" role="tablist" aria-label="Command buffers">
+              {runBuffers.map((buf) => {
+                const isActive = buf.itemId === activeBuffer?.itemId;
+                return (
+                  <button
+                    key={buf.itemId}
+                    type="button"
+                    role="tab"
+                    aria-selected={isActive}
+                    onClick={() =>
+                      setManualSelection({
+                        forRunId: activeRunId,
+                        forFocusedId: focusedItemId,
+                        itemId: buf.itemId,
+                      })
+                    }
+                    className={cn(
+                      "rounded px-1.5 py-0.5 font-mono text-[10px] transition-colors cursor-pointer",
+                      isActive
+                        ? "bg-[var(--surface)] text-[var(--text)] border border-[var(--border)]"
+                        : "text-[var(--text-subtle)] hover:text-[var(--text)]",
+                    )}
+                  >
+                    {buf.itemId}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+          {activeBuffer && open && (
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => {
+                setManualSelection(null);
+                clearCommandOutput(activeBuffer.itemId);
+              }}
+              aria-label="Clear command output"
+              className="h-6 gap-1 px-2 text-[11px]"
+            >
+              <Trash2 className="h-3 w-3" aria-hidden="true" />
+              Clear
+            </Button>
+          )}
+        </div>
       </div>
 
       {open && (

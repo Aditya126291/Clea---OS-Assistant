@@ -459,4 +459,86 @@ describe("useHarnessStore", () => {
     expect(useHarnessStore.getState().lastSeqByRun["run-live"]).toBe(18);
     expect(useHarnessStore.getState().itemsById["item-18"]?.text).toBe("Recovered after reconnect");
   });
+
+  it("defers initial loadShellSnapshot until connect, preserves in-flight live items in openRun, and clears pending approvals on terminal run_updated", async () => {
+    const sock = new DeferredSocket();
+    // Called before WS connects -> queued for initial connect without bumping reconnectResyncCount
+    await useHarnessStore.getState().loadShellSnapshot();
+    expect(useHarnessStore.getState().shellLoaded).toBe(false);
+
+    useCleaStore.getState().connect({
+      resolveConnection: async () => ({
+        ok: true,
+        info: { token: "tok", wsUrl: "ws://127.0.0.1:8765" },
+      }),
+      createWebSocket: () => sock,
+    });
+    await flushMicrotasks();
+    sock.open();
+    await flushMicrotasks();
+
+    const shellReq = sock.sent.find((r) => r.method === "harness.shell_snapshot");
+    expect(shellReq).toBeDefined();
+    expect(useHarnessStore.getState().reconnectResyncCount).toBe(0);
+    sock.respond(shellReq!.id, {
+      ok: true,
+      global_seq: 10,
+      runs: [makeRun({ run_id: "run-race", status: "running", latest_seq: 10 })],
+    });
+    await flushMicrotasks();
+    expect(useHarnessStore.getState().shellLoaded).toBe(true);
+
+    // Trigger openRun while a newer live item (seq 15) arrives before snapshot (seq 12) returns
+    const openPromise = useHarnessStore.getState().openRun("run-race");
+    await flushMicrotasks();
+    const snapReq = sock.sent.find((r) => r.method === "harness.run_snapshot");
+    useHarnessStore.getState().applyHarnessEvent({
+      frame_type: "event",
+      event: "harness.item_updated",
+      data: {
+        run_id: "run-race",
+        seq: 15,
+        item: makeItem({ item_id: "item-live-15", seq: 15, text: "In-flight live item" }),
+      },
+    });
+    sock.respond(snapReq!.id, {
+      ok: true,
+      run: makeRun({ run_id: "run-race", status: "awaiting_approval", latest_seq: 12 }),
+      items: [makeItem({ item_id: "item-snap-10", seq: 10, text: "Snapshot item" })],
+      snapshot_seq: 12,
+      has_older: false,
+      next_before_seq: null,
+      pending_approvals: [
+        {
+          approval_id: "appr-stale",
+          item_id: "item-12",
+          tool: "manage_file",
+          arguments: { action: "write" },
+          risk_level: "reversible",
+          timeout_seconds: 60,
+        },
+      ],
+    });
+    await openPromise;
+
+    expect(useHarnessStore.getState().itemIdsByRun["run-race"]).toEqual([
+      "item-snap-10",
+      "item-live-15",
+    ]);
+    expect(useHarnessStore.getState().pendingApprovalsByRun["run-race"]).toHaveLength(1);
+
+    // Terminal harness.run_updated clears stale pending approvals and falls back title safely
+    useHarnessStore.getState().applyHarnessEvent({
+      frame_type: "event",
+      event: "harness.run_updated",
+      data: {
+        run_id: "run-race",
+        seq: 16,
+        status: "cancelled",
+        summary: "",
+      },
+    });
+    expect(useHarnessStore.getState().pendingApprovalsByRun["run-race"]).toHaveLength(0);
+    expect(useHarnessStore.getState().runsById["run-race"]?.title).toBe("Inspect workspace");
+  });
 });
