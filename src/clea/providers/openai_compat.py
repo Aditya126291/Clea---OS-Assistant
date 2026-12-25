@@ -26,11 +26,32 @@ DEFAULT_OPENAI_COMPAT_MODEL = "qwen3.5:4b"
 DEFAULT_OPENAI_COMPAT_TIMEOUT_S = 45.0
 
 _LOCALHOST_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
-_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", flags=re.IGNORECASE | re.DOTALL)
-_ORPHAN_CLOSE_THINK_RE = re.compile(r"^.*?</think>", flags=re.IGNORECASE | re.DOTALL)
-_UNCLOSED_THINK_RE = re.compile(r"<think>.*$", flags=re.IGNORECASE | re.DOTALL)
+_THINK_BLOCK_RE = re.compile(
+    r"<(think|thinking|thought)>.*?</\1>",
+    flags=re.IGNORECASE | re.DOTALL,
+)
+_ORPHAN_CLOSE_THINK_RE = re.compile(
+    r"^.*?</(?:think|thinking|thought)>",
+    flags=re.IGNORECASE | re.DOTALL,
+)
+_UNCLOSED_THINK_RE = re.compile(
+    r"<(?:think|thinking|thought)>.*$",
+    flags=re.IGNORECASE | re.DOTALL,
+)
 _TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<!\be\.g)(?<!\bi\.e)(?<!\betc)(?<!\bvs)\.\s+")
+_TOOL_CALL_TAG_RE = re.compile(
+    r"<tool_call>\s*(.*?)\s*</tool_call>",
+    flags=re.IGNORECASE | re.DOTALL,
+)
+_QWEN_XML_FUNC_RE = re.compile(
+    r"<function\s*=\s*([a-zA-Z0-9_.:-]+)\s*>(.*?)</function>",
+    flags=re.IGNORECASE | re.DOTALL,
+)
+_QWEN_XML_PARAM_RE = re.compile(
+    r"<parameter\s*=\s*([a-zA-Z0-9_.-]+)\s*>(.*?)</parameter>",
+    flags=re.IGNORECASE | re.DOTALL,
+)
 
 
 class OpenAICompatError(RuntimeError):
@@ -61,12 +82,19 @@ def _normalize_completions_url(base_url: str) -> str:
 
 def _strip_inline_think_blocks(text: str) -> str:
     lower = text.lower()
-    if "<think>" not in lower and "</think>" not in lower:
+    if (
+        "<think" not in lower
+        and "</think" not in lower
+        and "<thought>" not in lower
+        and "</thought>" not in lower
+    ):
         return text
     cleaned = _THINK_BLOCK_RE.sub("", text)
-    if "</think>" in cleaned.lower():
+    cleaned_low = cleaned.lower()
+    if "</think>" in cleaned_low or "</thinking>" in cleaned_low or "</thought>" in cleaned_low:
         cleaned = _ORPHAN_CLOSE_THINK_RE.sub("", cleaned)
-    if "<think>" in cleaned.lower():
+        cleaned_low = cleaned.lower()
+    if "<think>" in cleaned_low or "<thinking>" in cleaned_low or "<thought>" in cleaned_low:
         cleaned = _UNCLOSED_THINK_RE.sub("", cleaned)
     return cleaned.strip()
 
@@ -82,6 +110,11 @@ def _shorten_prose(text: str, *, max_len: int) -> str:
     if max_len <= 3:
         return cleaned[:max_len]
     cut = cleaned[: max_len - 3].rsplit(" ", 1)[0].rstrip(" ,;:-(")
+    last_open = cut.rfind("(")
+    if last_open != -1 and last_open > cut.rfind(")"):
+        trimmed_paren = cut[:last_open].rstrip(" ,;:-")
+        if len(trimmed_paren) >= max_len // 3:
+            cut = trimmed_paren
     if len(cut) < max_len // 2:
         cut = cleaned[: max_len - 3].rstrip()
     return cut + "..."
@@ -292,7 +325,7 @@ def _parse_tool_call_arguments(raw_args: Any, *, tool_name: str) -> dict[str, An
             "_raw_arguments": str(raw_args)[:500],
         }
 
-    text = raw_args.strip()
+    text = _strip_inline_think_blocks(raw_args).strip()
     if not text:
         return {}
 
@@ -326,7 +359,8 @@ def _parse_tool_call_arguments(raw_args: Any, *, tool_name: str) -> dict[str, An
             candidate = candidate[first_nl + 1 : last_fence].strip()
     first_brace = candidate.find("{")
     last_brace = candidate.rfind("}")
-    if first_brace != -1 and last_brace > first_brace:
+    trailing_after_brace = candidate[last_brace + 1 :].strip() if last_brace != -1 else ""
+    if first_brace != -1 and last_brace > first_brace and not trailing_after_brace.startswith(","):
         sliced = candidate[first_brace : last_brace + 1]
         for attempt in (sliced, _TRAILING_COMMA_RE.sub(r"\1", sliced)):
             try:
@@ -340,6 +374,26 @@ def _parse_tool_call_arguments(raw_args: Any, *, tool_name: str) -> dict[str, An
             except json.JSONDecodeError:
                 continue
 
+    # 3. Balanced JSON object prefix recovery (e.g. extra trailing '}' like '{"ref":"b1"}}')
+    if first_brace != -1:
+        decoder = json.JSONDecoder()
+        for attempt in (candidate, _TRAILING_COMMA_RE.sub(r"\1", candidate)):
+            start_idx = attempt.find("{")
+            if start_idx == -1:
+                continue
+            try:
+                obj, end_idx = decoder.raw_decode(attempt, start_idx)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict):
+                remainder = attempt[end_idx:].strip()
+                if not remainder.startswith(","):
+                    logger.warning(
+                        "OpenAICompatProvider recovered tool '%s' arguments via balanced prefix",
+                        tool_name,
+                    )
+                    return obj
+
     logger.warning(
         "OpenAICompatProvider failed to parse JSON arguments for tool '%s': %s",
         tool_name,
@@ -349,6 +403,184 @@ def _parse_tool_call_arguments(raw_args: Any, *, tool_name: str) -> dict[str, An
         "_argument_parse_error": f"Invalid JSON arguments for tool '{tool_name}': {first_err}",
         "_raw_arguments": text[:500],
     }
+
+
+def _strip_single_markdown_fence(text: str) -> str:
+    stripped = text.strip()
+    if not stripped.startswith("```"):
+        return stripped
+    first_nl = stripped.find("\n")
+    last_fence = stripped.rfind("```")
+    if first_nl != -1 and last_fence > first_nl:
+        return stripped[first_nl + 1 : last_fence].strip()
+    return stripped
+
+
+def _coerce_xml_param_value(raw_val: str) -> Any:
+    cleaned = raw_val.strip()
+    if cleaned in {"true", "false", "null"} or cleaned.startswith(("[", "{")):
+        try:
+            return json.loads(cleaned)
+        except json.JSONDecodeError:
+            return cleaned
+    if re.fullmatch(r"-?(?:0|[1-9]\d*)(?:\.\d+)?", cleaned):
+        try:
+            return json.loads(cleaned)
+        except json.JSONDecodeError:
+            return cleaned
+    return cleaned
+
+
+def _coerce_fallback_tool_call_dict(
+    obj: Any,
+    *,
+    allowed_tool_names: set[str],
+    idx: int,
+) -> ToolCall | None:
+    if not isinstance(obj, dict):
+        return None
+    name = str(obj.get("name") or "").strip()
+    if not name or name not in allowed_tool_names:
+        return None
+    if "arguments" in obj:
+        raw_args = obj.get("arguments")
+    elif "parameters" in obj:
+        raw_args = obj.get("parameters")
+    elif len(obj) == 1:
+        raw_args = {}
+    else:
+        return None
+    args = _parse_tool_call_arguments(raw_args, tool_name=name)
+    return ToolCall(
+        id=f"call_fallback_{idx}_{uuid4().hex[:8]}",
+        name=name,
+        arguments=args,
+    )
+
+
+def _extract_fallback_tool_calls_from_content(
+    text: str,
+    *,
+    allowed_tool_names: set[str],
+) -> tuple[str, list[ToolCall]]:
+    """Recover leaked local-model tool calls from ``message.content`` when ``tool_calls`` is empty.
+
+    Only accepts tool names declared in ``allowed_tool_names`` so ordinary prose or
+    structured non-tool JSON is never misinterpreted as a tool invocation.
+    """
+    if not text or not allowed_tool_names:
+        return text, []
+
+    # 1. Explicit <tool_call>...</tool_call> blocks (Qwen/Hermes JSON or Qwen3.5 XML tags)
+    if "<tool_call>" in text.lower():
+        extracted: list[ToolCall] = []
+        spans_to_strip: list[tuple[int, int]] = []
+        for match in _TOOL_CALL_TAG_RE.finditer(text):
+            body = match.group(1).strip()
+            block_calls: list[ToolCall] = []
+            xml_funcs = list(_QWEN_XML_FUNC_RE.finditer(body))
+            if xml_funcs:
+                for fn_match in xml_funcs:
+                    fn_name = fn_match.group(1).strip()
+                    if fn_name not in allowed_tool_names:
+                        continue
+                    fn_body = fn_match.group(2)
+                    params: dict[str, Any] = {}
+                    for pm in _QWEN_XML_PARAM_RE.finditer(fn_body):
+                        params[pm.group(1).strip()] = _coerce_xml_param_value(pm.group(2))
+                    call_idx = len(extracted) + len(block_calls)
+                    block_calls.append(
+                        ToolCall(
+                            id=f"call_fallback_{call_idx}_{uuid4().hex[:8]}",
+                            name=fn_name,
+                            arguments=params,
+                        )
+                    )
+            else:
+                unwrapped = _strip_single_markdown_fence(body)
+                parsed_obj: Any = None
+                for attempt in (unwrapped, _TRAILING_COMMA_RE.sub(r"\1", unwrapped)):
+                    try:
+                        parsed_obj = json.loads(attempt)
+                        break
+                    except json.JSONDecodeError:
+                        continue
+                if isinstance(parsed_obj, dict):
+                    tc = _coerce_fallback_tool_call_dict(
+                        parsed_obj,
+                        allowed_tool_names=allowed_tool_names,
+                        idx=len(extracted),
+                    )
+                    if tc is not None:
+                        block_calls.append(tc)
+                elif isinstance(parsed_obj, list):
+                    for item in parsed_obj:
+                        tc = _coerce_fallback_tool_call_dict(
+                            item,
+                            allowed_tool_names=allowed_tool_names,
+                            idx=len(extracted) + len(block_calls),
+                        )
+                        if tc is not None:
+                            block_calls.append(tc)
+            if block_calls:
+                extracted.extend(block_calls)
+                spans_to_strip.append(match.span())
+        if extracted:
+            parts: list[str] = []
+            cursor = 0
+            for start, end in spans_to_strip:
+                parts.append(text[cursor:start])
+                cursor = end
+            parts.append(text[cursor:])
+            remaining = "".join(parts).strip()
+            logger.warning(
+                "OpenAICompatProvider recovered %d <tool_call> block(s) from message.content",
+                len(extracted),
+            )
+            return remaining, extracted
+
+    # 2. Whole-message bare or fenced JSON tool call(s) matching declared tool names
+    candidate = _strip_single_markdown_fence(text)
+    if candidate.startswith(("{", "[")):
+        parsed_whole: Any = None
+        for attempt in (candidate, _TRAILING_COMMA_RE.sub(r"\1", candidate)):
+            try:
+                parsed_whole = json.loads(attempt)
+                break
+            except json.JSONDecodeError:
+                continue
+        if isinstance(parsed_whole, dict):
+            tc = _coerce_fallback_tool_call_dict(
+                parsed_whole,
+                allowed_tool_names=allowed_tool_names,
+                idx=0,
+            )
+            if tc is not None:
+                logger.warning(
+                    "OpenAICompatProvider recovered JSON tool call '%s' from message.content",
+                    tc.name,
+                )
+                return "", [tc]
+        elif isinstance(parsed_whole, list) and parsed_whole:
+            all_calls: list[ToolCall] = []
+            for idx, item in enumerate(parsed_whole):
+                tc = _coerce_fallback_tool_call_dict(
+                    item,
+                    allowed_tool_names=allowed_tool_names,
+                    idx=idx,
+                )
+                if tc is None:
+                    all_calls = []
+                    break
+                all_calls.append(tc)
+            if all_calls:
+                logger.warning(
+                    "OpenAICompatProvider recovered %d JSON tool call(s) from message.content",
+                    len(all_calls),
+                )
+                return "", all_calls
+
+    return text, []
 
 
 def _parse_usage(usage_raw: Any) -> TokenUsage | None:
@@ -427,6 +659,22 @@ class OpenAICompatProvider(LLMProvider):
         )
         self._transport = transport
         self._injected_client = client
+        self._tools_cache_key: tuple[bool, tuple[tuple[str, str, int], ...]] | None = None
+        self._tools_cache_refs: tuple[ToolDefinition, ...] | None = None
+        self._tools_cache_value: list[dict[str, Any]] | None = None
+
+    def _get_openai_tools_cached(self, tools: list[ToolDefinition]) -> list[dict[str, Any]]:
+        key = (
+            self.compact_tool_schemas,
+            tuple((t.name, t.description, id(t.input_schema)) for t in tools),
+        )
+        if self._tools_cache_key == key and self._tools_cache_value is not None:
+            return self._tools_cache_value
+        converted = _to_openai_tools(tools, compact=self.compact_tool_schemas)
+        self._tools_cache_key = key
+        self._tools_cache_refs = tuple(tools)
+        self._tools_cache_value = converted
+        return converted
 
     @property
     def model_name(self) -> str:
@@ -469,7 +717,7 @@ class OpenAICompatProvider(LLMProvider):
         if self.temperature is not None:
             payload["temperature"] = self.temperature
         if tools:
-            payload["tools"] = _to_openai_tools(tools, compact=self.compact_tool_schemas)
+            payload["tools"] = self._get_openai_tools_cached(tools)
         translated_rf = _to_openai_response_format(response_format)
         if translated_rf is not None:
             payload["response_format"] = translated_rf
@@ -582,20 +830,18 @@ class OpenAICompatProvider(LLMProvider):
 
         # Safely ignore message.reasoning / message.reasoning_content if returned upstream
         raw_content = message.get("content")
+        cleaned_text = ""
         if isinstance(raw_content, str) and raw_content:
             cleaned_text = _strip_inline_think_blocks(raw_content)
-            if cleaned_text:
-                yield StreamChunk(type="text_delta", text=cleaned_text)
         elif isinstance(raw_content, list):
             text_parts = [
                 str(part.get("text") or "")
                 for part in raw_content
                 if isinstance(part, dict) and part.get("type") == "text"
             ]
-            combined = _strip_inline_think_blocks("".join(text_parts))
-            if combined:
-                yield StreamChunk(type="text_delta", text=combined)
+            cleaned_text = _strip_inline_think_blocks("".join(text_parts))
 
+        emitted_tool_calls: list[ToolCall] = []
         raw_tool_calls = message.get("tool_calls")
         if isinstance(raw_tool_calls, list):
             for idx, tc in enumerate(raw_tool_calls):
@@ -609,10 +855,20 @@ class OpenAICompatProvider(LLMProvider):
                     continue
                 call_id = str(tc.get("id") or "").strip() or f"call_{idx}_{uuid4().hex[:8]}"
                 args = _parse_tool_call_arguments(fn.get("arguments"), tool_name=name)
-                yield StreamChunk(
-                    type="tool_call",
-                    tool_call=ToolCall(id=call_id, name=name, arguments=args),
-                )
+                emitted_tool_calls.append(ToolCall(id=call_id, name=name, arguments=args))
+
+        if not emitted_tool_calls and cleaned_text and tools:
+            allowed_names = {t.name for t in tools}
+            cleaned_text, emitted_tool_calls = _extract_fallback_tool_calls_from_content(
+                cleaned_text,
+                allowed_tool_names=allowed_names,
+            )
+
+        if cleaned_text:
+            yield StreamChunk(type="text_delta", text=cleaned_text)
+
+        for tool_call in emitted_tool_calls:
+            yield StreamChunk(type="tool_call", tool_call=tool_call)
 
         usage = _parse_usage(data.get("usage"))
         yield StreamChunk(type="done", usage=usage)

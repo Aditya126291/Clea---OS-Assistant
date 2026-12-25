@@ -873,7 +873,11 @@ class AgentLoop:
         self.fact_reconciler = (
             fact_reconciler
             if fact_reconciler is not None
-            else FactBankReconciler(db=memory.memory_db, provider=provider)
+            else FactBankReconciler(
+                db=memory.memory_db,
+                provider=provider,
+                io_runner=getattr(memory, "run_io", None),
+            )
         )
         self.auto_reconcile_llm = bool(auto_reconcile_llm)
         self.background_memory_hooks = bool(background_memory_hooks)
@@ -1083,6 +1087,12 @@ class AgentLoop:
                 timeout=timeout,
             )
 
+    async def _run_memory_io(self, func: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+        run_io = getattr(self.memory, "run_io", None)
+        if callable(run_io):
+            return await run_io(func, *args, **kwargs)
+        return await asyncio.to_thread(func, *args, **kwargs)
+
     async def aclose(self) -> None:
         """Cancel and await all tracked background memory tasks cleanly."""
         pending = [t for t in list(self._background_memory_tasks) if not t.done()]
@@ -1179,7 +1189,7 @@ class AgentLoop:
         session.working_summary = summary_text
         with contextlib.suppress(Exception):
             title, _, topics = build_extractive_session_summary(pre_messages)
-            await asyncio.to_thread(
+            await self._run_memory_io(
                 self.memory.index_episodic_session,
                 session_id=session.id,
                 surface="chat",
@@ -1201,7 +1211,7 @@ class AgentLoop:
                         source_session_id=session.id,
                     )
                 else:
-                    await asyncio.to_thread(
+                    await self._run_memory_io(
                         self.fact_reconciler.reconcile_explicit_sync,
                         text=user_text,
                         source_surface="chat",
@@ -1265,7 +1275,7 @@ class AgentLoop:
 
         async def effective_confirm(definition: ToolDefinition, arguments: dict[str, Any]) -> bool:
             if definition.name == "forget" and "query" in arguments and "matches" not in arguments:
-                matches = await asyncio.to_thread(self.memory.find_matches, arguments["query"])
+                matches = await self._run_memory_io(self.memory.find_matches, arguments["query"])
                 enriched = dict(arguments)
                 enriched["matches"] = [
                     {"id": e.id, "section": e.section, "text": e.text, "source": e.source}
@@ -1298,7 +1308,7 @@ class AgentLoop:
                     image_mime_type=image_mime_type if image_bytes else None,
                 )
             )
-            system_prompt = await asyncio.to_thread(self._build_system_prompt)
+            system_prompt = await self._run_memory_io(self._build_system_prompt)
             memory_ms += (time.perf_counter() - mem_pre_start) * 1000.0
             initial_history_messages = len(session.messages)
             initial_history_tokens_est = _estimate_history_tokens(session.messages)
@@ -1388,7 +1398,7 @@ class AgentLoop:
                         )
                     )
                     mem_post_start = time.perf_counter()
-                    await asyncio.to_thread(
+                    await self._run_memory_io(
                         self.memory.append_daily_turn,
                         session_id=session.id,
                         user_text=user_text,
@@ -2008,7 +2018,7 @@ class AgentLoop:
                             Message(role="assistant", content=interrupted_reply)
                         )
                         mem_post_start = time.perf_counter()
-                        await asyncio.to_thread(
+                        await self._run_memory_io(
                             self.memory.append_daily_turn,
                             session_id=session.id,
                             user_text=user_text,
@@ -2063,7 +2073,7 @@ class AgentLoop:
                 await on_text_delta(fallback)
             session.messages.append(Message(role="assistant", content=fallback))
             mem_post_start = time.perf_counter()
-            await asyncio.to_thread(
+            await self._run_memory_io(
                 self.memory.append_daily_turn,
                 session_id=session.id,
                 user_text=user_text,

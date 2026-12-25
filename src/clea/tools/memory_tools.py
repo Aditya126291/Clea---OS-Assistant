@@ -16,6 +16,12 @@ logger = logging.getLogger(__name__)
 def register_memory_tools(registry: ToolRegistry, memory: MemoryStore) -> None:
     """Register memory read/write/search tools on the registry."""
 
+    async def _run_io(func: Any, /, *args: Any, **kwargs: Any) -> Any:
+        run_io = getattr(memory, "run_io", None)
+        if callable(run_io):
+            return await run_io(func, *args, **kwargs)
+        return await asyncio.to_thread(func, *args, **kwargs)
+
     def _remember_sync(fact: str, section: str) -> str:
         sec = section if section in FIXED_SECTIONS else "Preferences"
         entry = memory.add_or_update_entry(text=fact, section=sec, source="stated")
@@ -32,7 +38,7 @@ def register_memory_tools(registry: ToolRegistry, memory: MemoryStore) -> None:
         return f"Remembered: {entry.text} in section '{sec}' [{entry.id}]."
 
     async def remember_handler(fact: str, section: str = "Preferences") -> str:
-        return await asyncio.to_thread(_remember_sync, fact, section)
+        return await _run_io(_remember_sync, fact, section)
 
     def _forget_sync(query: str) -> str:
         matches = memory.find_matches(query)
@@ -60,7 +66,7 @@ def register_memory_tools(registry: ToolRegistry, memory: MemoryStore) -> None:
         return f"Forgot {len(removed)} entries matching '{query}':\n" + "\n".join(removed_lines)
 
     async def forget_handler(query: str) -> str:
-        return await asyncio.to_thread(_forget_sync, query)
+        return await _run_io(_forget_sync, query)
 
     async def search_episodic_memory_handler(
         query: str,
@@ -68,7 +74,7 @@ def register_memory_tools(registry: ToolRegistry, memory: MemoryStore) -> None:
         surface: str | None = None,
     ) -> dict[str, Any]:
         capped_limit = max(1, min(int(limit or 5), 20))
-        hits = await asyncio.to_thread(
+        hits = await _run_io(
             memory.search_episodic_memory,
             query,
             limit=capped_limit,
@@ -92,7 +98,7 @@ def register_memory_tools(registry: ToolRegistry, memory: MemoryStore) -> None:
         act = str(action or "").strip().lower()
         if act not in ("add", "update", "delete"):
             raise ValueError(f"Unsupported action: {action!r}. Expected add, update, or delete.")
-        return await asyncio.to_thread(
+        return await _run_io(
             memory.manage_fact,
             act,  # type: ignore[arg-type]
             fact_text=fact_text,

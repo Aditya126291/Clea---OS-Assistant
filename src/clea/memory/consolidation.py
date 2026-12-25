@@ -361,6 +361,12 @@ class ConsolidationManager:
             session_id == VOICE_COMPANION_SESSION_ID or resolved_sid == VOICE_COMPANION_SESSION_ID
         )
 
+    async def _run_io(self, func: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+        run_io = getattr(self.memory, "run_io", None)
+        if callable(run_io):
+            return await run_io(func, *args, **kwargs)
+        return await asyncio.to_thread(func, *args, **kwargs)
+
     @staticmethod
     def _get_session_checkpoint(entry: dict[str, Any] | None) -> tuple[int, datetime | None]:
         """Extract (last_consolidated_message_idx, last_consolidated_at) from a session entry."""
@@ -797,7 +803,7 @@ class ConsolidationManager:
         try:
             async with lock:
                 if not force:
-                    should_run = await asyncio.to_thread(
+                    should_run = await self._run_io(
                         self.should_consolidate, session_id, force=False
                     )
                     if not should_run:
@@ -851,9 +857,9 @@ class ConsolidationManager:
                 self._sync_voice_companion_state(state, transcript, now_iso)
                 state["last_consolidated_at"] = now_iso
                 self.save_state(state)
+                terminal_emitted = True
                 if effective_status_cb is not None:
                     await effective_status_cb("succeeded", None)
-                terminal_emitted = True
                 return True
 
             all_messages = transcript.get("messages", [])
@@ -900,9 +906,9 @@ class ConsolidationManager:
                     self._sync_voice_companion_state(state, transcript, now_iso)
                     state["last_consolidated_at"] = now_iso
                     self.save_state(state)
+                terminal_emitted = True
                 if effective_status_cb is not None:
                     await effective_status_cb("succeeded", None)
-                terminal_emitted = True
                 return True
 
             # Build prompt from target transcript slice
@@ -917,7 +923,7 @@ class ConsolidationManager:
 
             # Include current long-term memory entries for deduplication and
             # ADD/UPDATE/DELETE reconciliation
-            parsed_sections = await asyncio.to_thread(self.memory.parse_sections)
+            parsed_sections = await self._run_io(self.memory.parse_sections)
             existing_facts: list[str] = []
             for sec_name, entries in parsed_sections.items():
                 for entry in entries:
@@ -944,7 +950,7 @@ class ConsolidationManager:
             prompt = "\n".join(t_lines)
             parsed_output, error_msg = await self._call_model_for_json(prompt)
 
-            state = await asyncio.to_thread(self.load_state)
+            state = await self._run_io(self.load_state)
             now = datetime.now().astimezone()
             now_iso = now.isoformat()
             sess_info = state.setdefault("sessions", {}).get(session_id, {})
@@ -1018,10 +1024,10 @@ class ConsolidationManager:
                         state["sessions"][resolved_sid] = fail_data
                     self.save_state(state)
 
-                await asyncio.to_thread(_record_failure)
+                await self._run_io(_record_failure)
+                terminal_emitted = True
                 if effective_status_cb is not None:
                     await effective_status_cb("failed", sanitized_err)
-                terminal_emitted = True
                 return False
 
             def _apply_consolidation_sync() -> None:
@@ -1133,11 +1139,11 @@ class ConsolidationManager:
                     except Exception as db_op_err:
                         logger.debug("Skipping SQLite fact sync (%s): %s", op, db_op_err)
 
-            await asyncio.to_thread(_apply_consolidation_sync)
+            await self._run_io(_apply_consolidation_sync)
 
             # 2b. Backfill Layer 3 semantic embeddings for newly consolidated episodes & facts
             try:
-                await asyncio.to_thread(self.memory.backfill_embeddings)
+                await self._run_io(self.memory.backfill_embeddings)
             except Exception as emb_err:
                 logger.debug("Embedding backfill skipped after consolidation: %s", emb_err)
 
@@ -1164,35 +1170,36 @@ class ConsolidationManager:
                     st["last_consolidated_at"] = now_iso
                     self.save_state(st)
 
-            await asyncio.to_thread(_mark_completed_sync)
+            await self._run_io(_mark_completed_sync)
 
             logger.info("Successfully consolidated session %s", session_id)
+            terminal_emitted = True
             if effective_status_cb is not None:
                 await effective_status_cb("succeeded", None)
-            terminal_emitted = True
             return True
         except asyncio.CancelledError:
-            try:
+            if not terminal_emitted:
+                try:
 
-                def _save_cancelled() -> None:
-                    now_iso_c = datetime.now().astimezone().isoformat()
-                    st = self.load_state()
-                    prev = st.get("sessions", {}).get(session_id, {})
-                    fail_data = {
-                        **prev,
-                        "status": "failed",
-                        "error": "Cancelled",
-                        "last_error": "Cancelled",
-                        "last_attempt_at": now_iso_c,
-                    }
-                    st.setdefault("sessions", {})[session_id] = fail_data
-                    if resolved_sid and resolved_sid != session_id:
-                        st["sessions"][resolved_sid] = fail_data
-                    self.save_state(st)
+                    def _save_cancelled() -> None:
+                        now_iso_c = datetime.now().astimezone().isoformat()
+                        st = self.load_state()
+                        prev = st.get("sessions", {}).get(session_id, {})
+                        fail_data = {
+                            **prev,
+                            "status": "failed",
+                            "error": "Cancelled",
+                            "last_error": "Cancelled",
+                            "last_attempt_at": now_iso_c,
+                        }
+                        st.setdefault("sessions", {})[session_id] = fail_data
+                        if resolved_sid and resolved_sid != session_id:
+                            st["sessions"][resolved_sid] = fail_data
+                        self.save_state(st)
 
-                await asyncio.to_thread(_save_cancelled)
-            except Exception:
-                pass
+                    await self._run_io(_save_cancelled)
+                except Exception:
+                    pass
             if running_emitted and effective_status_cb is not None and not terminal_emitted:
                 terminal_emitted = True
                 try:
@@ -1221,7 +1228,7 @@ class ConsolidationManager:
                         st["sessions"][resolved_sid] = fail_data
                     self.save_state(st)
 
-                await asyncio.to_thread(_save_unexpected_err)
+                await self._run_io(_save_unexpected_err)
             except Exception:
                 pass
             if running_emitted and effective_status_cb is not None and not terminal_emitted:
