@@ -21,6 +21,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from clea.core.policy import ToolPolicyMetadata
 from clea.tools.registry import RiskLevel, ToolRegistry
 from clea.tools.subprocess_utils import run_hidden, run_powershell_hidden
 
@@ -1448,6 +1449,13 @@ def register_file_tools(registry: ToolRegistry) -> None:
         ),
         input_schema=SEARCH_FILES_SCHEMA,
         risk_level=RiskLevel.READ_ONLY,
+        policy=ToolPolicyMetadata(
+            category="file",
+            capability_group="file",
+            effect="read_only",
+            parallel_safe=True,
+            compact_description="Search local files in user directories or explicit path.",
+        ),
         handler=search_files,
     )
     registry.register(
@@ -1458,6 +1466,13 @@ def register_file_tools(registry: ToolRegistry) -> None:
         ),
         input_schema=READ_DOCUMENT_SCHEMA,
         risk_level=RiskLevel.READ_ONLY,
+        policy=ToolPolicyMetadata(
+            category="file",
+            capability_group="file",
+            effect="read_only",
+            parallel_safe=True,
+            compact_description="Extract text from .docx, .xlsx, .pdf, .txt, .csv, or code.",
+        ),
         handler=read_document,
     )
     registry.register(
@@ -1468,5 +1483,13 @@ def register_file_tools(registry: ToolRegistry) -> None:
         ),
         input_schema=MANAGE_FILE_SCHEMA,
         risk_level=RiskLevel.REVERSIBLE,
+        policy=ToolPolicyMetadata(
+            category="file",
+            capability_group="file",
+            effect="workspace_write",
+            parallel_safe=False,
+            dynamic_effect_fn="manage_file",
+            compact_description="Move, rename, copy, zip, organize, or recycle files.",
+        ),
         handler=manage_file,
     )

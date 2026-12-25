@@ -17,6 +17,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from clea.core.policy import ToolPolicyMetadata, derive_default_policy
 from clea.paths import default_data_dir
 
 
@@ -43,6 +44,13 @@ class ToolDefinition(BaseModel):
     )
     risk_level: RiskLevel = RiskLevel.READ_ONLY
     auto_approve: bool = False
+    policy: ToolPolicyMetadata | None = None
+
+    def effective_policy(self) -> ToolPolicyMetadata:
+        """Return explicit ``policy`` or derive a safe fallback from ``risk_level``."""
+        if self.policy is not None:
+            return self.policy
+        return derive_default_policy(self.name, self.risk_level)
 
     def to_mcp_tool(self) -> dict[str, Any]:
         """Return an MCP-compatible tool descriptor."""
@@ -269,6 +277,7 @@ class ToolRegistry:
         input_schema: dict[str, Any] | None = None,
         risk_level: RiskLevel = RiskLevel.READ_ONLY,
         auto_approve: bool = False,
+        policy: ToolPolicyMetadata | None = None,
         handler: ToolHandler,
     ) -> ToolDefinition:
         """Register a tool by name with its JSON schema, risk level, and handler."""
@@ -281,6 +290,7 @@ class ToolRegistry:
             or {"type": "object", "properties": {}, "additionalProperties": False},
             risk_level=risk_level,
             auto_approve=auto_approve,
+            policy=policy,
         )
         self._tools[name] = RegisteredTool(definition=definition, handler=handler)
         return definition

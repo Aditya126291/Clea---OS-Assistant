@@ -18,6 +18,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from clea.core.policy import ToolPolicyMetadata
 from clea.core.protocol import (
     BaseEvent,
     ReminderFiredData,
@@ -169,9 +170,7 @@ def parse_when(when: str, now: datetime | None = None) -> datetime:
         if not normalized:
             normalized = "9:00 AM"
     elif re.match(r"^today(\s+(at\s+)?|\s+|$)", normalized, re.IGNORECASE):
-        normalized = re.sub(
-            r"^today(\s+(at\s+)?|\s*)", "", normalized, flags=re.IGNORECASE
-        ).strip()
+        normalized = re.sub(r"^today(\s+(at\s+)?|\s*)", "", normalized, flags=re.IGNORECASE).strip()
     elif re.match(r"^tonight(\s+(at\s+)?|\s+|$)", normalized, re.IGNORECASE):
         normalized = re.sub(
             r"^tonight(\s+(at\s+)?|\s*)", "", normalized, flags=re.IGNORECASE
@@ -903,6 +902,37 @@ def register_timer_tools(registry: ToolRegistry, manager: TimerManager | None = 
         ),
     ]
 
+    timer_policies = {
+        "set_timer": ToolPolicyMetadata(
+            category="timer",
+            capability_group="timer",
+            effect="os_mutate",
+            parallel_safe=False,
+            compact_description="Set a countdown timer with duration and optional label.",
+        ),
+        "set_reminder": ToolPolicyMetadata(
+            category="timer",
+            capability_group="timer",
+            effect="os_mutate",
+            parallel_safe=False,
+            compact_description="Set a reminder for a relative offset, clock time, or ISO time.",
+        ),
+        "list_timers_and_reminders": ToolPolicyMetadata(
+            category="timer",
+            capability_group="timer",
+            effect="read_only",
+            parallel_safe=True,
+            compact_description="List active timers and upcoming reminders.",
+        ),
+        "cancel_timer_or_reminder": ToolPolicyMetadata(
+            category="timer",
+            capability_group="timer",
+            effect="os_mutate",
+            parallel_safe=False,
+            compact_description="Cancel an active timer or reminder by ID or label.",
+        ),
+    }
+
     for name, desc, schema, handler in tools_to_register:
         try:
             registry.get(name)
@@ -912,5 +942,6 @@ def register_timer_tools(registry: ToolRegistry, manager: TimerManager | None = 
                 description=desc,
                 input_schema=schema,
                 risk_level=RiskLevel.READ_ONLY,
+                policy=timer_policies.get(name),
                 handler=handler,
             )

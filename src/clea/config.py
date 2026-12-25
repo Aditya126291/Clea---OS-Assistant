@@ -18,15 +18,41 @@ from clea.providers.openai_compat import (
 
 PlannerProviderKind = Literal["gemini", "openai_compat"]
 ConsolidationProviderKind = Literal["default", "gemini", "openai_compat"]
+RoutingMode = Literal["local_first", "local_only", "cloud"]
 
 DEFAULT_GEMINI_FIRST_EVENT_TIMEOUT_S = 20.0
+DEFAULT_ROUTING_MODE: RoutingMode = "local_first"
+DEFAULT_CHAT_DYNAMIC_TOOLS = True
+DEFAULT_CLOUD_MAX_INPUT_TOKENS_PER_RUN = 100_000
+DEFAULT_CLOUD_DAILY_TOKEN_BUDGET = 1_000_000
 
 _TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
+_FALSY_ENV_VALUES = frozenset({"0", "false", "no", "off"})
+_VALID_ROUTING_MODES = frozenset({"local_first", "local_only", "cloud"})
 _OPENAI_COMPAT_ALIASES = frozenset({"openai_compat", "openai-compat", "openai", "ollama"})
 
 
 def _env_truthy(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in _TRUTHY_ENV_VALUES
+
+
+def _env_bool(name: str, *, default: bool) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if raw in _TRUTHY_ENV_VALUES:
+        return True
+    if raw in _FALSY_ENV_VALUES:
+        return False
+    return default
+
+
+def _parse_optional_int(name: str) -> int | None:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
 
 
 def _parse_optional_float(name: str) -> float | None:
@@ -75,6 +101,44 @@ class ConsolidationBackendConfig:
     timeout_s: float = DEFAULT_OPENAI_COMPAT_TIMEOUT_S
     explicit_timeout_s: float | None = None
     temperature: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RoutingConfig:
+    """Resolved local-first routing, dynamic-tool filtering, and cloud budget settings."""
+
+    routing_mode: RoutingMode = DEFAULT_ROUTING_MODE
+    chat_dynamic_tools: bool = DEFAULT_CHAT_DYNAMIC_TOOLS
+    cloud_max_input_tokens_per_run: int = DEFAULT_CLOUD_MAX_INPUT_TOKENS_PER_RUN
+    cloud_daily_token_budget: int = DEFAULT_CLOUD_DAILY_TOKEN_BUDGET
+
+
+def load_routing_config() -> RoutingConfig:
+    """Load ``ModelRouter`` and dynamic tool filtering settings from env."""
+    raw_mode = os.environ.get("CLEA_ROUTING_MODE", "").strip().lower()
+    routing_mode: RoutingMode = (
+        raw_mode  # type: ignore[assignment]
+        if raw_mode in _VALID_ROUTING_MODES
+        else DEFAULT_ROUTING_MODE
+    )
+    chat_dynamic_tools = _env_bool(
+        "CLEA_CHAT_DYNAMIC_TOOLS",
+        default=DEFAULT_CHAT_DYNAMIC_TOOLS,
+    )
+    max_per_run = _parse_optional_int("CLEA_CLOUD_MAX_INPUT_TOKENS_PER_RUN")
+    daily_budget = _parse_optional_int("CLEA_CLOUD_DAILY_TOKEN_BUDGET")
+    return RoutingConfig(
+        routing_mode=routing_mode,
+        chat_dynamic_tools=chat_dynamic_tools,
+        cloud_max_input_tokens_per_run=(
+            max(0, max_per_run)
+            if max_per_run is not None
+            else DEFAULT_CLOUD_MAX_INPUT_TOKENS_PER_RUN
+        ),
+        cloud_daily_token_budget=(
+            max(0, daily_budget) if daily_budget is not None else DEFAULT_CLOUD_DAILY_TOKEN_BUDGET
+        ),
+    )
 
 
 def resolve_gemini_first_event_timeout_s(explicit: float | None = None) -> float:

@@ -542,6 +542,8 @@ class CleaDaemon:
             on_cancel_inflight=self._cancel_inflight_from_planner,
             audit_logger=self.agent.registry._audit,
         )
+        if getattr(self.agent, "task_planner", None) is None:
+            self.agent.task_planner = self.task_planner
 
     async def _run_memory_io(self, func: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
         """Run blocking memory/storage I/O on the store's managed thread pool."""
