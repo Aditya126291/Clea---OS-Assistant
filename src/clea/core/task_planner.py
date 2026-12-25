@@ -1555,6 +1555,7 @@ class TaskPlanner:
             # Execute tool calls, dynamically batching ANY contiguous run of >= 2 strictly
             # read-only, parallel-safe calls concurrently (preserving exact order & guards).
             prefetched_results: dict[int, tuple[dict[str, Any], bool, str]] = {}
+            pre_hook_cache: dict[int, HookContext] = {}
 
             for call_idx, call in enumerate(tool_calls):
                 if running.cancel_event.is_set():
@@ -1618,6 +1619,37 @@ class TaskPlanner:
                                 and (readonly_failure_counts.get(pair_key, 0) + in_run)
                                 < self._max_consecutive_noops
                             ):
+                                cand_pre_ctx = pre_hook_cache.get(scan_idx)
+                                if cand_pre_ctx is None:
+                                    cand_tool_def: ToolDefinition | None = None
+                                    if cand_mcp and self._mcp_host is not None:
+                                        cand_tool_def = self._mcp_host.get_tool_definition(
+                                            cand.name
+                                        )
+                                    else:
+                                        try:
+                                            cand_tool_def = self._registry.get(cand.name)
+                                        except KeyError:
+                                            cand_tool_def = None
+                                    cand_pre_ctx = await self.hook_pipeline.run_before_tool_call(
+                                        HookContext(
+                                            stage="before_tool_call",
+                                            run_id=tid,
+                                            user_text=goal_text,
+                                            tool_name=cand.name,
+                                            arguments=dict(cand.arguments or {}),
+                                            tool_definition=cand_tool_def,
+                                            interaction_mode=self.interaction_mode,
+                                            permission_mode=self.permission_mode,
+                                            workspace_root=self.workspace_root,
+                                            is_mcp=cand_mcp,
+                                            compact_context=compact_context,
+                                        )
+                                    )
+                                    pre_hook_cache[scan_idx] = cand_pre_ctx
+                                if cand_pre_ctx.blocked_payload is not None:
+                                    break
+                                cand_args = cand_pre_ctx.arguments
                                 run_indices.append((scan_idx, cand, cand_args, cand_mcp))
                                 seen_keys_in_run[pair_key] = in_run + 1
                                 budget_cursor -= 1
@@ -1666,22 +1698,24 @@ class TaskPlanner:
 
                 # Delegate Guard 0 (malformed JSON), Guard 1 (grounding + @ref normalization),
                 # and RuntimePolicyEngine (plan mode, workspace containment, protected paths)
-                # to the shared HookPipeline.
-                pre_ctx = await self.hook_pipeline.run_before_tool_call(
-                    HookContext(
-                        stage="before_tool_call",
-                        run_id=tid,
-                        user_text=goal_text,
-                        tool_name=call.name,
-                        arguments=raw_call_args,
-                        tool_definition=tool_def_for_hook,
-                        interaction_mode=self.interaction_mode,
-                        permission_mode=self.permission_mode,
-                        workspace_root=self.workspace_root,
-                        is_mcp=is_mcp,
-                        compact_context=compact_context,
+                # to the shared HookPipeline (reusing cached context if pre-checked for batching).
+                pre_ctx = pre_hook_cache.pop(call_idx, None)
+                if pre_ctx is None:
+                    pre_ctx = await self.hook_pipeline.run_before_tool_call(
+                        HookContext(
+                            stage="before_tool_call",
+                            run_id=tid,
+                            user_text=goal_text,
+                            tool_name=call.name,
+                            arguments=raw_call_args,
+                            tool_definition=tool_def_for_hook,
+                            interaction_mode=self.interaction_mode,
+                            permission_mode=self.permission_mode,
+                            workspace_root=self.workspace_root,
+                            is_mcp=is_mcp,
+                            compact_context=compact_context,
+                        )
                     )
-                )
                 call_args = pre_ctx.arguments
                 target_key = _target_fingerprint(call.name, call_args)
                 rejection: dict[str, Any] | None = pre_ctx.blocked_payload

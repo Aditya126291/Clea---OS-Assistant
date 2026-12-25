@@ -25,6 +25,7 @@ from clea.core.hooks import (
     HookContext,
     HookPipeline,
     InterruptStopHook,
+    RuntimePolicyApprovalHook,
     SnapshotSupersedeHook,
     VerificationHonestyHook,
 )
@@ -994,6 +995,7 @@ class AgentLoop:
             pipe.add("before_turn", ContextBudgetHook(self.router))
             pipe.add("before_tool_call", ArgValidationHook())
             pipe.add("before_tool_call", GroundingEnforcementHook(enforce_grounded_refs=False))
+            pipe.add("before_tool_call", RuntimePolicyApprovalHook(self.policy_engine))
             pipe.add("after_tool_call", VerificationHonestyHook())
             pipe.add("after_tool_call", EscalationHintHook())
             pipe.add("after_tool_call", InterruptStopHook())
@@ -1774,6 +1776,7 @@ class AgentLoop:
                 prefetched_readonly: dict[
                     int, tuple[Any, str, bool, bytes | None, str | None, float]
                 ] = {}
+                pre_hook_cache: dict[int, HookContext] = {}
 
                 async def _exec_readonly_one(
                     cand: ToolCall,
@@ -1834,6 +1837,29 @@ class AgentLoop:
                                 )
                                 < 2
                             ):
+                                cand_pre_ctx = pre_hook_cache.get(scan_idx)
+                                if cand_pre_ctx is None:
+                                    cand_pre_ctx = await self.hook_pipeline.run_before_tool_call(
+                                        HookContext(
+                                            stage="before_tool_call",
+                                            run_id=session.id,
+                                            user_text=user_text,
+                                            tool_name=cand.name,
+                                            arguments=dict(cand.arguments or {}),
+                                            tool_definition=next(
+                                                (t for t in tools if t.name == cand.name), None
+                                            ),
+                                            interaction_mode=self.policy_engine.default_interaction_mode,
+                                            permission_mode=self.policy_engine.default_permission_mode,
+                                        )
+                                    )
+                                    pre_hook_cache[scan_idx] = cand_pre_ctx
+                                if cand_pre_ctx.blocked_payload is not None:
+                                    break
+                                if cand_pre_ctx.arguments != (cand.arguments or {}):
+                                    cand = cand.model_copy(
+                                        update={"arguments": cand_pre_ctx.arguments}
+                                    )
                                 parallel_candidates.append((scan_idx, cand))
                                 seen_in_run[cand_sig] = seen_in_run.get(cand_sig, 0) + 1
                             else:
@@ -1853,6 +1879,11 @@ class AgentLoop:
                                 prefetched_readonly[orig_idx] = item
 
                     if call_idx in prefetched_readonly:
+                        cached_pre = pre_hook_cache.pop(call_idx, None)
+                        if cached_pre is not None and cached_pre.arguments != (
+                            call.arguments or {}
+                        ):
+                            call = call.model_copy(update={"arguments": cached_pre.arguments})
                         (
                             raw_result,
                             output,
@@ -1861,6 +1892,26 @@ class AgentLoop:
                             tool_image_mime,
                             _one_ms,
                         ) = prefetched_readonly[call_idx]
+                        post_ro_ctx = await self.hook_pipeline.run_after_tool_call(
+                            HookContext(
+                                stage="after_tool_call",
+                                run_id=session.id,
+                                user_text=user_text,
+                                tool_name=call.name,
+                                arguments=call.arguments or {},
+                                raw_result=raw_result,
+                                is_error=is_error,
+                            )
+                        )
+                        if post_ro_ctx.result_mutated and isinstance(post_ro_ctx.raw_result, dict):
+                            raw_result = post_ro_ctx.raw_result
+                            if "attachment" in raw_result:
+                                clean_result = {
+                                    k: v for k, v in raw_result.items() if k != "attachment"
+                                }
+                                output = _serialize_tool_output(clean_result)
+                            else:
+                                output = _serialize_tool_output(raw_result)
                         tools_executed += 1
                         verifier_ms += _extract_verifier_ms(raw_result, output)
                         executed_tool_calls.append(
@@ -1922,17 +1973,22 @@ class AgentLoop:
                     # Hard click / snapshot-failure circuit breaker & shared HookPipeline guards
                     call_norm_pre = (call.name or "").strip().lower()
                     is_snapshot_call = call_norm_pre in {"ui_snapshot", "os.ui_snapshot"}
-                    pre_tool_ctx = await self.hook_pipeline.run_before_tool_call(
-                        HookContext(
-                            stage="before_tool_call",
-                            run_id=session.id,
-                            user_text=user_text,
-                            tool_name=call.name,
-                            arguments=dict(call.arguments or {}),
-                            tool_definition=next((t for t in tools if t.name == call.name), None),
-                            permission_mode=self.policy_engine.default_permission_mode,
+                    pre_tool_ctx = pre_hook_cache.pop(call_idx, None)
+                    if pre_tool_ctx is None:
+                        pre_tool_ctx = await self.hook_pipeline.run_before_tool_call(
+                            HookContext(
+                                stage="before_tool_call",
+                                run_id=session.id,
+                                user_text=user_text,
+                                tool_name=call.name,
+                                arguments=dict(call.arguments or {}),
+                                tool_definition=next(
+                                    (t for t in tools if t.name == call.name), None
+                                ),
+                                interaction_mode=self.policy_engine.default_interaction_mode,
+                                permission_mode=self.policy_engine.default_permission_mode,
+                            )
                         )
-                    )
                     if pre_tool_ctx.arguments != (call.arguments or {}):
                         call = call.model_copy(update={"arguments": pre_tool_ctx.arguments})
                     blocked_payload = pre_tool_ctx.blocked_payload
@@ -1983,24 +2039,28 @@ class AgentLoop:
                             ),
                         }
                     if blocked_payload is not None:
+                        is_plan_block = bool(
+                            pre_tool_ctx.policy_decision is not None
+                            and pre_tool_ctx.policy_decision.blocked_by_plan_mode
+                        )
                         if on_tool_start is not None:
                             await on_tool_start(call)
                         output = _serialize_tool_output(blocked_payload)
                         if on_tool_end is not None:
-                            await on_tool_end(call, output, True)
+                            await on_tool_end(call, output, not is_plan_block)
                         tool_msg = Message(
                             role="tool",
                             content=output,
                             tool_call_id=call.id,
                             tool_name=call.name,
-                            is_error=True,
+                            is_error=not is_plan_block,
                         )
                         self.working_memory.tag_tool_artifact(
                             tool_msg,
                             turn_number=session.turn_count,
                         )
                         session.messages.append(tool_msg)
-                        if _is_mutating_tool(call.name, call.arguments):
+                        if not is_plan_block and _is_mutating_tool(call.name, call.arguments):
                             unrecovered_failures[_tool_target_key(call.name, call.arguments)] = {
                                 "tool": call.name,
                                 "reason": "blocked_by_circuit_breaker",

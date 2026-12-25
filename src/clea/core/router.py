@@ -41,11 +41,14 @@ _DESKTOP_ACTION_PREFIX_RE = re.compile(
     r"open|launch|focus|switch\s+to|go\s+to|navigate\s+to|visit|"
     r"click|press|scroll|type|"
     r"mute|unmute|pause|resume|play|stop|skip|next\s+track|previous\s+track|"
-    r"set\s+(?:the\s+)?(?:volume|brightness|a?\s*timer|a?\s*reminder)|"
+    r"set\s+(?:the\s+)?(?:volume|brightness|"
+    r"a?\s*(?:\d+\s*[- ]?(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes|"
+    r"h|hr|hrs|hour|hours)\s+)?(?:timer|reminder))|"
     r"turn\s+(?:up|down)\s+(?:the\s+)?(?:volume|brightness)|"
-    r"raise|lower|increase|decrease\s+(?:the\s+)?(?:volume|brightness)|"
+    r"turn\s+(?:the\s+)?(?:volume|brightness)\s+(?:up|down)|"
+    r"(?:raise|lower|increase|decrease)\s+(?:the\s+)?(?:volume|brightness)|"
     r"maximize|minimize|restore|snap|close|"
-    r"switch\s+theme|dark\s+mode|light\s+mode"
+    r"switch\s+theme|(?:switch|toggle|enable|disable|turn\s+(?:on|off))\s+(?:the\s+)?(?:dark|light)\s+mode"
     r")\b",
     re.IGNORECASE,
 )

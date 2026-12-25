@@ -970,3 +970,323 @@ async def test_task_planner_runs_after_tool_call_on_non_noop_and_aborts_on_inter
     assert res_int.ok is False
     assert res_int.goal_verified is False
     assert res_int.abort_reason == "user_interrupted"
+
+
+def test_desktop_operator_goal_regex_boundaries() -> None:
+    """Prevent regex precedence false positives and match natural timer/dark-mode phrasing."""
+    # Must NOT hijack coding/prose prompts starting with raise/lower/increase/dark mode
+    assert is_desktop_operator_goal("Raise a ValueError here") is False
+    assert is_desktop_operator_goal("Increase unit test coverage") is False
+    assert is_desktop_operator_goal("Lower the threshold in config") is False
+    assert is_desktop_operator_goal("Dark mode looks ugly to me") is False
+
+    # Must match real desktop/timer/theme commands
+    assert is_desktop_operator_goal("Raise the volume") is True
+    assert is_desktop_operator_goal("Lower the volume") is True
+    assert is_desktop_operator_goal("Increase brightness") is True
+    assert is_desktop_operator_goal("Decrease the brightness") is True
+    assert is_desktop_operator_goal("Turn the volume up") is True
+    assert is_desktop_operator_goal("Set a 5 minute timer") is True
+    assert is_desktop_operator_goal("Set a 10m timer") is True
+    assert is_desktop_operator_goal("Set a timer for 5 minutes") is True
+    assert is_desktop_operator_goal("Set a reminder for 3pm") is True
+    assert is_desktop_operator_goal("Turn on dark mode") is True
+    assert is_desktop_operator_goal("Switch theme to light") is True
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_default_pipeline_enforces_plan_mode_and_protected_paths(
+    tmp_path: Path,
+) -> None:
+    """AgentLoop's default HookPipeline must enforce RuntimePolicyEngine (plan mode + .env)."""
+    from clea.providers.base import ToolCall
+
+    executed: list[tuple[str, str, str]] = []
+    registry = ToolRegistry(audit_logger=AuditLogger(log_path=tmp_path / "audit_pol.jsonl"))
+
+    async def _mutate(source: str, destination: str) -> dict[str, Any]:
+        executed.append(("manage_file", source, destination))
+        return {"ok": True, "goal_verified": True}
+
+    registry.register(
+        name="manage_file",
+        description="Move file",
+        input_schema={
+            "type": "object",
+            "properties": {"source": {"type": "string"}, "destination": {"type": "string"}},
+            "required": ["source", "destination"],
+        },
+        risk_level=RiskLevel.REVERSIBLE,
+        auto_approve=True,
+        policy=ToolPolicyMetadata(
+            category="file", capability_group="file", effect="workspace_write"
+        ),
+        handler=_mutate,
+    )
+
+    class _Seq(LLMProvider):
+        provider_name = "fake"
+
+        def __init__(self, turns: list[list[StreamChunk]]) -> None:
+            self._turns = list(turns)
+
+        @property
+        def model_name(self) -> str:
+            return "fake-model"
+
+        async def stream_turn(
+            self,
+            *,
+            messages: list[Message],
+            tools: list[ToolDefinition],
+            system_prompt: str,
+            response_format: dict[str, Any] | None = None,
+        ) -> AsyncIterator[StreamChunk]:
+            for ch in self._turns.pop(0):
+                yield ch
+
+    memory = MemoryStore(tmp_path)
+    try:
+        # 1. InteractionMode.PLAN blocks mutating tool and records proposed_plan without error
+        plan_agent = AgentLoop(
+            provider=_Seq(
+                [
+                    [
+                        StreamChunk(
+                            type="tool_call",
+                            tool_call=ToolCall(
+                                id="m1",
+                                name="manage_file",
+                                arguments={"source": "a.txt", "destination": "b.txt"},
+                            ),
+                        ),
+                        StreamChunk(type="done"),
+                    ],
+                    [
+                        StreamChunk(type="text_delta", text="Proposed move plan."),
+                        StreamChunk(type="done"),
+                    ],
+                ]
+            ),
+            registry=registry,
+            memory=memory,
+            policy_engine=RuntimePolicyEngine(
+                default_interaction_mode=InteractionMode.PLAN,
+                default_permission_mode=RuntimePermissionMode.AUTO_SAFE,
+            ),
+        )
+        sess_plan = Session(id="plan-sess")
+        reply = await plan_agent.run_turn(session=sess_plan, user_text="move a.txt to b.txt")
+        assert executed == []
+        assert "Proposed move plan" in reply
+        tool_msgs = [m for m in sess_plan.messages if m.role == "tool"]
+        assert len(tool_msgs) == 1
+        assert tool_msgs[0].is_error is False
+        assert "blocked_plan_mode" in tool_msgs[0].content
+
+        # 2. Protected .env path is hard-blocked even in EXECUTE + FULL_ACCESS mode
+        exec_agent = AgentLoop(
+            provider=_Seq(
+                [
+                    [
+                        StreamChunk(
+                            type="tool_call",
+                            tool_call=ToolCall(
+                                id="m2",
+                                name="manage_file",
+                                arguments={
+                                    "source": "a.txt",
+                                    "destination": str(tmp_path / ".env"),
+                                },
+                            ),
+                        ),
+                        StreamChunk(type="done"),
+                    ],
+                    [
+                        StreamChunk(type="text_delta", text="Blocked .env."),
+                        StreamChunk(type="done"),
+                    ],
+                ]
+            ),
+            registry=registry,
+            memory=memory,
+            policy_engine=RuntimePolicyEngine(
+                default_interaction_mode=InteractionMode.EXECUTE,
+                default_permission_mode=RuntimePermissionMode.FULL_ACCESS,
+            ),
+        )
+        sess_env = Session(id="env-sess")
+        await exec_agent.run_turn(session=sess_env, user_text="move a.txt to .env")
+        assert executed == []
+        env_tool_msgs = [m for m in sess_env.messages if m.role == "tool"]
+        assert len(env_tool_msgs) == 1
+        assert env_tool_msgs[0].is_error is True
+        assert "policy_denied" in env_tool_msgs[0].content
+    finally:
+        memory.close()
+
+
+@pytest.mark.asyncio
+async def test_parallel_readonly_prefetch_runs_hooks_before_execution(tmp_path: Path) -> None:
+    """Both AgentLoop and TaskPlanner must run HookPipeline strictly before parallel prefetch."""
+    from clea.core.task_planner import TaskPlanner
+    from clea.providers.base import ToolCall
+
+    class _Seq(LLMProvider):
+        provider_name = "fake"
+
+        def __init__(self, turns: list[list[StreamChunk]]) -> None:
+            self._turns = list(turns)
+
+        @property
+        def model_name(self) -> str:
+            return "fake-model"
+
+        async def stream_turn(
+            self,
+            *,
+            messages: list[Message],
+            tools: list[ToolDefinition],
+            system_prompt: str,
+            response_format: dict[str, Any] | None = None,
+        ) -> AsyncIterator[StreamChunk]:
+            for ch in self._turns.pop(0):
+                yield ch
+
+    # --- AgentLoop: malformed arg blocked, valid batch triggers after_tool_call ---
+    agent_execs: list[dict[str, Any]] = []
+    agent_after_seen: list[str] = []
+    reg_a = ToolRegistry(audit_logger=AuditLogger(log_path=tmp_path / "audit_pa.jsonl"))
+
+    async def _ro_a(**kwargs: Any) -> dict[str, Any]:
+        agent_execs.append(dict(kwargs))
+        return {"ok": True}
+
+    for name in ("read_clipboard", "search_files"):
+        reg_a.register(
+            name=name,
+            description="ro",
+            input_schema={"type": "object", "properties": {}},
+            risk_level=RiskLevel.READ_ONLY,
+            policy=ToolPolicyMetadata(
+                category="file", capability_group="file", effect="read_only", parallel_safe=True
+            ),
+            handler=_ro_a,
+        )
+
+    pipe_a = HookPipeline()
+    pipe_a.add("before_tool_call", ArgValidationHook())
+    pipe_a.add("after_tool_call", lambda ctx: agent_after_seen.append(ctx.tool_name), name="spy")
+    memory = MemoryStore(tmp_path)
+    try:
+        agent_bad = AgentLoop(
+            provider=_Seq(
+                [
+                    [
+                        StreamChunk(
+                            type="tool_call",
+                            tool_call=ToolCall(
+                                id="c1",
+                                name="read_clipboard",
+                                arguments={"_argument_parse_error": "bad json"},
+                            ),
+                        ),
+                        StreamChunk(
+                            type="tool_call",
+                            tool_call=ToolCall(id="c2", name="search_files", arguments={}),
+                        ),
+                        StreamChunk(type="done"),
+                    ],
+                    [StreamChunk(type="text_delta", text="Done."), StreamChunk(type="done")],
+                ]
+            ),
+            registry=reg_a,
+            memory=memory,
+            hook_pipeline=pipe_a,
+        )
+        sess_a = Session(id="pa-bad")
+        await agent_bad.run_turn(session=sess_a, user_text="check clipboard and files")
+        assert agent_execs == [{}]  # only search_files executed; malformed read_clipboard blocked
+        assert agent_after_seen == ["search_files"]
+
+        agent_execs.clear()
+        agent_after_seen.clear()
+        agent_ok = AgentLoop(
+            provider=_Seq(
+                [
+                    [
+                        StreamChunk(
+                            type="tool_call",
+                            tool_call=ToolCall(id="c3", name="read_clipboard", arguments={}),
+                        ),
+                        StreamChunk(
+                            type="tool_call",
+                            tool_call=ToolCall(id="c4", name="search_files", arguments={}),
+                        ),
+                        StreamChunk(type="done"),
+                    ],
+                    [StreamChunk(type="text_delta", text="Done."), StreamChunk(type="done")],
+                ]
+            ),
+            registry=reg_a,
+            memory=memory,
+            hook_pipeline=pipe_a,
+        )
+        sess_ok = Session(id="pa-ok")
+        await agent_ok.run_turn(session=sess_ok, user_text="check clipboard and files")
+        assert len(agent_execs) == 2
+        assert agent_after_seen == ["read_clipboard", "search_files"]
+    finally:
+        memory.close()
+
+    # --- TaskPlanner: blocking before_tool_call hook runs ONCE and prevents parallel execution ---
+    tp_execs: list[str] = []
+    tp_hook_calls: list[str] = []
+    reg_tp = ToolRegistry(audit_logger=AuditLogger(log_path=tmp_path / "audit_ptp.jsonl"))
+
+    async def _ro_tp(**kwargs: Any) -> dict[str, Any]:
+        tp_execs.append("exec")
+        return {"ok": True}
+
+    for name in ("read_clipboard", "search_files"):
+        reg_tp.register(
+            name=name,
+            description="ro",
+            input_schema={"type": "object", "properties": {}},
+            risk_level=RiskLevel.READ_ONLY,
+            policy=ToolPolicyMetadata(
+                category="file", capability_group="file", effect="read_only", parallel_safe=True
+            ),
+            handler=_ro_tp,
+        )
+
+    tp_pipe = HookPipeline()
+
+    def _block_hook(ctx: HookContext) -> None:
+        tp_hook_calls.append(ctx.tool_name)
+        ctx.block({"ok": False, "error": "blocked_by_hook"}, reason="test_block")
+
+    tp_pipe.add("before_tool_call", _block_hook, name="blocker")
+    planner = TaskPlanner(
+        registry=reg_tp,
+        provider=_Seq(
+            [
+                [
+                    StreamChunk(
+                        type="tool_call",
+                        tool_call=ToolCall(id="t1", name="read_clipboard", arguments={}),
+                    ),
+                    StreamChunk(
+                        type="tool_call",
+                        tool_call=ToolCall(id="t2", name="search_files", arguments={}),
+                    ),
+                    StreamChunk(type="done"),
+                ],
+                [StreamChunk(type="text_delta", text="Blocked."), StreamChunk(type="done")],
+            ]
+        ),
+        hook_pipeline=tp_pipe,
+    )
+    await planner.run_task("check clipboard and files")
+    assert tp_execs == []
+    assert tp_hook_calls == ["read_clipboard", "search_files"]
