@@ -547,3 +547,67 @@ def test_compact_tool_routing_does_not_attach_file_tools_for_web_urls(
 def test_tool_call_model_roundtrip_smoke() -> None:
     tc = ToolCall(id="c1", name="open_url", arguments={"url": "https://example.com"})
     assert tc.name == "open_url"
+
+
+def test_local_planner_slims_and_gates_ui_batch_and_gui_action(tmp_path: Path) -> None:
+    """Compact local routing gates ui_batch to multi-step goals and slims overlapping schemas."""
+    from clea.tools import (
+        ClipboardService,
+        TimerManager,
+        register_builtin_tools,
+        register_clipboard_tools,
+        register_file_tools,
+        register_system_control_tools,
+        register_timer_tools,
+        register_windows_os_tools,
+    )
+
+    registry = ToolRegistry(audit_logger=AuditLogger(log_path=tmp_path / "audit.jsonl"))
+    register_builtin_tools(registry)
+    register_file_tools(registry)
+    register_timer_tools(registry, TimerManager(storage_path=tmp_path / "timers.json"))
+    register_system_control_tools(registry)
+    register_clipboard_tools(registry, ClipboardService())
+    register_windows_os_tools(registry)
+
+    local_provider = OpenAICompatProvider(
+        base_url="http://127.0.0.1:11434/v1",
+        model="qwen3.5:4b",
+    )
+    planner = TaskPlanner(registry=registry, provider=local_provider)
+
+    # Single-step goals omit ui_batch entirely
+    url_tools = planner.build_tool_definitions("Open https://www.youtube.com")
+    url_names = {t.name for t in url_tools}
+    assert "ui_batch" not in url_names
+    assert "gui_action" in url_names
+
+    # Multi-step goals include slimmed ui_batch
+    batch_tools = planner.build_tool_definitions("Focus Notepad, then type hello and press enter")
+    batch_by_name = {t.name: t for t in batch_tools}
+    assert "ui_batch" in batch_by_name
+
+    wire_batch = _to_openai_tools([batch_by_name["ui_batch"]], compact=True)[0]
+    wire_gui = _to_openai_tools([batch_by_name["gui_action"]], compact=True)[0]
+
+    # Slimmed local schemas are substantially smaller than unslimmed (~1340c each)
+    assert len(json.dumps(wire_batch, separators=(",", ":"))) < 700
+    assert len(json.dumps(wire_gui, separators=(",", ":"))) < 700
+
+    # Overlapping gui_action actions/params dropped in local schema, canonical registry untouched
+    gui_enum = wire_gui["function"]["parameters"]["properties"]["action"]["enum"]
+    assert "click" not in gui_enum
+    assert "type" not in gui_enum
+    assert "press" not in gui_enum
+    assert "type_text" in gui_enum
+    assert "press_keys" in gui_enum
+    assert "click_at is forbidden" in wire_gui["function"]["description"]
+
+    canonical_gui = registry.get("gui_action").input_schema["properties"]["action"]["enum"]
+    assert "click_at" in canonical_gui
+    assert "click" in canonical_gui
+    canonical_batch = registry.get("ui_batch").input_schema["properties"]["steps"]["items"][
+        "properties"
+    ]
+    assert "gui_action" in canonical_batch
+    assert "x" in canonical_batch
