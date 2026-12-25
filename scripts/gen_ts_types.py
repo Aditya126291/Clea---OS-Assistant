@@ -72,6 +72,36 @@ from clea.core.protocol import (  # noqa: E402
     FactStatus,
     GitCommitItem,
     GitWorktreeItem,
+    HarnessApprovalRequestedData,
+    HarnessApprovalRequestedEvent,
+    HarnessApprovalResolvedData,
+    HarnessApprovalResolvedEvent,
+    HarnessApprovalScope,
+    HarnessCommandOutputData,
+    HarnessCommandOutputEvent,
+    HarnessCommandStream,
+    HarnessInteractionMode,
+    HarnessItemDeltaData,
+    HarnessItemDeltaEvent,
+    HarnessItemKind,
+    HarnessItemUpdatedData,
+    HarnessItemUpdatedEvent,
+    HarnessModelRoute,
+    HarnessPermissionMode,
+    HarnessRunApproveRequest,
+    HarnessRunCancelRequest,
+    HarnessRunCreateRequest,
+    HarnessRunHistoryPageRequest,
+    HarnessRunSetModeRequest,
+    HarnessRunSnapshotRequest,
+    HarnessRunStatus,
+    HarnessRunSteerRequest,
+    HarnessRunSummary,
+    HarnessRunUpdatedData,
+    HarnessRunUpdatedEvent,
+    HarnessShellSnapshotRequest,
+    HarnessTimelineItem,
+    HarnessTokenBudget,
     HealthPingRequest,
     McpListServersRequest,
     McpServerItem,
@@ -197,6 +227,13 @@ def build_json_schema() -> dict[str, Any]:
         approval_reason: ApprovalReason
         task_state: TaskState
         task_kind: TaskKind
+        harness_interaction_mode: HarnessInteractionMode
+        harness_permission_mode: HarnessPermissionMode
+        harness_model_route: HarnessModelRoute
+        harness_run_status: HarnessRunStatus
+        harness_approval_scope: HarnessApprovalScope
+        harness_command_stream: HarnessCommandStream
+        harness_item_kind: HarnessItemKind
         voice_state: VoiceState
         call_state: CallState
         transcript_role: TranscriptRole
@@ -298,6 +335,17 @@ def build_json_schema() -> dict[str, Any]:
         task_run_request: TaskRunRequest
         task_steer_request: TaskSteerRequest
         task_cancel_request: TaskCancelRequest
+        harness_shell_snapshot_request: HarnessShellSnapshotRequest
+        harness_run_snapshot_request: HarnessRunSnapshotRequest
+        harness_run_history_page_request: HarnessRunHistoryPageRequest
+        harness_run_create_request: HarnessRunCreateRequest
+        harness_run_steer_request: HarnessRunSteerRequest
+        harness_run_cancel_request: HarnessRunCancelRequest
+        harness_run_set_mode_request: HarnessRunSetModeRequest
+        harness_run_approve_request: HarnessRunApproveRequest
+        harness_token_budget: HarnessTokenBudget
+        harness_run_summary: HarnessRunSummary
+        harness_timeline_item: HarnessTimelineItem
         mcp_list_servers_request: McpListServersRequest
         mcp_server_item: McpServerItem
         git_worktree_item: GitWorktreeItem
@@ -330,6 +378,18 @@ def build_json_schema() -> dict[str, Any]:
         reminder_fired_data: ReminderFiredData
         task_progress_event: TaskProgressEvent
         task_progress_data: TaskProgressData
+        harness_run_updated_event: HarnessRunUpdatedEvent
+        harness_run_updated_data: HarnessRunUpdatedData
+        harness_item_delta_event: HarnessItemDeltaEvent
+        harness_item_delta_data: HarnessItemDeltaData
+        harness_item_updated_event: HarnessItemUpdatedEvent
+        harness_item_updated_data: HarnessItemUpdatedData
+        harness_command_output_event: HarnessCommandOutputEvent
+        harness_command_output_data: HarnessCommandOutputData
+        harness_approval_requested_event: HarnessApprovalRequestedEvent
+        harness_approval_requested_data: HarnessApprovalRequestedData
+        harness_approval_resolved_event: HarnessApprovalResolvedEvent
+        harness_approval_resolved_data: HarnessApprovalResolvedData
         conversation_updated_data: ConversationUpdatedData
         conversation_deleted_data: ConversationDeletedData
         ui_navigate_data: UiNavigateData

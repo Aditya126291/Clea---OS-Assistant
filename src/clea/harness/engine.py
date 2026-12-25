@@ -1,0 +1,1539 @@
+"""HarnessEngine orchestrating durable, concurrent, replayable agent runs."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import inspect
+import json
+import logging
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from clea.core.hooks import (
+    ArgValidationHook,
+    EscalationHintHook,
+    GroundingEnforcementHook,
+    HonestOutcomeGateHook,
+    HookContext,
+    HookPipeline,
+    InterruptStopHook,
+    RuntimePolicyApprovalHook,
+    SnapshotSupersedeHook,
+    VerificationHonestyHook,
+)
+from clea.core.policy import (
+    InteractionMode,
+    RuntimePermissionMode,
+    RuntimePolicyEngine,
+    ToolEffect,
+)
+from clea.core.protocol import (
+    ApprovalDecision,
+    ApprovalReason,
+    HarnessApprovalRequestedData,
+    HarnessApprovalRequestedEvent,
+    HarnessApprovalResolvedData,
+    HarnessApprovalResolvedEvent,
+    HarnessApprovalScope,
+    HarnessCommandOutputData,
+    HarnessCommandOutputEvent,
+    HarnessInteractionMode,
+    HarnessItemDeltaData,
+    HarnessItemDeltaEvent,
+    HarnessItemKind,
+    HarnessItemUpdatedData,
+    HarnessItemUpdatedEvent,
+    HarnessModelRoute,
+    HarnessPermissionMode,
+    HarnessRunCreateParams,
+    HarnessRunHistoryPageResult,
+    HarnessRunSnapshotResult,
+    HarnessRunStatus,
+    HarnessRunSummary,
+    HarnessRunUpdatedData,
+    HarnessRunUpdatedEvent,
+    HarnessShellSnapshotResult,
+    HarnessTimelineItem,
+    HarnessTokenBudget,
+    RiskTier,
+    TaskProgressData,
+    VerificationScope,
+    new_id,
+)
+from clea.core.router import ModelRouter
+from clea.core.task_planner import TaskPlanner
+from clea.harness.coalescer import DEFAULT_DELTA_FLUSH_INTERVAL_S, DeltaCoalescer
+from clea.harness.output_hub import CommandOutputHub, OutputStream
+from clea.harness.store import HarnessEventStore
+from clea.mcp.host import McpClientHost
+from clea.providers.base import LLMProvider, Message, StreamChunk, TokenUsage
+from clea.tools.registry import (
+    AuditLogger,
+    ToolDefinition,
+    ToolRegistry,
+    _sanitize_audit_arguments,
+    _sanitize_audit_string,
+    _sanitize_audit_value,
+)
+
+logger = logging.getLogger(__name__)
+
+EventCallback = Callable[[Any], Awaitable[None] | None]
+CancelInflightCallback = Callable[[str], Awaitable[None] | None]
+
+DEFAULT_APPROVAL_TIMEOUT_S = 120.0
+
+_BROWSER_TOOLS: frozenset[str] = frozenset({"open_url", "browser_snapshot", "browser_act"})
+_UIA_TOOLS: frozenset[str] = frozenset(
+    {"ui_snapshot", "ui_act", "ui_batch", "gui_action", "click_ui_element", "inspect_ui_elements"}
+)
+_VISION_TOOLS: frozenset[str] = frozenset({"locate_visual_target", "inspect_screen"})
+_FILE_TOOLS: frozenset[str] = frozenset({"manage_file", "search_files", "read_document"})
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(UTC).isoformat(timespec="milliseconds")
+
+
+def _effect_to_risk_tier(effect: ToolEffect) -> RiskTier:
+    if effect == "destructive":
+        return "destructive"
+    if effect == "read_only":
+        return "read_only"
+    return "reversible"
+
+
+def _classify_item_kind(tool_name: str, arguments: dict[str, Any]) -> HarnessItemKind:
+    norm = (tool_name or "").strip().lower()
+    if norm in _BROWSER_TOOLS:
+        return "browser_action"
+    if norm in _VISION_TOOLS:
+        return "visual_ground"
+    if norm in _UIA_TOOLS:
+        return "uia_action"
+    if norm == "manage_file" and str(arguments.get("action") or "").lower() in {
+        "write",
+        "edit",
+        "create",
+        "append",
+        "replace",
+    }:
+        return "file_diff"
+    if norm in {"run_command", "execute_command", "shell", "powershell"}:
+        return "command"
+    if norm in _FILE_TOOLS:
+        return "tool_call"
+    return "tool_call"
+
+
+def _dict_to_run_summary(raw: dict[str, Any]) -> HarnessRunSummary:
+    return HarnessRunSummary.model_validate(raw)
+
+
+def _dict_to_timeline_item(raw: dict[str, Any]) -> HarnessTimelineItem:
+    return HarnessTimelineItem.model_validate(raw)
+
+
+_VALID_VERIFICATION_SCOPES: frozenset[str] = frozenset(
+    {
+        "dispatch_only",
+        "window_focus",
+        "window_layout",
+        "media_session",
+        "ui_element_delta",
+        "in_app_view",
+        "browser_dom",
+        "mcp",
+    }
+)
+
+
+def _canonical_call_key(tool_name: str, arguments: dict[str, Any] | None) -> tuple[str, str]:
+    """Return a deterministic ``(tool_name, args_sha256)`` key binding an approval to exact args."""
+    payload = json.dumps(arguments or {}, sort_keys=True, separators=(",", ":"), default=str)
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return (tool_name, digest)
+
+
+class _MeteredProvider(LLMProvider):
+    """Wraps an ``LLMProvider`` to report per-hop token usage back to ``HarnessEngine``."""
+
+    def __init__(
+        self,
+        inner: LLMProvider,
+        on_usage: Callable[[TokenUsage], Awaitable[None] | None],
+    ) -> None:
+        self._inner = inner
+        self._on_usage = on_usage
+        self.provider_name = getattr(inner, "provider_name", "unknown")
+        self.compact_tool_schemas = getattr(inner, "compact_tool_schemas", False)
+
+    @property
+    def model_name(self) -> str:
+        return self._inner.model_name
+
+    async def stream_turn(
+        self,
+        *,
+        messages: list[Message],
+        tools: list[ToolDefinition],
+        system_prompt: str,
+    ) -> AsyncIterator[StreamChunk]:
+        async for chunk in self._inner.stream_turn(
+            messages=messages,
+            tools=tools,
+            system_prompt=system_prompt,
+        ):
+            if chunk.type == "done" and chunk.usage is not None:
+                res = self._on_usage(chunk.usage)
+                if inspect.isawaitable(res):
+                    await res
+            yield chunk
+
+
+class _FailClosedProvider(LLMProvider):
+    """Prevents ``TaskPlanner`` from falling back to ``build_planner_provider()``."""
+
+    provider_name = "unavailable"
+    compact_tool_schemas = False
+
+    def __init__(self, reason: str) -> None:
+        self._reason = reason
+
+    @property
+    def model_name(self) -> str:
+        return "unavailable"
+
+    async def stream_turn(
+        self,
+        *,
+        messages: list[Message],
+        tools: list[ToolDefinition],
+        system_prompt: str,
+    ) -> AsyncIterator[StreamChunk]:
+        raise RuntimeError(self._reason)
+        if False:  # pragma: no cover
+            yield StreamChunk(type="done")
+
+
+@dataclass
+class _PendingApproval:
+    approval_id: str
+    item_id: str
+    tool: str
+    arguments: dict[str, Any]
+    risk_level: RiskTier
+    timeout_seconds: float
+    reason: str
+    future: asyncio.Future[ApprovalDecision]
+    effective_effect: ToolEffect = "os_mutate"
+    inside_workspace: bool | None = None
+    created_at: str = field(default_factory=_utc_now_iso)
+    resolving: bool = False
+
+
+@dataclass
+class _ActiveRun:
+    run_id: str
+    goal: str
+    max_steps: int
+    interaction_mode: InteractionMode
+    permission_mode: RuntimePermissionMode
+    model_route: HarnessModelRoute
+    workspace_root: Path | None
+    planner: TaskPlanner
+    provider_route: str = "local"
+    task: asyncio.Task[None] | None = None
+    pending_approvals: dict[str, _PendingApproval] = field(default_factory=dict)
+    approved_once_grants: dict[tuple[str, str], int] = field(default_factory=dict)
+    approved_workspace_tools: set[str] = field(default_factory=set)
+    proposed_plan: list[dict[str, Any]] = field(default_factory=list)
+    artifacts: dict[str, Any] = field(default_factory=dict)
+    queued_steering: list[str] = field(default_factory=list)
+    plan_item_id: str | None = None
+    cancel_requested: bool = False
+    cancel_reason: str = "user_cancelled"
+    steps_taken: int = 0
+    last_verification_scope: VerificationScope = "dispatch_only"
+
+
+class HarnessEngine:
+    """Orchestrates concurrent durable Harness runs backed by ``HarnessEventStore``."""
+
+    def __init__(
+        self,
+        *,
+        store: HarnessEventStore,
+        registry: ToolRegistry,
+        mcp_host: McpClientHost | None = None,
+        local_provider: LLMProvider | None = None,
+        cloud_provider: LLMProvider | None = None,
+        policy_engine: RuntimePolicyEngine | None = None,
+        model_router: ModelRouter | None = None,
+        audit_logger: AuditLogger | None = None,
+        on_event: EventCallback | None = None,
+        on_cancel_inflight: CancelInflightCallback | None = None,
+        approval_timeout: float = DEFAULT_APPROVAL_TIMEOUT_S,
+        delta_flush_interval_s: float = DEFAULT_DELTA_FLUSH_INTERVAL_S,
+    ) -> None:
+        self.store = store
+        self._registry = registry
+        self._mcp_host = mcp_host
+        self._local_provider = local_provider
+        self._cloud_provider = cloud_provider
+        self.policy_engine = policy_engine or RuntimePolicyEngine(
+            default_interaction_mode=InteractionMode.EXECUTE,
+            default_permission_mode=RuntimePermissionMode.SUPERVISED,
+        )
+        self.model_router = model_router or ModelRouter.from_env()
+        self._audit = audit_logger
+        self._on_event = on_event
+        self._on_cancel_inflight = on_cancel_inflight
+        self._approval_timeout = max(0.05, float(approval_timeout))
+        self._runs: dict[str, _ActiveRun] = {}
+        self._artifacts_by_run: dict[str, dict[str, Any]] = {}
+        self.output_hub = CommandOutputHub(on_chunk=self._emit_command_output_event)
+        self.delta_coalescer = DeltaCoalescer(
+            on_flush=self._emit_delta_event,
+            flush_interval_s=delta_flush_interval_s,
+        )
+
+    # ------------------------------------------------------------------ events
+
+    async def _emit(self, frame: Any) -> None:
+        if self._on_event is None:
+            return
+        try:
+            res = self._on_event(frame)
+            if inspect.isawaitable(res):
+                await res
+        except Exception as exc:
+            logger.debug("HarnessEngine event callback error: %s", exc)
+
+    async def _emit_command_output_event(self, payload: dict[str, Any]) -> None:
+        await self._emit(
+            HarnessCommandOutputEvent(
+                data=HarnessCommandOutputData(
+                    run_id=str(payload["run_id"]),
+                    item_id=str(payload["item_id"]),
+                    stream=payload["stream"],
+                    chunk=str(payload["chunk"]),
+                    truncated=bool(payload.get("truncated", False)),
+                )
+            )
+        )
+
+    async def _emit_delta_event(self, run_id: str, item_id: str, field: str, delta: str) -> None:
+        run_row = self.store.get_run(run_id)
+        seq = int(run_row["latest_seq"]) if run_row is not None else 0
+        safe_delta = _sanitize_audit_string(delta)
+        await self._emit(
+            HarnessItemDeltaEvent(
+                data=HarnessItemDeltaData(
+                    run_id=run_id,
+                    seq=seq,
+                    item_id=item_id,
+                    field=field,
+                    delta=safe_delta,
+                )
+            )
+        )
+
+    def _token_budget_for_run(self, run_dict: dict[str, Any]) -> HarnessTokenBudget:
+        return HarnessTokenBudget(
+            input_tokens=int(run_dict.get("input_tokens") or 0),
+            output_tokens=int(run_dict.get("output_tokens") or 0),
+            cloud_tokens=int(run_dict.get("cloud_tokens") or 0),
+            local_ceiling_tokens=self.model_router.local_prompt_ceiling,
+            local_context_window=self.model_router.local_context_window,
+        )
+
+    def _build_run_updated_data(
+        self, run_dict: dict[str, Any], *, seq: int | None = None
+    ) -> HarnessRunUpdatedData:
+        return HarnessRunUpdatedData(
+            run_id=str(run_dict["run_id"]),
+            seq=int(run_dict.get("latest_seq") or 0) if seq is None else int(seq),
+            status=run_dict["status"],
+            interaction_mode=run_dict["interaction_mode"],
+            permission_mode=run_dict["permission_mode"],
+            model_route=run_dict["model_route"],
+            provider_route=str(run_dict.get("provider_route") or "local"),
+            steps_taken=int(run_dict.get("steps_taken") or 0),
+            max_steps=int(run_dict.get("max_steps") or 12),
+            token_budget=self._token_budget_for_run(run_dict),
+            goal_verified=run_dict.get("goal_verified"),
+            verification_scope=run_dict.get("verification_scope") or "dispatch_only",
+            summary=str(run_dict.get("summary") or ""),
+            error=run_dict.get("error"),
+            updated_at=str(run_dict.get("updated_at") or _utc_now_iso()),
+        )
+
+    async def _emit_run_updated(self, run_dict: dict[str, Any], *, seq: int | None = None) -> None:
+        await self._emit(
+            HarnessRunUpdatedEvent(data=self._build_run_updated_data(run_dict, seq=seq))
+        )
+
+    async def _persist_and_emit_run_updated(
+        self,
+        run_id: str,
+        run_dict: dict[str, Any],
+        *,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        payload = self._build_run_updated_data(run_dict).model_dump(mode="json")
+        if extra:
+            payload.update(extra)
+        ev = self.store.append_event(run_id, "run_updated", payload)
+        await self._emit_run_updated(run_dict, seq=int(ev["seq"]))
+
+    async def _record_usage(
+        self,
+        run_id: str,
+        provider_route: str,
+        usage: TokenUsage,
+    ) -> None:
+        in_tok = max(0, int(usage.input_tokens or 0))
+        out_tok = max(0, int(usage.output_tokens or 0))
+        if in_tok == 0 and out_tok == 0:
+            return
+        run_row = self.store.get_run(run_id)
+        if run_row is None:
+            return
+        is_cloud = provider_route == "cloud"
+        cloud_add = (in_tok + out_tok) if is_cloud else 0
+        if is_cloud:
+            self.model_router.budget.record(
+                run_id,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+            )
+        updated = self.store.update_run(
+            run_id,
+            input_tokens=int(run_row.get("input_tokens") or 0) + in_tok,
+            output_tokens=int(run_row.get("output_tokens") or 0) + out_tok,
+            cloud_tokens=int(run_row.get("cloud_tokens") or 0) + cloud_add,
+        )
+        if updated is not None:
+            await self._emit_run_updated(updated)
+
+    async def _persist_and_emit_item(
+        self,
+        run_id: str,
+        item: HarnessTimelineItem,
+    ) -> HarnessTimelineItem:
+        now = _utc_now_iso()
+        item_data = item.model_copy(
+            update={
+                "created_at": item.created_at or now,
+                "updated_at": now,
+            }
+        )
+        ev = self.store.append_event(
+            run_id,
+            "item_updated",
+            item_data.model_dump(mode="json"),
+            item_id=item_data.item_id,
+            occurred_at=now,
+        )
+        persisted = item_data.model_copy(update={"seq": int(ev["seq"])})
+        await self._emit(
+            HarnessItemUpdatedEvent(
+                data=HarnessItemUpdatedData(
+                    run_id=run_id,
+                    seq=int(ev["seq"]),
+                    item=persisted,
+                )
+            )
+        )
+        return persisted
+
+    def push_delta(self, run_id: str, item_id: str, field: str, delta: str) -> None:
+        """Buffer a streaming text/reasoning/plan delta through the 50 ms ``DeltaCoalescer``."""
+        self.delta_coalescer.push(run_id, item_id, field, delta)
+
+    async def emit_command_output(
+        self,
+        run_id: str,
+        item_id: str,
+        stream: OutputStream,
+        chunk: str,
+    ) -> dict[str, Any]:
+        """Append ephemeral stdout/stderr output and broadcast ``harness.command_output``."""
+        return await self.output_hub.append(run_id, item_id, stream, chunk)
+
+    async def finish_command_output(
+        self,
+        run_id: str,
+        item_id: str,
+        *,
+        title: str = "Command output",
+        exit_code: int | None = 0,
+    ) -> HarnessTimelineItem:
+        """Persist bounded (<= 64 KiB) line-aligned tail into ``harness_events`` on finish."""
+        tail_text, truncated = self.output_hub.finalize_tail(run_id, item_id, clear=True)
+        status = "completed" if (exit_code is None or exit_code == 0) else "failed"
+        item = HarnessTimelineItem(
+            item_id=item_id,
+            kind="command",
+            status=status,
+            title=title,
+            text=tail_text,
+            result={"exit_code": exit_code, "truncated": truncated},
+        )
+        return await self._persist_and_emit_item(run_id, item)
+
+    # ------------------------------------------------------------------ lifecycle & snapshots
+
+    def reconcile_startup(self, reason: str = "Interrupted by daemon shutdown") -> list[str]:
+        """Transition orphaned ``running`` / ``awaiting_approval`` runs to ``failed``."""
+        return self.store.reconcile_orphaned_running(reason=reason)
+
+    def shell_snapshot(self, *, limit: int = 50) -> HarnessShellSnapshotResult:
+        """Return lightweight sidebar snapshot of Harness runs and ``global_seq``."""
+        raw_runs, global_seq = self.store.list_runs(limit=limit)
+        return HarnessShellSnapshotResult(
+            ok=True,
+            global_seq=global_seq,
+            runs=[_dict_to_run_summary(r) for r in raw_runs],
+        )
+
+    def run_snapshot(self, run_id: str, *, limit: int = 80) -> HarnessRunSnapshotResult | None:
+        """Return bounded active-run snapshot with latest *limit* timeline items."""
+        run_raw = self.store.get_run(run_id)
+        if run_raw is None:
+            return None
+        window = self.store.get_items_window_cursor(run_id, limit=limit)
+        if window is None:
+            return None
+        raw_items, snapshot_seq, has_older, next_before_seq = window
+        active = self._runs.get(run_id)
+        pending = (
+            [
+                {
+                    "approval_id": p.approval_id,
+                    "item_id": p.item_id,
+                    "tool": p.tool,
+                    "arguments": _sanitize_audit_arguments(p.tool, p.arguments),
+                    "risk_level": p.risk_level,
+                    "timeout_seconds": p.timeout_seconds,
+                    "reason": p.reason,
+                    "created_at": p.created_at,
+                }
+                for p in active.pending_approvals.values()
+                if not p.resolving and not p.future.done()
+            ]
+            if active is not None
+            else []
+        )
+        artifacts = (
+            dict(active.artifacts)
+            if active is not None
+            else dict(self._artifacts_by_run.get(run_id, {}))
+        )
+        return HarnessRunSnapshotResult(
+            ok=True,
+            run=_dict_to_run_summary(run_raw),
+            items=[_dict_to_timeline_item(i) for i in raw_items],
+            snapshot_seq=snapshot_seq,
+            has_older=has_older,
+            next_before_seq=next_before_seq,
+            token_budget=self._token_budget_for_run(run_raw),
+            artifacts=artifacts,
+            pending_approvals=pending,
+        )
+
+    def run_history_page(
+        self,
+        run_id: str,
+        *,
+        before_seq: int,
+        limit: int = 50,
+    ) -> HarnessRunHistoryPageResult | None:
+        """Return cursor-paged older timeline items with creation seq ``< before_seq``."""
+        page = self.store.get_items_before_cursor(run_id, before_seq=before_seq, limit=limit)
+        if page is None:
+            return None
+        raw_items, has_older, next_before_seq = page
+        return HarnessRunHistoryPageResult(
+            ok=True,
+            run_id=run_id,
+            items=[_dict_to_timeline_item(i) for i in raw_items],
+            has_older=has_older,
+            next_before_seq=next_before_seq,
+        )
+
+    def replay_events(
+        self,
+        run_id: str,
+        *,
+        after_sequence: int = 0,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """Replay raw append-only events strictly after *after_sequence*."""
+        return self.store.get_events_after(run_id, after_sequence=after_sequence, limit=limit)
+
+    def active_run_ids(self) -> list[str]:
+        """Return IDs of runs currently managed in memory."""
+        return list(self._runs.keys())
+
+    # ------------------------------------------------------------------ routing & planner assembly
+
+    def _select_provider_for_route(
+        self,
+        run_id: str,
+        model_route: HarnessModelRoute,
+    ) -> tuple[LLMProvider | None, str]:
+        force_cloud = model_route == "cloud"
+        if model_route == "local_only":
+            router = ModelRouter(
+                routing_mode="local_only",
+                local_prompt_ceiling=self.model_router.local_prompt_ceiling,
+                local_context_window=self.model_router.local_context_window,
+                budget_tracker=self.model_router.budget,
+            )
+        elif model_route == "cloud":
+            router = ModelRouter(
+                routing_mode="cloud",
+                local_prompt_ceiling=self.model_router.local_prompt_ceiling,
+                local_context_window=self.model_router.local_context_window,
+                budget_tracker=self.model_router.budget,
+            )
+        else:
+            router = self.model_router
+
+        decision = router.decide(
+            run_id=run_id,
+            force_cloud=force_cloud,
+            local_available=self._local_provider is not None,
+        )
+        if decision.route == "cloud" and decision.cloud_budget_allowed:
+            if self._cloud_provider is not None:
+                return (self._cloud_provider, "cloud")
+            if self._local_provider is not None:
+                return (self._local_provider, "local")
+            return (None, "cloud")
+        if self._local_provider is not None:
+            return (self._local_provider, "local")
+        if model_route != "local_only" and self._cloud_provider is not None:
+            return (self._cloud_provider, "cloud")
+        return (None, "local")
+
+    def _build_run_hook_pipeline(self, active: _ActiveRun) -> HookPipeline:
+        pipe = HookPipeline()
+        pipe.add("before_tool_call", ArgValidationHook())
+        pipe.add("before_tool_call", GroundingEnforcementHook(enforce_grounded_refs=True))
+        policy_hook = RuntimePolicyApprovalHook(self.policy_engine)
+
+        async def _policy_plan_and_approval(ctx: HookContext) -> None:
+            policy_hook(ctx)
+            decision = ctx.policy_decision
+            if decision is None:
+                return
+            if decision.blocked_by_plan_mode:
+                entry = decision.proposed_plan_entry or {
+                    "kind": "proposed_plan",
+                    "tool": ctx.tool_name,
+                    "effect": decision.effective_effect,
+                    "arguments": dict(ctx.arguments),
+                }
+                active.proposed_plan.append(entry)
+                plan_id = active.plan_item_id or f"plan-{active.run_id[:8]}"
+                active.plan_item_id = plan_id
+                lines = [
+                    f"{idx + 1}. {step.get('tool')} ({step.get('effect')})"
+                    for idx, step in enumerate(active.proposed_plan)
+                ]
+                item = HarnessTimelineItem(
+                    item_id=plan_id,
+                    kind="plan",
+                    status="proposed",
+                    title="Proposed execution plan",
+                    text="\n".join(lines),
+                    result={"steps": list(active.proposed_plan)},
+                )
+                await self._persist_and_emit_item(active.run_id, item)
+                return
+            if not decision.allowed or not decision.requires_approval:
+                return
+            if (
+                decision.effective_effect == "workspace_write"
+                and decision.inside_workspace is True
+                and ctx.tool_name in active.approved_workspace_tools
+            ):
+                return
+            risk = _effect_to_risk_tier(decision.effective_effect)
+            verdict = await self.request_approval(
+                active.run_id,
+                tool=ctx.tool_name,
+                arguments=ctx.arguments,
+                risk_level=risk,
+                timeout_seconds=self._approval_timeout,
+                reason=decision.reason,
+                effective_effect=decision.effective_effect,
+                inside_workspace=decision.inside_workspace,
+            )
+            if verdict != "allow":
+                ctx.block(
+                    {
+                        "ok": False,
+                        "status": "approval_denied",
+                        "error": f"Approval denied for tool '{ctx.tool_name}'.",
+                        "goal_verified": False,
+                        "verification_scope": "dispatch_only",
+                    },
+                    reason="approval_denied",
+                )
+            else:
+                if not (
+                    decision.effective_effect == "workspace_write"
+                    and decision.inside_workspace is True
+                    and ctx.tool_name in active.approved_workspace_tools
+                ):
+                    grant_key = _canonical_call_key(ctx.tool_name, ctx.arguments)
+                    active.approved_once_grants[grant_key] = (
+                        active.approved_once_grants.get(grant_key, 0) + 1
+                    )
+
+        async def _trajectory_emit(ctx: HookContext) -> None:
+            # Clear any unconsumed once-grant for this exact call so a blocked/failed
+            # dispatch can never leave a stale approval behind for a later call.
+            grant_key = _canonical_call_key(ctx.tool_name, ctx.arguments)
+            active.approved_once_grants.pop(grant_key, None)
+
+            active.steps_taken += 1
+            raw = ctx.raw_result if isinstance(ctx.raw_result, dict) else {"value": ctx.raw_result}
+            gv = (
+                ctx.goal_verified
+                if isinstance(ctx.goal_verified, bool)
+                else raw.get("goal_verified")
+            )
+            vscope_raw = raw.get("verification_scope")
+            if isinstance(vscope_raw, str) and vscope_raw in _VALID_VERIFICATION_SCOPES:
+                item_verification_scope: VerificationScope = vscope_raw  # type: ignore[assignment]
+                active.last_verification_scope = item_verification_scope
+            elif ctx.is_error or raw.get("ok") is False:
+                item_verification_scope = "dispatch_only"
+            elif ctx.tool_definition is not None:
+                item_verification_scope = (
+                    ctx.tool_definition.effective_policy().expected_verification_scope
+                )
+            else:
+                item_verification_scope = "dispatch_only"
+            kind = _classify_item_kind(ctx.tool_name, ctx.arguments)
+            status = "error" if (ctx.is_error or raw.get("ok") is False) else "completed"
+            item_id = f"tool-{new_id()[:12]}"
+            sanitized_args = _sanitize_audit_arguments(ctx.tool_name, ctx.arguments)
+            sanitized_res = _sanitize_audit_value(raw)
+            duration_ms = int(ctx.metadata.get("duration_ms") or 0) or None
+            if ctx.tool_name == "ui_snapshot" and status == "completed":
+                elems = raw.get("elements") if isinstance(raw.get("elements"), list) else []
+                active.artifacts["latest_ui_snapshot"] = {
+                    "window_title": raw.get("window_title"),
+                    "transport": raw.get("transport"),
+                    "element_count": len(elems),
+                    "captured_at": _utc_now_iso(),
+                }
+                self._artifacts_by_run[active.run_id] = dict(active.artifacts)
+            item = HarnessTimelineItem(
+                item_id=item_id,
+                kind=kind,
+                status=status,
+                title=ctx.tool_name,
+                text=str(raw.get("summary") or raw.get("error") or ""),
+                tool=ctx.tool_name,
+                arguments=sanitized_args,
+                result=sanitized_res
+                if isinstance(sanitized_res, dict)
+                else {"value": sanitized_res},
+                goal_verified=gv if isinstance(gv, bool) else None,
+                verification_scope=item_verification_scope,
+                duration_ms=duration_ms,
+            )
+            await self._persist_and_emit_item(active.run_id, item)
+            updated = self.store.update_run(
+                active.run_id,
+                steps_taken=active.steps_taken,
+                verification_scope=active.last_verification_scope,
+            )
+            if updated is not None:
+                await self._emit_run_updated(updated)
+
+        pipe.add("before_tool_call", _policy_plan_and_approval, name="HarnessPolicyApprovalHook")
+        pipe.add("after_tool_call", VerificationHonestyHook())
+        pipe.add("after_tool_call", EscalationHintHook())
+        pipe.add("after_tool_call", InterruptStopHook())
+        pipe.add("after_tool_call", _trajectory_emit, name="HarnessTrajectoryEmitHook")
+        pipe.add("on_compaction", SnapshotSupersedeHook())
+        pipe.add("on_run_complete", HonestOutcomeGateHook())
+        return pipe
+
+    def _wrap_metered_provider(
+        self,
+        run_id: str,
+        provider: LLMProvider | None,
+        provider_route: str,
+        *,
+        model_route: HarnessModelRoute = "auto",
+    ) -> LLMProvider:
+        if provider is None:
+            if model_route == "local_only":
+                return _FailClosedProvider(
+                    "Local-only mode requested, but no local provider is available."
+                )
+            return _FailClosedProvider(
+                f"No LLM provider is available for route '{provider_route}'."
+            )
+
+        async def _on_usage(usage: TokenUsage) -> None:
+            await self._record_usage(run_id, provider_route, usage)
+
+        return _MeteredProvider(provider, _on_usage)
+
+    def _make_planner_for_run(
+        self,
+        *,
+        run_id: str,
+        provider: LLMProvider | None,
+        provider_route: str,
+        model_route: HarnessModelRoute = "auto",
+        interaction_mode: InteractionMode,
+        permission_mode: RuntimePermissionMode,
+        workspace_root: Path | None,
+        max_steps: int,
+        hook_pipeline: HookPipeline,
+        active_ref: list[_ActiveRun | None] | None = None,
+    ) -> TaskPlanner:
+        async def _on_progress(progress: TaskProgressData) -> None:
+            updated = self.store.update_run(
+                run_id,
+                steps_taken=progress.step,
+                summary=progress.summary,
+            )
+            if updated is not None:
+                await self._emit_run_updated(updated)
+
+        def _confirm_for_run(defn: Any, args: dict[str, Any]) -> bool:
+            active = active_ref[0] if active_ref else self._runs.get(run_id)
+            imode = active.interaction_mode if active is not None else interaction_mode
+            pmode = active.permission_mode if active is not None else permission_mode
+            ws_root = active.workspace_root if active is not None else workspace_root
+            decision = self.policy_engine.evaluate(
+                defn,
+                args,
+                interaction_mode=imode,
+                permission_mode=pmode,
+                workspace_root=ws_root,
+            )
+            if not decision.allowed:
+                return False
+            if not decision.requires_approval:
+                return True
+            if active is None:
+                return False
+            if (
+                decision.effective_effect == "workspace_write"
+                and decision.inside_workspace is True
+                and defn.name in active.approved_workspace_tools
+            ):
+                return True
+            grant_key = _canonical_call_key(defn.name, args)
+            remaining = active.approved_once_grants.get(grant_key, 0)
+            if remaining > 0:
+                if remaining == 1:
+                    active.approved_once_grants.pop(grant_key, None)
+                else:
+                    active.approved_once_grants[grant_key] = remaining - 1
+                return True
+            return False
+
+        metered_provider = self._wrap_metered_provider(
+            run_id,
+            provider,
+            provider_route,
+            model_route=model_route,
+        )
+        return TaskPlanner(
+            registry=self._registry,
+            mcp_host=self._mcp_host,
+            provider=metered_provider,
+            on_progress=_on_progress,
+            on_cancel_inflight=self._on_cancel_inflight,
+            audit_logger=self._audit,
+            max_steps=max_steps,
+            policy_engine=self.policy_engine,
+            hook_pipeline=hook_pipeline,
+            interaction_mode=interaction_mode,
+            permission_mode=permission_mode,
+            workspace_root=workspace_root,
+            confirm_callback=_confirm_for_run,
+        )
+
+    # ------------------------------------------------------------------ run lifecycle operations
+
+    async def create_run(
+        self,
+        params: HarnessRunCreateParams,
+        *,
+        start_immediately: bool = True,
+    ) -> HarnessRunSummary:
+        """Create a persisted Harness run, emit initial goal item, and spawn execution."""
+        rid = (params.run_id or "").strip() or new_id()
+        provider, provider_route = self._select_provider_for_route(rid, params.model_route)
+        ws_root = (
+            Path(params.workspace_path).expanduser().resolve() if params.workspace_path else None
+        )
+        imode = InteractionMode(params.interaction_mode)
+        pmode = RuntimePermissionMode(params.permission_mode)
+
+        run_raw = self.store.create_run(
+            run_id=rid,
+            goal=params.goal,
+            title=params.title,
+            status="running" if start_immediately else "queued",
+            interaction_mode=imode.value,
+            permission_mode=pmode.value,
+            model_route=params.model_route,
+            provider_route=provider_route,
+            workspace_path=str(ws_root) if ws_root is not None else None,
+            source_chat_session_id=params.source_chat_session_id,
+            max_steps=params.max_steps,
+        )
+
+        # Dummy placeholder replaced immediately with active pipeline
+        dummy_pipe = HookPipeline()
+        planner = self._make_planner_for_run(
+            run_id=rid,
+            provider=provider,
+            provider_route=provider_route,
+            model_route=params.model_route,
+            interaction_mode=imode,
+            permission_mode=pmode,
+            workspace_root=ws_root,
+            max_steps=params.max_steps,
+            hook_pipeline=dummy_pipe,
+        )
+        active = _ActiveRun(
+            run_id=rid,
+            goal=params.goal.strip(),
+            max_steps=params.max_steps,
+            interaction_mode=imode,
+            permission_mode=pmode,
+            model_route=params.model_route,
+            workspace_root=ws_root,
+            planner=planner,
+            provider_route=provider_route,
+        )
+        active.planner.hook_pipeline = self._build_run_hook_pipeline(active)
+        self._runs[rid] = active
+
+        await self._persist_and_emit_item(
+            rid,
+            HarnessTimelineItem(
+                item_id=f"goal-{rid[:8]}",
+                kind="user_goal",
+                status="completed",
+                title="Goal",
+                text=params.goal.strip(),
+            ),
+        )
+        await self._persist_and_emit_run_updated(rid, self.store.get_run(rid) or run_raw)
+
+        if start_immediately:
+            active.task = asyncio.create_task(
+                self._execute_run(active),
+                name=f"harness-run-{rid[:8]}",
+            )
+
+        latest = self.store.get_run(rid)
+        return _dict_to_run_summary(latest or run_raw)
+
+    async def _execute_run(self, active: _ActiveRun) -> None:
+        rid = active.run_id
+        started = time.perf_counter()
+        try:
+            result = await active.planner.run_task(
+                active.goal,
+                task_id=rid,
+                max_steps=active.max_steps,
+            )
+            await self.delta_coalescer.flush_run(rid)
+
+            if active.cancel_requested or result.status == "cancelled":
+                await self._finalize_cancelled(active, active.cancel_reason)
+                return
+
+            now = _utc_now_iso()
+            if active.interaction_mode is InteractionMode.PLAN and result.status != "cancelled":
+                # In plan mode, pause in awaiting_plan so user can promote plan -> execute.
+                final_status: HarnessRunStatus = "awaiting_plan"
+                final_verified: bool | None = None
+                summary_text = result.summary or (
+                    f"Plan ready with {len(active.proposed_plan)} proposed step(s)."
+                    if active.proposed_plan
+                    else "Plan mode completed; ready to execute."
+                )
+                updated = self.store.update_run(
+                    rid,
+                    status=final_status,
+                    steps_taken=max(active.steps_taken, result.steps_taken),
+                    goal_verified=final_verified,
+                    verification_scope=result.verification_scope,
+                    summary=summary_text,
+                )
+                if updated is not None:
+                    await self._persist_and_emit_run_updated(
+                        rid,
+                        updated,
+                        extra={"proposed_step_count": len(active.proposed_plan)},
+                    )
+                return
+
+            final_status = "succeeded" if result.status == "succeeded" else "failed"
+            summary_text = result.summary or (
+                "Completed run." if result.goal_verified else "Could not verify goal completion."
+            )
+            duration_ms = int((time.perf_counter() - started) * 1000.0)
+            await self._persist_and_emit_item(
+                rid,
+                HarnessTimelineItem(
+                    item_id=f"summary-{new_id()[:8]}",
+                    kind="summary",
+                    status="completed" if result.goal_verified else "failed",
+                    title="Verification summary",
+                    text=summary_text,
+                    goal_verified=result.goal_verified,
+                    verification_scope=result.verification_scope,
+                    duration_ms=duration_ms,
+                ),
+            )
+            updated = self.store.update_run(
+                rid,
+                status=final_status,
+                steps_taken=max(active.steps_taken, result.steps_taken),
+                goal_verified=result.goal_verified,
+                verification_scope=result.verification_scope,
+                summary=summary_text,
+                error=result.error,
+                finished_at=now,
+            )
+            if updated is not None:
+                await self._persist_and_emit_run_updated(rid, updated)
+            self._runs.pop(rid, None)
+        except asyncio.CancelledError:
+            await self.delta_coalescer.flush_run(rid)
+            await self._finalize_cancelled(active, active.cancel_reason)
+        except Exception as exc:
+            await self.delta_coalescer.flush_run(rid)
+            err_msg = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+            logger.exception("Harness run %s failed: %s", rid, err_msg)
+            now = _utc_now_iso()
+            updated = self.store.update_run(
+                rid,
+                status="failed",
+                goal_verified=False,
+                summary=f"Run failed: {err_msg}",
+                error=err_msg,
+                finished_at=now,
+            )
+            if updated is not None:
+                await self._persist_and_emit_run_updated(rid, updated)
+            self._runs.pop(rid, None)
+
+    async def _finalize_cancelled(self, active: _ActiveRun, reason: str) -> None:
+        rid = active.run_id
+        await self._resolve_all_pending_approvals(active, "deny", reason="user")
+        now = _utc_now_iso()
+        summary_text = f"Run cancelled ({reason})."
+        updated = self.store.update_run(
+            rid,
+            status="cancelled",
+            goal_verified=False,
+            summary=summary_text,
+            error=reason,
+            finished_at=now,
+        )
+        if updated is not None:
+            await self._persist_and_emit_run_updated(rid, updated, extra={"reason": reason})
+        self._runs.pop(rid, None)
+
+    async def steer_run(self, run_id: str, instruction: str) -> dict[str, Any]:
+        """Queue mid-flight steering instruction on an active or awaiting-plan run."""
+        cleaned = instruction.strip()
+        if not cleaned:
+            return {
+                "ok": False,
+                "run_id": run_id,
+                "accepted": False,
+                "message": "Steering instruction must not be empty.",
+            }
+        active = self._runs.get(run_id)
+        if active is None:
+            return {
+                "ok": False,
+                "run_id": run_id,
+                "accepted": False,
+                "message": f"No active Harness run found with run_id '{run_id}'.",
+            }
+        active.queued_steering.append(cleaned)
+        if active.task is not None and not active.task.done():
+            await active.planner.steer(run_id, cleaned)
+        else:
+            active.goal = f"{active.goal}\n[Steering]: {cleaned}"
+        await self._persist_and_emit_item(
+            run_id,
+            HarnessTimelineItem(
+                item_id=f"steer-{new_id()[:8]}",
+                kind="steering",
+                status="completed",
+                title="Steering instruction",
+                text=cleaned,
+            ),
+        )
+        return {
+            "ok": True,
+            "run_id": run_id,
+            "accepted": True,
+            "message": "Steering instruction queued.",
+        }
+
+    async def cancel_run(self, run_id: str, reason: str = "user_cancelled") -> dict[str, Any]:
+        """Cancel an active or awaiting-plan Harness run immediately."""
+        active = self._runs.get(run_id)
+        if active is None:
+            run_raw = self.store.get_run(run_id)
+            if run_raw is None:
+                return {
+                    "ok": False,
+                    "run_id": run_id,
+                    "cancelled": False,
+                    "status": "not_found",
+                    "message": f"No Harness run found with run_id '{run_id}'.",
+                }
+            return {
+                "ok": False,
+                "run_id": run_id,
+                "cancelled": False,
+                "status": str(run_raw["status"]),
+                "message": f"Harness run '{run_id}' is not active (status={run_raw['status']}).",
+            }
+
+        active.cancel_requested = True
+        active.cancel_reason = reason or "user_cancelled"
+        await self._resolve_all_pending_approvals(active, "deny", reason="user")
+        await active.planner.cancel(run_id, reason=active.cancel_reason)
+        if active.task is not None and not active.task.done():
+            active.task.cancel()
+            try:
+                await asyncio.wait_for(asyncio.shield(active.task), timeout=2.0)
+            except TimeoutError:
+                return {
+                    "ok": False,
+                    "run_id": run_id,
+                    "cancelled": False,
+                    "status": "cancelling",
+                    "message": (
+                        f"Cancellation requested for run '{run_id}', "
+                        "but task did not stop within timeout."
+                    ),
+                }
+            except (asyncio.CancelledError, Exception):
+                pass
+        else:
+            await self._finalize_cancelled(active, active.cancel_reason)
+        return {
+            "ok": True,
+            "run_id": run_id,
+            "cancelled": True,
+            "status": "cancelled",
+            "message": f"Run '{run_id}' cancelled ({active.cancel_reason}).",
+        }
+
+    async def set_mode(
+        self,
+        run_id: str,
+        *,
+        interaction_mode: HarnessInteractionMode | None = None,
+        permission_mode: HarnessPermissionMode | None = None,
+        model_route: HarnessModelRoute | None = None,
+    ) -> HarnessRunSummary | None:
+        """Update interaction/permission/route modes, promoting ``plan -> execute`` when paused."""
+        run_raw = self.store.get_run(run_id)
+        if run_raw is None:
+            return None
+
+        updates: dict[str, Any] = {}
+        active = self._runs.get(run_id)
+        promote_to_execute = False
+
+        if interaction_mode is not None:
+            imode = InteractionMode(interaction_mode)
+            updates["interaction_mode"] = imode.value
+            if active is not None:
+                prev_imode = active.interaction_mode
+                active.interaction_mode = imode
+                active.planner.interaction_mode = imode
+                if (
+                    prev_imode is InteractionMode.PLAN
+                    and imode is InteractionMode.EXECUTE
+                    and run_raw["status"] == "awaiting_plan"
+                ):
+                    promote_to_execute = True
+            elif (
+                str(run_raw.get("interaction_mode") or "") == InteractionMode.PLAN.value
+                and imode is InteractionMode.EXECUTE
+                and run_raw["status"] == "awaiting_plan"
+            ):
+                # Reconstruct an in-memory run after restart so awaiting_plan promotes cleanly.
+                eff_pmode = RuntimePermissionMode(
+                    permission_mode or str(run_raw.get("permission_mode") or "supervised")
+                )
+                eff_route: HarnessModelRoute = model_route or run_raw.get("model_route") or "auto"
+                ws_raw = run_raw.get("workspace_path")
+                ws_root = Path(ws_raw).expanduser().resolve() if ws_raw else None
+                provider, provider_route = self._select_provider_for_route(run_id, eff_route)
+                dummy_pipe = HookPipeline()
+                planner = self._make_planner_for_run(
+                    run_id=run_id,
+                    provider=provider,
+                    provider_route=provider_route,
+                    model_route=eff_route,
+                    interaction_mode=imode,
+                    permission_mode=eff_pmode,
+                    workspace_root=ws_root,
+                    max_steps=int(run_raw.get("max_steps") or 12),
+                    hook_pipeline=dummy_pipe,
+                )
+                active = _ActiveRun(
+                    run_id=run_id,
+                    goal=str(run_raw.get("goal") or ""),
+                    max_steps=int(run_raw.get("max_steps") or 12),
+                    interaction_mode=imode,
+                    permission_mode=eff_pmode,
+                    model_route=eff_route,
+                    workspace_root=ws_root,
+                    planner=planner,
+                    provider_route=provider_route,
+                )
+                active.planner.hook_pipeline = self._build_run_hook_pipeline(active)
+                self._runs[run_id] = active
+                updates["provider_route"] = provider_route
+                promote_to_execute = True
+
+        if permission_mode is not None:
+            pmode = RuntimePermissionMode(permission_mode)
+            updates["permission_mode"] = pmode.value
+            if active is not None:
+                active.permission_mode = pmode
+                active.planner.permission_mode = pmode
+
+        if model_route is not None:
+            updates["model_route"] = model_route
+            provider, provider_route = self._select_provider_for_route(run_id, model_route)
+            updates["provider_route"] = provider_route
+            if active is not None:
+                active.model_route = model_route
+                active.provider_route = provider_route
+                active.planner._provider = self._wrap_metered_provider(
+                    run_id,
+                    provider,
+                    provider_route,
+                    model_route=model_route,
+                )
+
+        if promote_to_execute and active is not None:
+            updates["status"] = "running"
+            updates["summary"] = "Promoted from plan to execute."
+
+        updated = self.store.update_run(run_id, **updates)
+        if updated is None:
+            return None
+        await self._persist_and_emit_run_updated(
+            run_id,
+            updated,
+            extra={
+                "mode_changed": True,
+                "promoted_to_execute": promote_to_execute,
+            },
+        )
+        latest = self.store.get_run(run_id) or updated
+
+        if promote_to_execute and active is not None and not active.cancel_requested:
+            provider, provider_route = self._select_provider_for_route(run_id, active.model_route)
+            active.provider_route = provider_route
+            active.planner = self._make_planner_for_run(
+                run_id=run_id,
+                provider=provider,
+                provider_route=provider_route,
+                model_route=active.model_route,
+                interaction_mode=active.interaction_mode,
+                permission_mode=active.permission_mode,
+                workspace_root=active.workspace_root,
+                max_steps=active.max_steps,
+                hook_pipeline=self._build_run_hook_pipeline(active),
+            )
+            active.steps_taken = max(active.steps_taken, int(run_raw.get("steps_taken") or 0))
+            active.cancel_requested = False
+            active.task = asyncio.create_task(
+                self._execute_run(active),
+                name=f"harness-run-exec-{run_id[:8]}",
+            )
+
+        return _dict_to_run_summary(latest)
+
+    # ------------------------------------------------------------------ approvals
+
+    async def request_approval(
+        self,
+        run_id: str,
+        *,
+        tool: str,
+        arguments: dict[str, Any],
+        risk_level: RiskTier,
+        timeout_seconds: float | None = None,
+        reason: str = "",
+        effective_effect: ToolEffect = "os_mutate",
+        inside_workspace: bool | None = None,
+    ) -> ApprovalDecision:
+        """Pause *run_id* on a run-scoped approval future until resolved or timed out."""
+        active = self._runs.get(run_id)
+        if active is None:
+            return "deny"
+        loop = asyncio.get_running_loop()
+        approval_id = new_id()
+        item_id = f"approval-{approval_id[:8]}"
+        timeout = self._approval_timeout if timeout_seconds is None else max(0.05, timeout_seconds)
+        args_dict = _sanitize_audit_arguments(tool, arguments)
+        fut: asyncio.Future[ApprovalDecision] = loop.create_future()
+        pending = _PendingApproval(
+            approval_id=approval_id,
+            item_id=item_id,
+            tool=tool,
+            arguments=args_dict,
+            risk_level=risk_level,
+            timeout_seconds=timeout,
+            reason=reason,
+            future=fut,
+            effective_effect=effective_effect,
+            inside_workspace=inside_workspace,
+        )
+        active.pending_approvals[approval_id] = pending
+
+        item = HarnessTimelineItem(
+            item_id=item_id,
+            kind="approval",
+            status="pending",
+            title=f"Approval required: {tool}",
+            text=reason,
+            tool=tool,
+            arguments=args_dict,
+            approval_id=approval_id,
+            risk_level=risk_level,
+        )
+        await self._persist_and_emit_item(run_id, item)
+        updated_run = self.store.update_run(run_id, status="awaiting_approval")
+        if updated_run is not None:
+            await self._persist_and_emit_run_updated(run_id, updated_run)
+        app_req_data = HarnessApprovalRequestedData(
+            run_id=run_id,
+            seq=0,
+            approval_id=approval_id,
+            item_id=item_id,
+            tool=tool,
+            arguments=args_dict,
+            risk_level=risk_level,
+            timeout_seconds=timeout,
+            reason=reason,
+        )
+        req_ev = self.store.append_event(
+            run_id,
+            "approval_requested",
+            app_req_data.model_dump(mode="json"),
+            item_id=item_id,
+        )
+        await self._emit(
+            HarnessApprovalRequestedEvent(
+                data=app_req_data.model_copy(update={"seq": int(req_ev["seq"])})
+            )
+        )
+
+        decision: ApprovalDecision = "deny"
+        try:
+            decision = await asyncio.wait_for(asyncio.shield(fut), timeout=timeout)
+        except TimeoutError:
+            if pending.resolving or fut.done():
+                decision = fut.result() if fut.done() else "deny"
+            else:
+                pending.resolving = True
+                decision = "deny"
+                await self._emit_approval_resolved(
+                    active,
+                    pending,
+                    decision="deny",
+                    scope="once",
+                    reason="timeout",
+                )
+                if not fut.done():
+                    fut.set_result("deny")
+        finally:
+            active.pending_approvals.pop(approval_id, None)
+            if not active.cancel_requested and not active.pending_approvals:
+                restored = self.store.update_run(run_id, status="running")
+                if restored is not None:
+                    await self._persist_and_emit_run_updated(run_id, restored)
+        return decision
+
+    async def _emit_approval_resolved(
+        self,
+        active: _ActiveRun,
+        pending: _PendingApproval,
+        *,
+        decision: ApprovalDecision,
+        scope: HarnessApprovalScope,
+        reason: ApprovalReason,
+    ) -> None:
+        item = HarnessTimelineItem(
+            item_id=pending.item_id,
+            kind="approval",
+            status="approved" if decision == "allow" else "denied",
+            title=f"Approval {decision}: {pending.tool}",
+            text=f"Resolved ({reason}, scope={scope}).",
+            tool=pending.tool,
+            arguments=pending.arguments,
+            approval_id=pending.approval_id,
+            risk_level=pending.risk_level,
+            decision=decision,
+            scope=scope,
+        )
+        await self._persist_and_emit_item(active.run_id, item)
+        res_data = HarnessApprovalResolvedData(
+            run_id=active.run_id,
+            seq=0,
+            approval_id=pending.approval_id,
+            item_id=pending.item_id,
+            decision=decision,
+            scope=scope,
+            reason=reason,
+        )
+        res_ev = self.store.append_event(
+            active.run_id,
+            "approval_resolved",
+            res_data.model_dump(mode="json"),
+            item_id=pending.item_id,
+        )
+        await self._emit(
+            HarnessApprovalResolvedEvent(
+                data=res_data.model_copy(update={"seq": int(res_ev["seq"])})
+            )
+        )
+
+    async def _resolve_all_pending_approvals(
+        self,
+        active: _ActiveRun,
+        decision: ApprovalDecision,
+        *,
+        reason: ApprovalReason,
+    ) -> None:
+        pendings = list(active.pending_approvals.values())
+        active.pending_approvals.clear()
+        for pending in pendings:
+            if pending.resolving or pending.future.done():
+                continue
+            pending.resolving = True
+            await self._emit_approval_resolved(
+                active,
+                pending,
+                decision=decision,
+                scope="once",
+                reason=reason,
+            )
+            if not pending.future.done():
+                pending.future.set_result(decision)
+
+    async def resolve_approval(
+        self,
+        run_id: str,
+        approval_id: str,
+        decision: ApprovalDecision,
+        *,
+        scope: HarnessApprovalScope = "once",
+    ) -> dict[str, Any]:
+        """Resolve a pending per-run approval future with strict causal event ordering."""
+        active = self._runs.get(run_id)
+        if active is None:
+            return {
+                "ok": False,
+                "run_id": run_id,
+                "approval_id": approval_id,
+                "decision": decision,
+                "scope": scope,
+                "resolved": False,
+                "error": f"No active Harness run found with run_id '{run_id}'.",
+            }
+        pending = active.pending_approvals.get(approval_id)
+        if pending is None or pending.resolving or pending.future.done():
+            return {
+                "ok": False,
+                "run_id": run_id,
+                "approval_id": approval_id,
+                "decision": decision,
+                "scope": scope,
+                "resolved": False,
+                "error": f"Unknown or already resolved approval '{approval_id}'.",
+            }
+        pending.resolving = True
+        effective_scope: HarnessApprovalScope = "once"
+        if (
+            decision == "allow"
+            and scope == "session_workspace"
+            and pending.effective_effect == "workspace_write"
+            and pending.inside_workspace is True
+        ):
+            active.approved_workspace_tools.add(pending.tool)
+            effective_scope = "session_workspace"
+        # Emit approval_resolved BEFORE waking the waiting task so downstream tool
+        # items and terminal run_updated events never overtake approval_resolved.
+        await self._emit_approval_resolved(
+            active,
+            pending,
+            decision=decision,
+            scope=effective_scope,
+            reason="user",
+        )
+        if not pending.future.done():
+            pending.future.set_result(decision)
+        return {
+            "ok": True,
+            "run_id": run_id,
+            "approval_id": approval_id,
+            "decision": decision,
+            "scope": effective_scope,
+            "resolved": True,
+        }
+
+    # ------------------------------------------------------------------ shutdown
+
+    async def close(self) -> None:
+        """Cancel active runs, preserve paused ``awaiting_plan`` runs, flush, and checkpoint."""
+        for rid, active in list(self._runs.items()):
+            run_row = self.store.get_run(rid)
+            is_paused_plan = (
+                run_row is not None
+                and str(run_row.get("status") or "") == "awaiting_plan"
+                and (active.task is None or active.task.done())
+            )
+            if is_paused_plan:
+                self._runs.pop(rid, None)
+                continue
+            with contextlib.suppress(Exception):
+                await self.cancel_run(rid, reason="daemon_shutdown")
+        with contextlib.suppress(Exception):
+            await self.delta_coalescer.close()
+        self.output_hub.clear_all()
+        await asyncio.to_thread(self.store.close)

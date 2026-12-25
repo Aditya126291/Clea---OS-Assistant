@@ -1080,6 +1080,7 @@ class TaskPlanner:
         interaction_mode: InteractionMode = InteractionMode.EXECUTE,
         permission_mode: RuntimePermissionMode = RuntimePermissionMode.AUTO_SAFE,
         workspace_root: Path | None = None,
+        confirm_callback: Callable[[ToolDefinition, dict[str, Any]], bool] | None = None,
     ) -> None:
         self._registry = registry
         self._mcp_host = mcp_host
@@ -1089,6 +1090,7 @@ class TaskPlanner:
         self._on_progress = on_progress
         self._on_cancel_inflight = on_cancel_inflight
         self._audit = audit_logger
+        self._confirm_callback = confirm_callback
         self._default_max_steps = max(1, min(20, int(max_steps)))
         self._max_mcp_tools = max(1, min(DEFAULT_MAX_MCP_TOOLS, int(max_mcp_tools)))
         self._max_consecutive_noops = max(1, int(max_consecutive_noops))
@@ -2364,6 +2366,8 @@ class TaskPlanner:
         try:
 
             def _confirm_with_policy(defn: ToolDefinition, args: dict[str, Any]) -> bool:
+                if self._confirm_callback is not None:
+                    return bool(self._confirm_callback(defn, args))
                 decision = self.policy_engine.evaluate(
                     defn,
                     args,
