@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import concurrent.futures
+import sys
+from typing import Any
 from unittest.mock import patch
 
 import numpy as np
@@ -10,12 +12,18 @@ import pytest
 import sounddevice as sd
 
 from clea.surfaces.voice.audio import (
+    _WIN_CAPABILITY_MIC_NONPACKAGED_SUBKEY,
+    _WIN_CAPABILITY_MIC_SUBKEY,
+    _WIN_POLICY_APP_PRIVACY_SUBKEY,
     AmbiguousAudioDeviceError,
     AudioChunkBuffer,
     AudioDeviceNotFoundError,
     AudioManager,
+    MicrophoneAccessDeniedError,
     compute_audio_rms,
+    is_microphone_access_allowed,
     list_audio_devices,
+    list_candidate_audio_devices,
     negotiate_input_sample_rate,
     refresh_audio_devices,
     resample_to_16k_mono,
@@ -127,9 +135,63 @@ def test_audio_manager_output_callback_zero_fills() -> None:
     assert not manager.is_speaking
 
 
-def test_audio_manager_start_and_stop_lifecycle_no_deadlock() -> None:
+def test_audio_manager_start_and_stop_lifecycle_no_deadlock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Verify start() and stop() complete cleanly without deadlocking on lock or stream closing."""
-    manager = AudioManager()
+    fake_hostapis = (
+        {"name": "Windows WASAPI", "default_input_device": 0, "default_output_device": 1},
+    )
+    fake_devices = [
+        {
+            "name": "Microphone Array (Realtek(R) Audio)",
+            "hostapi": 0,
+            "max_input_channels": 2,
+            "max_output_channels": 0,
+            "default_samplerate": 48000.0,
+        },
+        {
+            "name": "Speakers (Realtek(R) Audio)",
+            "hostapi": 0,
+            "max_input_channels": 0,
+            "max_output_channels": 2,
+            "default_samplerate": 48000.0,
+        },
+    ]
+
+    class _FakeStream:
+        def __init__(self, **kwargs: Any) -> None:
+            self.callback = kwargs.get("callback")
+            self.active = False
+            self.stopped = True
+
+        def start(self) -> None:
+            self.active = True
+            self.stopped = False
+
+        def stop(self) -> None:
+            # Invoke output callback synchronously during stop() to prove _lock is not held
+            if self.callback is not None:
+                out = np.empty((64, 1), dtype=np.int16)
+                if getattr(self.callback, "__name__", "") == "_output_stream_callback":
+                    self.callback(out, 64, None, 0)
+            self.active = False
+            self.stopped = True
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(sd, "query_devices", lambda: fake_devices)
+    monkeypatch.setattr(sd, "query_hostapis", lambda: fake_hostapis)
+    monkeypatch.setattr(sd, "check_input_settings", lambda **_kw: None)
+    monkeypatch.setattr(sd, "InputStream", _FakeStream)
+    monkeypatch.setattr(sd, "OutputStream", _FakeStream)
+    monkeypatch.setattr(
+        "clea.surfaces.voice.audio.get_os_default_audio_endpoint_ids",
+        lambda: ("cap-1", "ren-1"),
+    )
+
+    manager = AudioManager(lazy_output=False)
     manager.start()
     assert manager._running is True
     manager.stop()
@@ -688,3 +750,418 @@ def test_audio_manager_stop_output_atomic_with_concurrent_output_callback_and_pl
     assert manager.is_speaking is False
     assert manager._output_queue.empty()
     assert len(manager._current_output_bytes) == 0
+
+
+def test_is_microphone_access_allowed_checks_windows_consent_and_policy_keys() -> None:
+    """Verify Windows mic privacy checks system, user, NonPackaged, and Group Policy keys."""
+    if sys.platform == "win32":
+        import winreg
+
+        hklm = winreg.HKEY_LOCAL_MACHINE
+        hkcu = winreg.HKEY_CURRENT_USER
+    else:
+        hklm = 0x80000002
+        hkcu = 0x80000001
+
+    def _make_reader(values: dict[tuple[int, str, str], Any]) -> Any:
+        def _reader(root: int, subkey: str, value_name: str) -> Any | None:
+            return values.get((root, subkey, value_name))
+
+        return _reader
+
+    # 1. Missing keys fail open
+    assert is_microphone_access_allowed(_read_reg=_make_reader({})) == (True, "allowed")
+
+    # 2. All Allow -> allowed
+    all_allow = {
+        (hklm, _WIN_CAPABILITY_MIC_SUBKEY, "Value"): "Allow",
+        (hkcu, _WIN_CAPABILITY_MIC_SUBKEY, "Value"): "Allow",
+        (hkcu, _WIN_CAPABILITY_MIC_NONPACKAGED_SUBKEY, "Value"): "Allow",
+        (hklm, _WIN_POLICY_APP_PRIVACY_SUBKEY, "LetAppsAccessMicrophone"): 1,
+    }
+    assert is_microphone_access_allowed(_read_reg=_make_reader(all_allow)) == (True, "allowed")
+
+    # 3. System-wide HKLM Deny (e.g. Windows Settings "Microphone access" OFF)
+    sys_deny = dict(all_allow)
+    sys_deny[(hklm, _WIN_CAPABILITY_MIC_SUBKEY, "Value")] = "Deny"
+    assert is_microphone_access_allowed(_read_reg=_make_reader(sys_deny)) == (
+        False,
+        "windows_system_microphone_denied",
+    )
+
+    # 4. System NonPackaged Deny
+    sys_np_deny = dict(all_allow)
+    sys_np_deny[(hklm, _WIN_CAPABILITY_MIC_NONPACKAGED_SUBKEY, "Value")] = "deny"
+    assert is_microphone_access_allowed(_read_reg=_make_reader(sys_np_deny)) == (
+        False,
+        "windows_system_desktop_microphone_denied",
+    )
+
+    # 5. Per-user HKCU Deny
+    user_deny = dict(all_allow)
+    user_deny[(hkcu, _WIN_CAPABILITY_MIC_SUBKEY, "Value")] = "Deny"
+    assert is_microphone_access_allowed(_read_reg=_make_reader(user_deny)) == (
+        False,
+        "windows_user_microphone_denied",
+    )
+
+    # 6. Desktop apps NonPackaged Deny
+    desktop_deny = dict(all_allow)
+    desktop_deny[(hkcu, _WIN_CAPABILITY_MIC_NONPACKAGED_SUBKEY, "Value")] = "Deny"
+    assert is_microphone_access_allowed(_read_reg=_make_reader(desktop_deny)) == (
+        False,
+        "windows_desktop_apps_microphone_denied",
+    )
+
+    # 7. Group Policy Force Deny (2) on HKLM and HKCU
+    policy_deny = dict(all_allow)
+    policy_deny[(hklm, _WIN_POLICY_APP_PRIVACY_SUBKEY, "LetAppsAccessMicrophone")] = 2
+    assert is_microphone_access_allowed(_read_reg=_make_reader(policy_deny)) == (
+        False,
+        "windows_policy_microphone_denied",
+    )
+
+    user_policy_deny = dict(all_allow)
+    user_policy_deny[(hkcu, _WIN_POLICY_APP_PRIVACY_SUBKEY, "LetAppsAccessMicrophone")] = 2
+    assert is_microphone_access_allowed(_read_reg=_make_reader(user_policy_deny)) == (
+        False,
+        "windows_user_policy_microphone_denied",
+    )
+
+    # 8. Boolean True (subclass of int) is never misread as policy deny
+    bool_policy = dict(all_allow)
+    bool_policy[(hklm, _WIN_POLICY_APP_PRIVACY_SUBKEY, "LetAppsAccessMicrophone")] = True
+    assert is_microphone_access_allowed(_read_reg=_make_reader(bool_policy)) == (True, "allowed")
+
+
+def test_list_candidate_audio_devices_never_falls_back_to_wdm_ks_or_non_default_bluetooth_hfp(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Default Realtek mic must never fall back to Windows WDM-KS or Bluetooth Hands-Free."""
+    fake_hostapis = (
+        {"name": "MME", "default_input_device": 1, "default_output_device": 4},
+        {"name": "Windows DirectSound", "default_input_device": 6, "default_output_device": 9},
+        {"name": "Windows WASAPI", "default_input_device": 14, "default_output_device": 13},
+        {"name": "Windows WDM-KS", "default_input_device": 20, "default_output_device": 23},
+    )
+    fake_devices = [
+        {
+            "index": 0,
+            "name": "Microsoft Sound Mapper - Input",
+            "hostapi": 0,
+            "hostapi_name": "MME",
+            "max_input_channels": 2,
+            "max_output_channels": 0,
+            "default_samplerate": 44100.0,
+        },
+        {
+            "index": 1,
+            "name": "Microphone Array (Realtek(R) Au",
+            "hostapi": 0,
+            "hostapi_name": "MME",
+            "max_input_channels": 2,
+            "max_output_channels": 0,
+            "default_samplerate": 44100.0,
+        },
+        {
+            "index": 2,
+            "name": "Headset (Earphone)",
+            "hostapi": 0,
+            "hostapi_name": "MME",
+            "max_input_channels": 1,
+            "max_output_channels": 0,
+            "default_samplerate": 44100.0,
+        },
+        {
+            "index": 6,
+            "name": "Primary Sound Capture Driver",
+            "hostapi": 1,
+            "hostapi_name": "Windows DirectSound",
+            "max_input_channels": 2,
+            "max_output_channels": 0,
+            "default_samplerate": 44100.0,
+        },
+        {
+            "index": 7,
+            "name": "Microphone Array (Realtek(R) Audio)",
+            "hostapi": 1,
+            "hostapi_name": "Windows DirectSound",
+            "max_input_channels": 2,
+            "max_output_channels": 0,
+            "default_samplerate": 44100.0,
+        },
+        {
+            "index": 8,
+            "name": "Headset (Earphone)",
+            "hostapi": 1,
+            "hostapi_name": "Windows DirectSound",
+            "max_input_channels": 1,
+            "max_output_channels": 0,
+            "default_samplerate": 44100.0,
+        },
+        {
+            "index": 13,
+            "name": "Headphones (Earphone)",
+            "hostapi": 2,
+            "hostapi_name": "Windows WASAPI",
+            "max_input_channels": 0,
+            "max_output_channels": 2,
+            "default_samplerate": 48000.0,
+        },
+        {
+            "index": 14,
+            "name": "Microphone Array (Realtek(R) Audio)",
+            "hostapi": 2,
+            "hostapi_name": "Windows WASAPI",
+            "max_input_channels": 2,
+            "max_output_channels": 0,
+            "default_samplerate": 48000.0,
+        },
+        {
+            "index": 15,
+            "name": "Headset (Earphone)",
+            "hostapi": 2,
+            "hostapi_name": "Windows WASAPI",
+            "max_input_channels": 1,
+            "max_output_channels": 0,
+            "default_samplerate": 16000.0,
+        },
+        {
+            "index": 16,
+            "name": "Microphone (Realtek HD Audio Mic input)",
+            "hostapi": 3,
+            "hostapi_name": "Windows WDM-KS",
+            "max_input_channels": 2,
+            "max_output_channels": 0,
+            "default_samplerate": 44100.0,
+        },
+        {
+            "index": 20,
+            "name": "Microphone Array (Realtek HD Audio Mic Array input)",
+            "hostapi": 3,
+            "hostapi_name": "Windows WDM-KS",
+            "max_input_channels": 2,
+            "max_output_channels": 0,
+            "default_samplerate": 44100.0,
+        },
+        {
+            "index": 26,
+            "name": (
+                "Headset (@System32\\drivers\\bthhfenum.sys,#2;%1 Hands-Free%0\r\n;(Earphone))"
+            ),
+            "hostapi": 3,
+            "hostapi_name": "Windows WDM-KS",
+            "max_input_channels": 1,
+            "max_output_channels": 0,
+            "default_samplerate": 16000.0,
+        },
+    ]
+
+    monkeypatch.setattr("clea.surfaces.voice.audio.list_audio_devices", lambda: fake_devices)
+    monkeypatch.setattr(sd, "query_hostapis", lambda: fake_hostapis)
+    monkeypatch.setattr(sd.default, "device", [1, 13])
+
+    # 1. Default Realtek mic excludes ALL WDM-KS devices and ALL non-default Bluetooth HFP devices
+    candidates = list_candidate_audio_devices(None, kind="input", preferred_hostapi="WASAPI")
+    indices = [d["index"] for d in candidates]
+    assert indices[:3] == [14, 7, 1]
+    assert 26 not in indices
+    assert 20 not in indices
+    assert 16 not in indices
+    assert 15 not in indices
+    assert 8 not in indices
+    assert 2 not in indices
+    assert all("wdm-ks" not in d["hostapi_name"].lower() for d in candidates)
+
+    # 2. Explicit string query "Earphone" resolves to WASAPI #15 and excludes WDM-KS #26
+    resolved_bt = resolve_audio_device("Earphone", kind="input", preferred_hostapi="WASAPI")
+    assert resolved_bt["index"] == 15
+    bt_candidates = list_candidate_audio_devices(
+        "Earphone", kind="input", preferred_hostapi="WASAPI"
+    )
+    assert [d["index"] for d in bt_candidates] == [15, 8, 2]
+
+    # 3. Explicit integer index still honors exact index when user pins it directly
+    assert resolve_audio_device(26, kind="input")["index"] == 26
+    assert [d["index"] for d in list_candidate_audio_devices(26, kind="input")] == [26]
+
+    # 4. If only WDM-KS devices exist, default resolution fails instead of bypassing audio engine
+    wdm_only = [d for d in fake_devices if d["hostapi_name"] == "Windows WDM-KS"]
+    monkeypatch.setattr("clea.surfaces.voice.audio.list_audio_devices", lambda: wdm_only)
+    with pytest.raises(AudioDeviceNotFoundError, match="non-WDM-KS"):
+        resolve_audio_device(None, kind="input", preferred_hostapi="WASAPI")
+
+
+def test_list_candidate_audio_devices_keeps_primary_bt_headset_but_blocks_other_bt_headset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When user sets Headset A as OS default, allow A (non-WDM-KS) but never fall back to B."""
+    fake_hostapis = (
+        {"name": "Windows WASAPI", "default_input_device": 1, "default_output_device": 5},
+        {"name": "Windows DirectSound", "default_input_device": 2, "default_output_device": 5},
+        {"name": "Windows WDM-KS", "default_input_device": 4, "default_output_device": 5},
+    )
+    fake_devices = [
+        {
+            "index": 1,
+            "name": "Headset (Earphone A)",
+            "hostapi": 0,
+            "hostapi_name": "Windows WASAPI",
+            "max_input_channels": 1,
+            "max_output_channels": 0,
+            "default_samplerate": 16000.0,
+        },
+        {
+            "index": 2,
+            "name": "Headset (Earphone A)",
+            "hostapi": 1,
+            "hostapi_name": "Windows DirectSound",
+            "max_input_channels": 1,
+            "max_output_channels": 0,
+            "default_samplerate": 44100.0,
+        },
+        {
+            "index": 3,
+            "name": "Headset (AirPods B)",
+            "hostapi": 0,
+            "hostapi_name": "Windows WASAPI",
+            "max_input_channels": 1,
+            "max_output_channels": 0,
+            "default_samplerate": 16000.0,
+        },
+        {
+            "index": 4,
+            "name": "Headset (@System32\\drivers\\bthhfenum.sys,#2;%1 Hands-Free%0;(Earphone A))",
+            "hostapi": 2,
+            "hostapi_name": "Windows WDM-KS",
+            "max_input_channels": 1,
+            "max_output_channels": 0,
+            "default_samplerate": 16000.0,
+        },
+        {
+            "index": 6,
+            "name": "Microphone Array (Realtek(R) Audio)",
+            "hostapi": 0,
+            "hostapi_name": "Windows WASAPI",
+            "max_input_channels": 2,
+            "max_output_channels": 0,
+            "default_samplerate": 48000.0,
+        },
+    ]
+
+    monkeypatch.setattr("clea.surfaces.voice.audio.list_audio_devices", lambda: fake_devices)
+    monkeypatch.setattr(sd, "query_hostapis", lambda: fake_hostapis)
+    monkeypatch.setattr(sd.default, "device", [1, 5])
+
+    candidates = list_candidate_audio_devices(None, kind="input", preferred_hostapi="WASAPI")
+    indices = [d["index"] for d in candidates]
+    assert indices == [1, 2, 6]
+
+
+def test_audio_manager_blocks_stream_open_and_restart_when_mic_privacy_denied(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When OS mic privacy denies access, AudioManager never opens streams or retries PortAudio."""
+    stream_calls = 0
+    refresh_calls = 0
+
+    def _fail_if_called(*_a: Any, **_kw: Any) -> Any:
+        nonlocal stream_calls
+        stream_calls += 1
+        raise AssertionError("PortAudio InputStream must never be opened when mic is denied")
+
+    def _count_refresh() -> None:
+        nonlocal refresh_calls
+        refresh_calls += 1
+
+    monkeypatch.setattr(
+        "clea.surfaces.voice.audio.is_microphone_access_allowed",
+        lambda: (False, "windows_system_microphone_denied"),
+    )
+    monkeypatch.setattr(sd, "InputStream", _fail_if_called)
+    monkeypatch.setattr("clea.surfaces.voice.audio.refresh_audio_devices", _count_refresh)
+
+    mgr = AudioManager(chunk_size=1280)
+    with pytest.raises(MicrophoneAccessDeniedError, match="windows_system_microphone_denied"):
+        mgr.start(max_attempts=4, retry_delay=0.0)
+
+    assert stream_calls == 0
+    assert refresh_calls == 0
+    assert mgr._running is False
+
+    # Health check reports mic denial, and restart_streams skips without touching PortAudio
+    assert mgr.is_input_stream_healthy() == (
+        False,
+        "microphone_access_denied:windows_system_microphone_denied",
+    )
+    assert mgr.restart_streams(max_attempts=2, retry_delay=0.0) is False
+    assert stream_calls == 0
+    assert refresh_calls == 0
+
+
+def test_resolve_and_output_candidates_avoid_bluetooth_hfp_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When OS default is absent or A2DP output fails, never fall back onto Bluetooth HFP."""
+    fake_hostapis = (
+        {"name": "Windows WASAPI", "default_input_device": -1, "default_output_device": 1},
+    )
+    fake_devices = [
+        {
+            "index": 0,
+            "name": "Headset (Earphone)",
+            "hostapi": 0,
+            "hostapi_name": "Windows WASAPI",
+            "max_input_channels": 1,
+            "max_output_channels": 0,
+            "default_samplerate": 16000.0,
+        },
+        {
+            "index": 1,
+            "name": "Headphones (Earphone)",
+            "hostapi": 0,
+            "hostapi_name": "Windows WASAPI",
+            "max_input_channels": 0,
+            "max_output_channels": 2,
+            "default_samplerate": 48000.0,
+        },
+        {
+            "index": 2,
+            "name": "Headset (Earphone Hands-Free AG Audio)",
+            "hostapi": 0,
+            "hostapi_name": "Windows WASAPI",
+            "max_input_channels": 0,
+            "max_output_channels": 1,
+            "default_samplerate": 16000.0,
+        },
+        {
+            "index": 3,
+            "name": "Speakers (Realtek(R) Audio)",
+            "hostapi": 0,
+            "hostapi_name": "Windows WASAPI",
+            "max_input_channels": 0,
+            "max_output_channels": 2,
+            "default_samplerate": 48000.0,
+        },
+        {
+            "index": 4,
+            "name": "Microphone Array (Realtek(R) Audio)",
+            "hostapi": 0,
+            "hostapi_name": "Windows WASAPI",
+            "max_input_channels": 2,
+            "max_output_channels": 0,
+            "default_samplerate": 48000.0,
+        },
+    ]
+
+    monkeypatch.setattr("clea.surfaces.voice.audio.list_audio_devices", lambda: fake_devices)
+    monkeypatch.setattr(sd, "query_hostapis", lambda: fake_hostapis)
+    monkeypatch.setattr(sd.default, "device", [-1, 1])
+
+    # 1. With no OS default input (-1), resolve_audio_device prefers Realtek #4 over Headset #0
+    resolved_in = resolve_audio_device(None, kind="input", preferred_hostapi="WASAPI")
+    assert resolved_in["index"] == 4
+
+    # 2. Output fallback from A2DP Headphones #1 includes Speakers #3 but excludes HFP #2
+    out_candidates = list_candidate_audio_devices(None, kind="output", preferred_hostapi="WASAPI")
+    assert [d["index"] for d in out_candidates] == [1, 3]

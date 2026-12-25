@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -1684,3 +1685,617 @@ async def test_voice_runner_wake_word_sends_voice_state_and_start_call_to_daemon
     finally:
         runner._daemon_ws = None
         await runner.stop()
+
+
+@pytest.mark.asyncio
+async def test_voice_runner_pauses_cleanly_on_startup_mic_denied_and_recovers_when_allowed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """VoiceRunner starts paused while OS mic is denied and auto-resumes once re-enabled."""
+    import sounddevice as sd
+
+    from clea.surfaces.voice.audio import AudioManager
+
+    mic_state = [(False, "windows_system_microphone_denied")]
+    opened_devices: list[int] = []
+
+    fake_hostapis = (
+        {"name": "Windows WASAPI", "default_input_device": 14, "default_output_device": 13},
+        {"name": "Windows WDM-KS", "default_input_device": 26, "default_output_device": 13},
+    )
+    fake_devices = [
+        {
+            "index": 13,
+            "name": "Headphones (Earphone)",
+            "hostapi": 0,
+            "hostapi_name": "Windows WASAPI",
+            "max_input_channels": 0,
+            "max_output_channels": 2,
+            "default_samplerate": 48000.0,
+        },
+        {
+            "index": 14,
+            "name": "Microphone Array (Realtek(R) Audio)",
+            "hostapi": 0,
+            "hostapi_name": "Windows WASAPI",
+            "max_input_channels": 2,
+            "max_output_channels": 0,
+            "default_samplerate": 48000.0,
+        },
+        {
+            "index": 15,
+            "name": "Headset (Earphone)",
+            "hostapi": 0,
+            "hostapi_name": "Windows WASAPI",
+            "max_input_channels": 1,
+            "max_output_channels": 0,
+            "default_samplerate": 16000.0,
+        },
+        {
+            "index": 26,
+            "name": "Headset (@System32\\drivers\\bthhfenum.sys,#2;%1 Hands-Free%0;(Earphone))",
+            "hostapi": 1,
+            "hostapi_name": "Windows WDM-KS",
+            "max_input_channels": 1,
+            "max_output_channels": 0,
+            "default_samplerate": 16000.0,
+        },
+    ]
+
+    class _FakeStream:
+        def __init__(self, **kwargs: Any) -> None:
+            self.device = int(kwargs["device"])
+            self.active = False
+            self.stopped = True
+
+        def start(self) -> None:
+            opened_devices.append(self.device)
+            self.active = True
+            self.stopped = False
+
+        def stop(self) -> None:
+            self.active = False
+            self.stopped = True
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(
+        "clea.surfaces.voice.audio.is_microphone_access_allowed",
+        lambda: mic_state[0],
+    )
+    monkeypatch.setattr("clea.surfaces.voice.audio.list_audio_devices", lambda: fake_devices)
+    monkeypatch.setattr(sd, "query_hostapis", lambda: fake_hostapis)
+    monkeypatch.setattr(sd, "check_input_settings", lambda **_kw: None)
+    monkeypatch.setattr(sd, "InputStream", _FakeStream)
+    monkeypatch.setattr(sd, "OutputStream", _FakeStream)
+    monkeypatch.setattr(
+        "clea.surfaces.voice.audio.get_os_default_audio_endpoint_ids",
+        lambda: ("cap-realtek", "ren-earphone"),
+    )
+    monkeypatch.setattr("clea.surfaces.voice.audio.refresh_audio_devices", lambda: None)
+    monkeypatch.setattr("clea.surfaces.voice.runner.refresh_audio_devices", lambda: None)
+
+    backend = FakeLiveBackend()
+    wake_word = MagicMock()
+    wake_word.process_audio.return_value = (False, 0.0, None)
+    wake_word.reset = MagicMock()
+
+    mgr = AudioManager(chunk_size=1280)
+    mgr._wasapi_retry_delay = 0.0
+    events: list[Any] = []
+
+    runner = VoiceRunner(
+        config=VoiceConfig(silence_timeout_seconds=60.0),
+        data_dir=tmp_path,
+        backend_factory=lambda: backend,
+        audio_manager=mgr,
+        wake_word_detector=wake_word,
+        enable_hotkey=False,
+        on_event=events.append,
+    )
+    runner._audio_health_poll_interval = 0.05
+    runner._input_warmup_timeout = 0.0
+
+    await runner.start()
+    try:
+        # 1. Started cleanly in paused state with zero PortAudio streams opened
+        assert runner.is_mic_access_paused is True
+        assert runner.call_state == "idle"
+        assert mgr._running is False
+        assert opened_devices == []
+
+        # 2. Attempting a call while denied fails cleanly without opening backend or mic
+        await runner.start_call(trigger="hotkey")
+        assert backend.connected_config is None
+        assert runner.call_state == "idle"
+        assert runner.is_mic_access_paused is True
+        assert opened_devices == []
+        assert any(
+            isinstance(e, VoiceStateEvent)
+            and e.data.state == "error"
+            and e.data.error
+            and "microphone access" in e.data.error.lower()
+            for e in events
+        )
+
+        # 3. User re-enables Windows microphone access -> watchdog auto-resumes cleanly
+        mic_state[0] = (True, "allowed")
+        for _ in range(60):
+            if not runner.is_mic_access_paused and mgr._running:
+                break
+            await asyncio.sleep(0.03)
+
+        assert runner.is_mic_access_paused is False
+        assert mgr._running is True
+        assert mgr.resolved_input_device is not None
+        assert mgr.resolved_input_device["index"] == 14
+        assert opened_devices == [14]
+        assert 15 not in opened_devices
+        assert 26 not in opened_devices
+        assert wake_word.reset.call_count >= 1
+        assert runner.voice_state == "idle"
+    finally:
+        await runner.stop()
+
+
+@pytest.mark.asyncio
+async def test_voice_runner_pauses_and_resumes_on_runtime_mic_privacy_toggle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Revoking OS mic access mid-run ends calls, releases mic, and resumes when re-enabled."""
+    import sounddevice as sd
+
+    from clea.surfaces.voice.audio import AudioManager
+
+    mic_state = [(True, "allowed")]
+    opened_devices: list[int] = []
+
+    fake_hostapis = (
+        {"name": "Windows WASAPI", "default_input_device": 14, "default_output_device": 13},
+    )
+    fake_devices = [
+        {
+            "index": 13,
+            "name": "Headphones (Earphone)",
+            "hostapi": 0,
+            "hostapi_name": "Windows WASAPI",
+            "max_input_channels": 0,
+            "max_output_channels": 2,
+            "default_samplerate": 48000.0,
+        },
+        {
+            "index": 14,
+            "name": "Microphone Array (Realtek(R) Audio)",
+            "hostapi": 0,
+            "hostapi_name": "Windows WASAPI",
+            "max_input_channels": 2,
+            "max_output_channels": 0,
+            "default_samplerate": 48000.0,
+        },
+    ]
+
+    class _FakeStream:
+        def __init__(self, **kwargs: Any) -> None:
+            self.device = int(kwargs["device"])
+            self.active = False
+            self.stopped = True
+
+        def start(self) -> None:
+            opened_devices.append(self.device)
+            self.active = True
+            self.stopped = False
+
+        def stop(self) -> None:
+            self.active = False
+            self.stopped = True
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(
+        "clea.surfaces.voice.audio.is_microphone_access_allowed",
+        lambda: mic_state[0],
+    )
+    monkeypatch.setattr("clea.surfaces.voice.audio.list_audio_devices", lambda: fake_devices)
+    monkeypatch.setattr(sd, "query_hostapis", lambda: fake_hostapis)
+    monkeypatch.setattr(sd, "check_input_settings", lambda **_kw: None)
+    monkeypatch.setattr(sd, "InputStream", _FakeStream)
+    monkeypatch.setattr(sd, "OutputStream", _FakeStream)
+    monkeypatch.setattr(
+        "clea.surfaces.voice.audio.get_os_default_audio_endpoint_ids",
+        lambda: ("cap-realtek", "ren-earphone"),
+    )
+    monkeypatch.setattr("clea.surfaces.voice.audio.refresh_audio_devices", lambda: None)
+    monkeypatch.setattr("clea.surfaces.voice.runner.refresh_audio_devices", lambda: None)
+
+    backend = FakeLiveBackend()
+    wake_word = MagicMock()
+    wake_word.process_audio.return_value = (False, 0.0, None)
+    wake_word.reset = MagicMock()
+
+    mgr = AudioManager(chunk_size=1280)
+    mgr._wasapi_retry_delay = 0.0
+    events: list[Any] = []
+
+    runner = VoiceRunner(
+        config=VoiceConfig(silence_timeout_seconds=60.0),
+        data_dir=tmp_path,
+        backend_factory=lambda: backend,
+        audio_manager=mgr,
+        wake_word_detector=wake_word,
+        enable_hotkey=False,
+        on_event=events.append,
+    )
+    runner._audio_health_poll_interval = 0.05
+    runner._input_warmup_timeout = 0.0
+
+    await runner.start()
+    try:
+        assert runner.is_mic_access_paused is False
+        assert mgr._running is True
+        assert opened_devices == [14]
+
+        # Start an active call, then revoke OS mic privacy mid-call
+        await runner.start_call(trigger="manual")
+        assert runner.call_state == "active"
+
+        mic_state[0] = (False, "windows_system_microphone_denied")
+        for _ in range(60):
+            if runner.is_mic_access_paused and not mgr._running and runner.call_state == "idle":
+                break
+            await asyncio.sleep(0.03)
+
+        assert runner.is_mic_access_paused is True
+        assert runner.call_state == "idle"
+        assert mgr._running is False
+        assert mgr._input_stream is None
+        assert any(
+            isinstance(e, CallEndedEvent) and e.data.reason == "microphone_access_denied"
+            for e in events
+        )
+
+        # Stay paused with zero additional stream opens while denied
+        opens_before_wait = len(opened_devices)
+        await asyncio.sleep(0.15)
+        assert len(opened_devices) == opens_before_wait
+
+        # Re-enable OS mic privacy -> automatically recovers without restart
+        mic_state[0] = (True, "allowed")
+        for _ in range(60):
+            if not runner.is_mic_access_paused and mgr._running:
+                break
+            await asyncio.sleep(0.03)
+
+        assert runner.is_mic_access_paused is False
+        assert mgr._running is True
+        assert mgr.resolved_input_device is not None
+        assert mgr.resolved_input_device["index"] == 14
+    finally:
+        await runner.stop()
+
+
+@pytest.mark.asyncio
+async def test_voice_runner_daemon_ui_and_hotkey_call_start_under_mic_denied_no_stuck_active(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """UI and hotkey call starts under mic Deny reset daemon/UI to idle with error banner."""
+    from websockets.asyncio.client import connect
+
+    from clea.core import auth
+    from clea.core.daemon import build_daemon
+    from clea.core.protocol import (
+        CallEndedEvent,
+        ResponseFrame,
+        VoiceStartCallParams,
+        VoiceStartCallRequest,
+        VoiceStateEvent,
+        VoiceStatusRequest,
+        parse_frame,
+    )
+    from clea.memory import MemoryStore
+    from clea.providers.base import LLMProvider
+    from clea.surfaces.voice.audio import AudioManager
+
+    class _DummyProvider(LLMProvider):
+        provider_name = "dummy"
+
+        @property
+        def model_name(self) -> str:
+            return "dummy"
+
+        async def stream_turn(self, **_kwargs: Any) -> Any:
+            if False:
+                yield None
+
+    monkeypatch.setattr(
+        "clea.surfaces.voice.audio.is_microphone_access_allowed",
+        lambda: (False, "windows_system_microphone_denied"),
+    )
+
+    mem = MemoryStore(base_dir=tmp_path / "daemon_data")
+    mem.ensure_initialized()
+    daemon = build_daemon(host="127.0.0.1", port=0, provider=_DummyProvider(), memory=mem)
+    await daemon.start()
+    url = f"ws://127.0.0.1:{daemon.bound_port}"
+
+    backend = FakeLiveBackend()
+    mgr = AudioManager(chunk_size=1280)
+    runner = VoiceRunner(
+        config=VoiceConfig(silence_timeout_seconds=60.0),
+        data_dir=tmp_path / "voice_data",
+        daemon_url=url,
+        token=daemon.token,
+        backend_factory=lambda: backend,
+        audio_manager=mgr,
+        enable_hotkey=False,
+    )
+    runner._audio_health_poll_interval = 10.0
+
+    runner_task = asyncio.create_task(runner.run_forever())
+    ui_events: list[Any] = []
+    reader_task: asyncio.Task[None] | None = None
+    try:
+        for _ in range(100):
+            if runner._daemon_listener_active:
+                break
+            await asyncio.sleep(0.02)
+        assert runner._daemon_listener_active is True
+        assert runner.is_mic_access_paused is True
+
+        async with (
+            connect(url, subprotocols=auth.client_subprotocols(daemon.token)) as rpc_ws,
+            connect(url, subprotocols=auth.client_subprotocols(daemon.token)) as ui_ws,
+        ):
+
+            async def _read_ui() -> None:
+                while True:
+                    raw = await ui_ws.recv()
+                    ui_events.append(parse_frame(raw))
+
+            reader_task = asyncio.create_task(_read_ui())
+
+            async def _rpc(req: Any) -> ResponseFrame:
+                await rpc_ws.send(req.model_dump_json())
+                while True:
+                    frame = parse_frame(await asyncio.wait_for(rpc_ws.recv(), timeout=5.0))
+                    if isinstance(frame, ResponseFrame) and frame.id == req.id:
+                        return frame
+
+            # 1. UI triggers voice.start_call(trigger="ui") while mic is denied
+            start_res = await _rpc(VoiceStartCallRequest(params=VoiceStartCallParams(trigger="ui")))
+            assert start_res.ok is True
+
+            # Wait for CallEndedEvent to arrive on UI
+            for _ in range(100):
+                if any(isinstance(e, CallEndedEvent) for e in ui_events):
+                    break
+                await asyncio.sleep(0.02)
+
+            voice_state_evts = [e for e in ui_events if isinstance(e, VoiceStateEvent)]
+            call_ended_evts = [e for e in ui_events if isinstance(e, CallEndedEvent)]
+            assert len(call_ended_evts) == 1
+            assert call_ended_evts[0].data.call_state == "idle"
+            # Must NEVER emit thinking before failing, and error event must arrive BEFORE call_ended
+            assert all(e.data.state != "thinking" for e in voice_state_evts)
+            err_idx = next(
+                i
+                for i, e in enumerate(ui_events)
+                if isinstance(e, VoiceStateEvent) and e.data.state == "error"
+            )
+            end_idx = next(i for i, e in enumerate(ui_events) if isinstance(e, CallEndedEvent))
+            assert err_idx < end_idx
+
+            status_after_ui = await _rpc(VoiceStatusRequest())
+            assert status_after_ui.ok is True
+            assert status_after_ui.result["call_state"] == "idle"
+            assert status_after_ui.result["call_id"] is None
+
+            # 2. Hotkey triggers start_call while mic is denied -> error emitted, NO thinking
+            ui_events.clear()
+            await runner.start_call(trigger="hotkey")
+            for _ in range(100):
+                if any(
+                    isinstance(e, VoiceStateEvent) and e.data.state == "error" for e in ui_events
+                ):
+                    break
+                await asyncio.sleep(0.02)
+
+            assert all(
+                not (isinstance(e, VoiceStateEvent) and e.data.state == "thinking")
+                for e in ui_events
+            )
+            assert any(
+                isinstance(e, VoiceStateEvent)
+                and e.data.state == "error"
+                and e.data.error
+                and "microphone access" in e.data.error.lower()
+                for e in ui_events
+            )
+            status_after_hotkey = await _rpc(VoiceStatusRequest())
+            assert status_after_hotkey.result["call_state"] == "idle"
+            assert backend.connected_config is None
+    finally:
+        if reader_task is not None:
+            reader_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await reader_task
+        runner._stop_event.set()
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(runner_task, timeout=5.0)
+        await daemon.stop()
+
+
+@pytest.mark.asyncio
+async def test_voice_runner_resume_serializes_concurrent_calls_and_handles_revocation_and_stop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent resume attempts never corrupt PortAudio, and mid-resume Deny/stop closes audio."""
+    import threading
+
+    mic_state = [(True, "allowed")]
+    refresh_calls = 0
+    start_calls = 0
+    stop_calls = 0
+    detector_calls = 0
+    detector_entered = threading.Event()
+    detector_release = threading.Event()
+
+    class _FakeAudio:
+        _running = False
+        _health_monitored = True
+        resolved_input_device = {"index": 14, "name": "Realtek", "hostapi_name": "Windows WASAPI"}
+        resolved_output_device = {"index": 13, "name": "Earphone", "hostapi_name": "Windows WASAPI"}
+        input_sample_rate = 16000
+        input_channels = 1
+        is_output_stream_active = False
+
+        def set_input_callback(self, _cb: Any) -> None:
+            pass
+
+        def start(self) -> None:
+            nonlocal start_calls
+            start_calls += 1
+            self._running = True
+
+        def stop(self) -> None:
+            nonlocal stop_calls
+            stop_calls += 1
+            self._running = False
+
+        def flush_input_buffer(self) -> None:
+            pass
+
+    def _slow_detector(**_kwargs: Any) -> Any:
+        nonlocal detector_calls
+        detector_calls += 1
+        detector_entered.set()
+        detector_release.wait(timeout=3.0)
+        det = MagicMock()
+        det.reset = MagicMock()
+        det.process_audio.return_value = (False, 0.0, None)
+        return det
+
+    def _count_refresh() -> None:
+        nonlocal refresh_calls
+        refresh_calls += 1
+
+    monkeypatch.setattr(
+        "clea.surfaces.voice.audio.is_microphone_access_allowed",
+        lambda: mic_state[0],
+    )
+    monkeypatch.setattr("clea.surfaces.voice.runner.refresh_audio_devices", _count_refresh)
+    monkeypatch.setattr("clea.surfaces.voice.runner.WakeWordDetector", _slow_detector)
+
+    am = _FakeAudio()
+    runner = VoiceRunner(
+        config=VoiceConfig(silence_timeout_seconds=60.0),
+        data_dir=tmp_path,
+        backend_factory=FakeLiveBackend,
+        audio_manager=am,  # type: ignore[arg-type]
+        enable_hotkey=False,
+    )
+    runner._input_warmup_timeout = 0.0
+    runner._mic_access_paused = True
+
+    # 1. Two concurrent resume calls: second waits on lock and does NOT re-run refresh/start/ONNX
+    t1 = asyncio.create_task(runner._resume_audio_after_mic_allowed())
+    await asyncio.to_thread(detector_entered.wait, 2.0)
+    t2 = asyncio.create_task(runner._resume_audio_after_mic_allowed())
+    await asyncio.sleep(0.05)
+    detector_release.set()
+    r1, r2 = await asyncio.gather(t1, t2)
+    assert r1 is True
+    assert r2 is True
+    assert refresh_calls == 1
+    assert start_calls == 1
+    assert detector_calls == 1
+    assert runner.is_mic_access_paused is False
+
+    # 2. Mid-resume OS mic revocation closes audio and keeps runner paused
+    runner._stop_wake_word_worker()
+    runner._wake_word = None
+    runner._mic_access_paused = True
+    am._running = False
+    detector_entered.clear()
+    detector_release.clear()
+
+    t3 = asyncio.create_task(runner._resume_audio_after_mic_allowed())
+    await asyncio.to_thread(detector_entered.wait, 2.0)
+    mic_state[0] = (False, "windows_system_microphone_denied")
+    detector_release.set()
+    assert await t3 is False
+    assert runner.is_mic_access_paused is True
+    assert am._running is False
+    assert stop_calls >= 1
+
+    # 3. Mid-resume stop() closes audio instead of leaking stream
+    mic_state[0] = (True, "allowed")
+    runner._wake_word = None
+    runner._mic_access_paused = True
+    stop_before = stop_calls
+    detector_entered.clear()
+    detector_release.clear()
+
+    t4 = asyncio.create_task(runner._resume_audio_after_mic_allowed())
+    await asyncio.to_thread(detector_entered.wait, 2.0)
+    runner._stop_event.set()
+    detector_release.set()
+    assert await t4 is False
+    assert am._running is False
+    assert stop_calls > stop_before
+
+
+@pytest.mark.asyncio
+async def test_voice_runner_watchdog_backs_off_when_resume_keeps_failing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When mic is allowed but AudioManager.start fails, watchdog backs off instead of churning."""
+    start_attempts = 0
+
+    class _FailingAudio:
+        _running = False
+        _health_monitored = False
+
+        def set_input_callback(self, _cb: Any) -> None:
+            pass
+
+        def start(self) -> None:
+            nonlocal start_attempts
+            start_attempts += 1
+            raise OSError("No audio hardware attached")
+
+        def stop(self) -> None:
+            pass
+
+    monkeypatch.setattr(
+        "clea.surfaces.voice.audio.is_microphone_access_allowed",
+        lambda: (True, "allowed"),
+    )
+    monkeypatch.setattr("clea.surfaces.voice.runner.refresh_audio_devices", lambda: None)
+
+    runner = VoiceRunner(
+        config=VoiceConfig(silence_timeout_seconds=60.0),
+        data_dir=tmp_path,
+        backend_factory=FakeLiveBackend,
+        audio_manager=_FailingAudio(),  # type: ignore[arg-type]
+        enable_hotkey=False,
+    )
+    runner._audio_health_poll_interval = 0.05
+    runner._mic_access_paused = True
+
+    watchdog = asyncio.create_task(runner._audio_health_watchdog())
+    try:
+        # Across ~0.45s (9 poll ticks), exponential backoff limits retries to <= 3 (not 8-9)
+        await asyncio.sleep(0.45)
+        assert 1 <= start_attempts <= 3
+        assert runner._mic_resume_failures == start_attempts
+    finally:
+        runner._stop_event.set()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await watchdog

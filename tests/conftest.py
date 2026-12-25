@@ -108,3 +108,22 @@ def _sandbox_clea_environment(
         return "Default"
 
     monkeypatch.setattr(_windows_os, "_get_current_desktop_name", _default_test_desktop_name)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_host_microphone_privacy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep tests deterministic even when the host OS denies microphone access.
+
+    Declared as a separate autouse fixture so test modules that define their own
+    ``_sandbox_clea_environment`` fixture still inherit microphone privacy isolation.
+    """
+    import clea.surfaces.voice.audio as _voice_audio
+
+    _orig_is_mic_allowed = _voice_audio.is_microphone_access_allowed
+
+    def _default_test_mic_allowed(*, _read_reg: object = None) -> tuple[bool, str]:
+        if _read_reg is not None:
+            return _orig_is_mic_allowed(_read_reg=_read_reg)  # type: ignore[arg-type]
+        return True, "allowed"
+
+    monkeypatch.setattr(_voice_audio, "is_microphone_access_allowed", _default_test_mic_allowed)

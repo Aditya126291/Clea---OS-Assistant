@@ -147,10 +147,12 @@ from clea.core.protocol import (
     parse_frame,
 )
 from clea.paths import default_data_dir
+from clea.surfaces.voice import audio as voice_audio
 from clea.surfaces.voice.audio import (
     AmbiguousAudioDeviceError,
     AudioDeviceNotFoundError,
     AudioManager,
+    MicrophoneAccessDeniedError,
     refresh_audio_devices,
 )
 from clea.surfaces.voice.backends.base import (
@@ -585,6 +587,16 @@ class VoiceRunner:
         self._wake_word_pending_trigger: bool = False
         self._wake_word_warming_up: bool = False
         self._peak_wake_score_window: float = 0.0
+        self._mic_access_paused: bool = False
+        self._mic_access_denied_reason: str | None = None
+        self._mic_privacy_lock: asyncio.Lock | None = None
+        self._mic_resume_failures: int = 0
+        self._mic_resume_retry_after: float = 0.0
+
+    def _get_mic_privacy_lock(self) -> asyncio.Lock:
+        if self._mic_privacy_lock is None:
+            self._mic_privacy_lock = asyncio.Lock()
+        return self._mic_privacy_lock
 
     def _setup_voice_file_logging(self) -> None:
         """Ensure voice log file exists and receives log records."""
@@ -624,6 +636,10 @@ class VoiceRunner:
     @property
     def call_id(self) -> str | None:
         return self._call_id
+
+    @property
+    def is_mic_access_paused(self) -> bool:
+        return self._mic_access_paused
 
     async def _send_daemon_payload(self, ws: ClientConnection, payload: str) -> None:
         try:
@@ -761,12 +777,23 @@ class VoiceRunner:
             else:
                 self._audio_manager.set_input_callback(self._on_audio_chunk)
 
+            self._mic_access_paused = False
+            self._mic_access_denied_reason = None
             for attempt in range(1, self._audio_init_retries + 1):
                 try:
                     await asyncio.to_thread(self._audio_manager.start)
                     break
                 except AmbiguousAudioDeviceError:
                     raise
+                except MicrophoneAccessDeniedError as exc:
+                    self._mic_access_paused = True
+                    self._mic_access_denied_reason = str(exc)
+                    logger.warning(
+                        "Microphone access is denied by OS privacy settings (%s); "
+                        "voice capture is paused and will resume automatically when re-enabled.",
+                        exc,
+                    )
+                    break
                 except (AudioDeviceNotFoundError, sd.PortAudioError, OSError) as exc:
                     if attempt >= self._audio_init_retries or self._stop_event.is_set():
                         logger.error(
@@ -792,90 +819,102 @@ class VoiceRunner:
                         raise
                     await asyncio.to_thread(refresh_audio_devices)
 
-            if self._audio_manager.resolved_input_device:
-                inp = self._audio_manager.resolved_input_device
-                logger.info(
-                    "Input device: #%d '%s' (host API: %s, native rate: %d Hz, "
-                    "negotiated: %d Hz, %dch)",
-                    inp["index"],
-                    inp["name"],
-                    inp.get("hostapi_name", "Unknown"),
-                    int(inp.get("default_samplerate", 16000)),
-                    int(getattr(self._audio_manager, "input_sample_rate", 16000)),
-                    int(getattr(self._audio_manager, "input_channels", 1)),
-                )
-            if self._audio_manager.resolved_output_device:
-                out = self._audio_manager.resolved_output_device
-                logger.info(
-                    "Output device: #%d '%s' (host API: %s, native rate: %d Hz)",
-                    out["index"],
-                    out["name"],
-                    out.get("hostapi_name", "Unknown"),
-                    int(out.get("default_samplerate", 24000)),
-                )
-
-            # 2. Initialize wake word detector off the event loop (ONNX load can take 5-15s).
-            # Keep self._wake_word unpublished until the input stream has warmed up, stale
-            # audio buffered during model load/warm-up has been flushed, and the detector
-            # has been cleanly reset, eliminating startup races.
-            detector = self._wake_word
-            self._wake_word = None
-            if detector is None:
-                try:
-                    detector = await asyncio.to_thread(
-                        WakeWordDetector,
-                        model_name=self.config.wake_word_model,
-                        threshold=self.config.wake_threshold,
-                        livekit_threshold=self.config.livekit_wake_threshold,
-                        engine=self.config.wake_word_engine,
-                        data_dir=self.data_dir,
-                    )
-                except WakeWordModelNotFoundError as exc:
-                    logger.error(str(exc))
-                    raise
-
-            # Wait briefly for cold Bluetooth HFP SCO callbacks to start arriving before
-            # flushing warm-up buffers and resetting the wake-word detector.
-            if getattr(self._audio_manager, "_health_monitored", False):
-                await self._wait_for_input_warmup(self._audio_manager, reason="startup")
-                self._start_wake_word_worker()
-
-            # Discard audio queued during ONNX model load / Bluetooth SCO warm-up so the
-            # detector begins on fresh live 16 kHz frames, then reset and arm IDLE atomically.
-            flush_fn = getattr(self._audio_manager, "flush_input_buffer", None)
-            if callable(flush_fn):
-                with contextlib.suppress(Exception):
-                    flush_fn()
-            self._drain_wake_word_queue()
-            with contextlib.suppress(Exception):
-                await asyncio.to_thread(detector.reset)
-            self._call_state = "idle"
-            self._wake_word_pending_trigger = False
-            self._wake_word_warming_up = False
-            self._peak_wake_score_window = 0.0
-            self._wake_word = detector
-
-            if getattr(self._audio_manager, "_health_monitored", False):
+            if self._mic_access_paused:
+                self._call_state = "idle"
+                self._wake_word_pending_trigger = False
+                self._wake_word_warming_up = False
+                self._peak_wake_score_window = 0.0
                 self._audio_health_task = asyncio.create_task(
                     self._audio_health_watchdog(),
                     name="VoiceRunnerAudioHealthWatchdog",
                 )
-            active_engine = getattr(self._wake_word, "active_engine", self.config.wake_word_engine)
-            active_model_path = getattr(self._wake_word, "model_path", None)
-            idle_output_active = bool(
-                getattr(self._audio_manager, "is_output_stream_active", False)
-            )
-            logger.info(
-                "Wake-word listener armed (engine=%s, model=%s, model_path=%s, threshold=%.2f, "
-                "sample_rate=%d Hz, worker_thread=%s, idle_output_active=%s).",
-                active_engine,
-                getattr(self._wake_word, "model_key", self.config.wake_word_model),
-                str(active_model_path) if active_model_path else "custom",
-                float(getattr(self._wake_word, "threshold", self.config.wake_threshold)),
-                int(getattr(self._audio_manager, "input_sample_rate", 16000)),
-                bool(self._wake_word_thread and self._wake_word_thread.is_alive()),
-                idle_output_active,
-            )
+            else:
+                if self._audio_manager.resolved_input_device:
+                    inp = self._audio_manager.resolved_input_device
+                    logger.info(
+                        "Input device: #%d '%s' (host API: %s, native rate: %d Hz, "
+                        "negotiated: %d Hz, %dch)",
+                        inp["index"],
+                        inp["name"],
+                        inp.get("hostapi_name", "Unknown"),
+                        int(inp.get("default_samplerate", 16000)),
+                        int(getattr(self._audio_manager, "input_sample_rate", 16000)),
+                        int(getattr(self._audio_manager, "input_channels", 1)),
+                    )
+                if self._audio_manager.resolved_output_device:
+                    out = self._audio_manager.resolved_output_device
+                    logger.info(
+                        "Output device: #%d '%s' (host API: %s, native rate: %d Hz)",
+                        out["index"],
+                        out["name"],
+                        out.get("hostapi_name", "Unknown"),
+                        int(out.get("default_samplerate", 24000)),
+                    )
+
+                # 2. Initialize wake word detector off the event loop (ONNX load can take 5-15s).
+                # Keep self._wake_word unpublished until the input stream has warmed up, stale
+                # audio buffered during model load/warm-up has been flushed, and the detector
+                # has been cleanly reset, eliminating startup races.
+                detector = self._wake_word
+                self._wake_word = None
+                if detector is None:
+                    try:
+                        detector = await asyncio.to_thread(
+                            WakeWordDetector,
+                            model_name=self.config.wake_word_model,
+                            threshold=self.config.wake_threshold,
+                            livekit_threshold=self.config.livekit_wake_threshold,
+                            engine=self.config.wake_word_engine,
+                            data_dir=self.data_dir,
+                        )
+                    except WakeWordModelNotFoundError as exc:
+                        logger.error(str(exc))
+                        raise
+
+                # Wait briefly for cold Bluetooth HFP SCO callbacks to start arriving before
+                # flushing warm-up buffers and resetting the wake-word detector.
+                if getattr(self._audio_manager, "_health_monitored", False):
+                    await self._wait_for_input_warmup(self._audio_manager, reason="startup")
+                    self._start_wake_word_worker()
+
+                # Discard audio queued during ONNX model load / Bluetooth SCO warm-up so the
+                # detector begins on fresh live 16 kHz frames, then reset and arm IDLE atomically.
+                flush_fn = getattr(self._audio_manager, "flush_input_buffer", None)
+                if callable(flush_fn):
+                    with contextlib.suppress(Exception):
+                        flush_fn()
+                self._drain_wake_word_queue()
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(detector.reset)
+                self._call_state = "idle"
+                self._wake_word_pending_trigger = False
+                self._wake_word_warming_up = False
+                self._peak_wake_score_window = 0.0
+                self._wake_word = detector
+
+                if getattr(self._audio_manager, "_health_monitored", False):
+                    self._audio_health_task = asyncio.create_task(
+                        self._audio_health_watchdog(),
+                        name="VoiceRunnerAudioHealthWatchdog",
+                    )
+                active_engine = getattr(
+                    self._wake_word, "active_engine", self.config.wake_word_engine
+                )
+                active_model_path = getattr(self._wake_word, "model_path", None)
+                idle_output_active = bool(
+                    getattr(self._audio_manager, "is_output_stream_active", False)
+                )
+                logger.info(
+                    "Wake-word listener armed (engine=%s, model=%s, model_path=%s, threshold=%.2f, "
+                    "sample_rate=%d Hz, worker_thread=%s, idle_output_active=%s).",
+                    active_engine,
+                    getattr(self._wake_word, "model_key", self.config.wake_word_model),
+                    str(active_model_path) if active_model_path else "custom",
+                    float(getattr(self._wake_word, "threshold", self.config.wake_threshold)),
+                    int(getattr(self._audio_manager, "input_sample_rate", 16000)),
+                    bool(self._wake_word_thread and self._wake_word_thread.is_alive()),
+                    idle_output_active,
+                )
 
             # 3. Initialize Win32 hotkey if enabled
             if self._enable_hotkey:
@@ -895,7 +934,14 @@ class VoiceRunner:
             except Exception as exc:
                 logger.warning("Could not start screen monitoring indicator: %s", exc)
 
-            logger.info("VoiceRunner started in state: IDLE (hotkey=%s).", self.config.hotkey)
+            if self._mic_access_paused:
+                logger.info(
+                    "VoiceRunner started in state: PAUSED "
+                    "(waiting for OS microphone access; hotkey=%s).",
+                    self.config.hotkey,
+                )
+            else:
+                logger.info("VoiceRunner started in state: IDLE (hotkey=%s).", self.config.hotkey)
         except Exception:
             self._stop_wake_word_worker()
             if self._audio_health_task is not None:
@@ -1156,8 +1202,154 @@ class VoiceRunner:
             )
         return False
 
+    async def _pause_audio_for_mic_denied(self, reason: str) -> None:
+        """Stop audio streams and pause wake-word capture while OS mic privacy is denied."""
+        async with self._get_mic_privacy_lock():
+            self._mic_resume_failures = 0
+            self._mic_resume_retry_after = 0.0
+            if self._mic_access_paused:
+                self._mic_access_denied_reason = reason
+                am = self._audio_manager
+                if am is not None and getattr(am, "_running", False):
+                    stop_fn = getattr(am, "stop", None)
+                    if callable(stop_fn):
+                        with contextlib.suppress(Exception):
+                            await asyncio.to_thread(stop_fn)
+                return
+            self._mic_access_paused = True
+            self._mic_access_denied_reason = reason
+            if self._call_state in ("connecting", "active"):
+                await self.end_call(
+                    reason="microphone_access_denied",
+                    error="Microphone access was disabled in OS privacy settings.",
+                )
+            self._stop_wake_word_worker()
+            self._drain_wake_word_queue()
+            am = self._audio_manager
+            if am is not None:
+                stop_fn = getattr(am, "stop", None)
+                if callable(stop_fn):
+                    with contextlib.suppress(Exception):
+                        await asyncio.to_thread(stop_fn)
+            logger.warning(
+                "OS microphone access is denied (%s); voice audio capture paused until "
+                "microphone access is re-enabled.",
+                reason,
+            )
+
+    async def _stop_audio_manager_safe(self, am: AudioManager) -> None:
+        stop_fn = getattr(am, "stop", None)
+        if callable(stop_fn):
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(stop_fn)
+
+    async def _resume_audio_after_mic_allowed(self) -> bool:
+        """Reopen audio capture and arm wake-word listening after OS mic access returns."""
+        async with self._get_mic_privacy_lock():
+            am = self._audio_manager
+            if am is None or self._stop_event.is_set():
+                return False
+            if not self._mic_access_paused:
+                return True
+            self._wake_word_warming_up = True
+            self._drain_wake_word_queue()
+            started_audio = False
+            try:
+                await asyncio.to_thread(refresh_audio_devices)
+                await asyncio.to_thread(am.start)
+                started_audio = True
+            except MicrophoneAccessDeniedError as exc:
+                self._mic_access_paused = True
+                self._mic_access_denied_reason = str(exc)
+                self._wake_word_warming_up = False
+                return False
+            except Exception as exc:
+                logger.debug("Could not resume audio after microphone access re-enabled: %s", exc)
+                self._wake_word_warming_up = False
+                return False
+
+            try:
+                if self._stop_event.is_set():
+                    await self._stop_audio_manager_safe(am)
+                    return False
+
+                detector = self._wake_word
+                if detector is None:
+                    detector = await asyncio.to_thread(
+                        WakeWordDetector,
+                        model_name=self.config.wake_word_model,
+                        threshold=self.config.wake_threshold,
+                        livekit_threshold=self.config.livekit_wake_threshold,
+                        engine=self.config.wake_word_engine,
+                        data_dir=self.data_dir,
+                    )
+                if getattr(am, "_health_monitored", False):
+                    await self._wait_for_input_warmup(am, reason="mic_access_restored")
+                if self._stop_event.is_set():
+                    await self._stop_audio_manager_safe(am)
+                    return False
+
+                # Re-verify OS mic consent after potentially slow detector load / warm-up
+                still_allowed, deny_reason = await asyncio.to_thread(
+                    voice_audio.is_microphone_access_allowed
+                )
+                if not still_allowed:
+                    self._mic_access_paused = True
+                    self._mic_access_denied_reason = deny_reason
+                    await self._stop_audio_manager_safe(am)
+                    logger.warning(
+                        "OS microphone access was revoked again (%s) during resume; "
+                        "staying paused.",
+                        deny_reason,
+                    )
+                    return False
+
+                flush_fn = getattr(am, "flush_input_buffer", None)
+                if callable(flush_fn):
+                    with contextlib.suppress(Exception):
+                        flush_fn()
+                self._drain_wake_word_queue()
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(detector.reset)
+                self._wake_word = detector
+                if getattr(am, "_health_monitored", False) and (
+                    self._wake_word_thread is None or not self._wake_word_thread.is_alive()
+                ):
+                    self._start_wake_word_worker()
+                self._mic_access_paused = False
+                self._mic_access_denied_reason = None
+                self._mic_resume_failures = 0
+                self._mic_resume_retry_after = 0.0
+                self._wake_word_pending_trigger = False
+                self._peak_wake_score_window = 0.0
+                if self._call_state == "idle" and self._state == "error":
+                    self._set_voice_state("idle")
+                inp = getattr(am, "resolved_input_device", None) or {}
+                out = getattr(am, "resolved_output_device", None) or {}
+                logger.info(
+                    "Voice audio capture resumed after OS microphone access re-enabled "
+                    "(input=#%s '%s' [%s, %s Hz, %sch], output=#%s '%s' [%s, active=%s]).",
+                    inp.get("index", "?"),
+                    inp.get("name", "unknown"),
+                    inp.get("hostapi_name", "Unknown"),
+                    getattr(am, "input_sample_rate", "?"),
+                    getattr(am, "input_channels", "?"),
+                    out.get("index", "?"),
+                    out.get("name", "unknown"),
+                    out.get("hostapi_name", "Unknown"),
+                    bool(getattr(am, "is_output_stream_active", False)),
+                )
+                return True
+            except Exception as exc:
+                logger.warning("Failed initializing wake-word listener after mic resume: %s", exc)
+                if started_audio:
+                    await self._stop_audio_manager_safe(am)
+                return False
+            finally:
+                self._wake_word_warming_up = False
+
     async def _audio_health_watchdog(self) -> None:
-        """Periodically verify AudioManager InputStream health and follow OS default hot-swaps."""
+        """Periodically verify OS mic privacy, InputStream health, and OS default hot-swaps."""
         poll = max(0.05, float(self._audio_health_poll_interval))
         while not self._stop_event.is_set():
             with contextlib.suppress(TimeoutError):
@@ -1165,7 +1357,49 @@ class VoiceRunner:
             if self._stop_event.is_set():
                 break
             am = self._audio_manager
-            if am is None or not getattr(am, "_health_monitored", False):
+            if am is None:
+                continue
+
+            # Check OS microphone privacy consent BEFORE touching PortAudio or audio endpoints
+            try:
+                mic_allowed, mic_reason = await asyncio.to_thread(
+                    voice_audio.is_microphone_access_allowed
+                )
+            except Exception as exc:
+                logger.debug("OS microphone privacy check failed: %s", exc)
+                mic_allowed, mic_reason = True, "check_error"
+
+            if not mic_allowed:
+                if not self._mic_access_paused:
+                    await self._pause_audio_for_mic_denied(mic_reason)
+                else:
+                    self._mic_resume_failures = 0
+                    self._mic_resume_retry_after = 0.0
+                continue
+
+            if self._mic_access_paused:
+                now = time.monotonic()
+                if now < self._mic_resume_retry_after:
+                    continue
+                if self._mic_resume_failures == 0:
+                    logger.info(
+                        "OS microphone access re-enabled; attempting to resume voice audio "
+                        "capture..."
+                    )
+                resumed = await self._resume_audio_after_mic_allowed()
+                if not resumed and self._mic_access_paused:
+                    self._mic_resume_failures += 1
+                    backoff = min(60.0, poll * (2 ** min(self._mic_resume_failures, 5)))
+                    self._mic_resume_retry_after = time.monotonic() + backoff
+                    logger.debug(
+                        "Audio resume after mic access re-enabled deferred (failure #%d; "
+                        "retrying in %.1fs).",
+                        self._mic_resume_failures,
+                        backoff,
+                    )
+                continue
+
+            if not getattr(am, "_health_monitored", False):
                 continue
             health_fn = getattr(am, "is_input_stream_healthy", None)
             restart_fn = getattr(am, "restart_streams", None)
@@ -1390,6 +1624,45 @@ class VoiceRunner:
 
                 fut.add_done_callback(_log_send_err)
 
+    async def _abort_call_start_pre_connect(
+        self,
+        *,
+        daemon_call_id: str | None,
+        reason: str,
+        error: str,
+    ) -> None:
+        """Cleanly reject a call before emitting thinking/active state to daemon/UI."""
+        self._call_state = "idle"
+        self._call_id = None
+        self._wake_word_pending_trigger = False
+        logger.error("Failed starting voice call: %s", error)
+        self._state = "error"
+        err_evt = VoiceStateEvent(data=VoiceStateData(state="error", error=error))
+        self._emit_event(err_evt)
+        ws = self._daemon_ws
+        if ws is not None:
+            await self._send_daemon_payload(ws, err_evt.model_dump_json())
+        if daemon_call_id is not None:
+            self._emit_event(
+                CallEndedEvent(
+                    data=CallEndedData(
+                        call_id=daemon_call_id,
+                        call_state="idle",
+                        reason=reason,
+                        duration_seconds=0.0,
+                    )
+                )
+            )
+            if ws is not None:
+                with contextlib.suppress(Exception):
+                    end_req = VoiceEndCallRequest(
+                        params=VoiceEndCallParams(call_id=daemon_call_id, reason=reason)
+                    )
+                    if self._daemon_listener_active:
+                        await self._request_daemon(end_req, timeout=2.0)
+                    else:
+                        await ws.send(end_req.model_dump_json())
+
     async def start_call(self, *, trigger: str = "manual") -> None:
         """Initiate transition to CONNECTING -> ACTIVE."""
         if self._call_state != "idle":
@@ -1401,6 +1674,7 @@ class VoiceRunner:
         self._call_generation += 1
         self._turn_epoch += 1
         call_gen = self._call_generation
+        daemon_call_id = self._call_id if trigger == "daemon_event" else None
         self._wake_word_pending_trigger = False
         self._active_tool_calls = 0
         self._call_id_to_task.clear()
@@ -1410,19 +1684,61 @@ class VoiceRunner:
         self._circuit_breaker.reset()
         self._active_target_hwnd = None
         self._last_screen_geometry = None
-
-        if self._call_id is None:
-            self._call_id = new_id()
-
         self._call_state = "connecting"
-        self._set_voice_state("thinking")
-        self._transcript_history.clear()
-        self._turn_launched_targets.clear()
-        self._first_audio_latency_ms = None
-        logger.info("Starting call (call_id=%s, trigger=%s)...", self._call_id, trigger)
 
         backend: VoiceBackend | None = None
         try:
+            # 0. Verify OS microphone privacy BEFORE emitting VoiceStateEvent("thinking") so
+            # denied starts never flip UI callState to "active" or send unknown call_ids to daemon.
+            try:
+                mic_allowed, mic_reason = await asyncio.to_thread(
+                    voice_audio.is_microphone_access_allowed
+                )
+            except Exception as exc:
+                logger.debug("OS microphone privacy check failed in start_call: %s", exc)
+                mic_allowed, mic_reason = True, "check_error"
+
+            if self._call_generation != call_gen or self._call_state != "connecting":
+                return
+
+            if not mic_allowed:
+                self._call_state = "idle"
+                self._call_id = None
+                await self._pause_audio_for_mic_denied(mic_reason)
+                await self._abort_call_start_pre_connect(
+                    daemon_call_id=daemon_call_id,
+                    reason=f"start_failed: {mic_reason}",
+                    error=(
+                        f"Voice call failed: OS microphone access is denied ({mic_reason}). "
+                        "Enable microphone access in OS privacy settings to start a voice call."
+                    ),
+                )
+                return
+
+            if self._mic_access_paused:
+                resumed = await self._resume_audio_after_mic_allowed()
+                if self._call_generation != call_gen or self._call_state != "connecting":
+                    return
+                if not resumed:
+                    await self._abort_call_start_pre_connect(
+                        daemon_call_id=daemon_call_id,
+                        reason="start_failed: microphone_resume_failed",
+                        error=(
+                            "Voice call failed: Microphone audio capture could not be resumed "
+                            "after access was enabled."
+                        ),
+                    )
+                    return
+
+            if self._call_id is None:
+                self._call_id = new_id()
+
+            self._set_voice_state("thinking")
+            self._transcript_history.clear()
+            self._turn_launched_targets.clear()
+            self._first_audio_latency_ms = None
+            logger.info("Starting call (call_id=%s, trigger=%s)...", self._call_id, trigger)
+
             # 1 & 2. Fetch call start + focused chat state concurrently when listener active
             memory_context: str | None = None
             focus_res: dict[str, Any] | None = None
@@ -1816,6 +2132,7 @@ class VoiceRunner:
             self._audio_manager is not None
             and getattr(self._audio_manager, "_health_monitored", False)
             and not self._stop_event.is_set()
+            and not self._mic_access_paused
             and (self._wake_word_thread is None or not self._wake_word_thread.is_alive())
         ):
             self._start_wake_word_worker()

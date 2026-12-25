@@ -16,10 +16,12 @@ import sounddevice as sd
 
 from clea.core import auth
 from clea.paths import default_data_dir
+from clea.surfaces.voice import audio as voice_audio
 from clea.surfaces.voice.audio import (
     AmbiguousAudioDeviceError,
     AudioDeviceNotFoundError,
     AudioManager,
+    MicrophoneAccessDeniedError,
     compute_audio_rms,
     list_audio_devices,
     list_candidate_audio_devices,
@@ -398,7 +400,13 @@ def run_voice_doctor(*, download_models: bool = False) -> None:
         print(f"[FAIL] Could not resolve output device '{config.output_device}': {exc}")
 
     # 3. 3-second live mic check (reporting RMS and peak, warning if near-silent, NEVER saves audio)
-    if chosen_input is not None:
+    mic_allowed, mic_reason = voice_audio.is_microphone_access_allowed()
+    if not mic_allowed:
+        print(
+            f"[!] OS microphone access is denied ({mic_reason}). "
+            "Skipping 3-second microphone check; enable microphone access in OS privacy settings."
+        )
+    elif chosen_input is not None:
         name_trunc = chosen_input["name"][:30]
         print(f"Running 3-second microphone check on #{chosen_input['index']} '{name_trunc}'...")
         try:
@@ -502,7 +510,12 @@ def run_voice_test(*, debug_audio: bool = False) -> None:
         output_device=config.output_device,
         preferred_hostapi=config.preferred_hostapi,
     )
-    audio.start()
+    try:
+        audio.start()
+    except MicrophoneAccessDeniedError as exc:
+        print(f"   [!] {exc}")
+        print("========================")
+        return
     try:
         duration = 0.2
         t = np.linspace(0, duration, int(OUTPUT_AUDIO_SAMPLE_RATE_HZ * duration), False)
@@ -709,7 +722,26 @@ def run_voice_diagnose_mic(
     selected_output: dict[str, Any] | None = None
     idle_output_active = False
     try:
-        audio.start()
+        try:
+            audio.start()
+        except MicrophoneAccessDeniedError as exc:
+            print_fn(f"[!] {exc}")
+            print_fn("=============================================")
+            return {
+                "ok": False,
+                "error": str(exc),
+                "candidates": candidates,
+                "selected_device": None,
+                "selected_output_device": None,
+                "wake_word_engine": active_engine,
+                "wake_word_model_path": active_model_path,
+                "idle_output_active": False,
+                "duration": sample_duration,
+                "mean_rms": 0.0,
+                "peak_rms": 0.0,
+                "peak_wake_score": 0.0,
+                "frames": 0,
+            }
         selected = dict(audio.resolved_input_device) if audio.resolved_input_device else None
         raw_out = getattr(audio, "resolved_output_device", None)
         selected_output = dict(raw_out) if raw_out else None

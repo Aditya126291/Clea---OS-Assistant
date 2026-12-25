@@ -7,6 +7,7 @@ import functools
 import logging
 import math
 import queue
+import re
 import sys
 import threading
 import time
@@ -33,6 +34,10 @@ class AudioDeviceNotFoundError(ValueError):
 
 class AmbiguousAudioDeviceError(ValueError):
     """Raised when an audio device name substring matches multiple candidate devices."""
+
+
+class MicrophoneAccessDeniedError(PermissionError):
+    """Raised when OS microphone privacy settings deny microphone capture."""
 
 
 def refresh_audio_devices() -> None:
@@ -100,8 +105,21 @@ def resolve_audio_device(
     if not valid_devices:
         raise AudioDeviceNotFoundError(f"No audio {kind} devices found on the system.")
 
+    allow_wdm_ks = bool(preferred_hostapi and _is_wdm_ks_hostapi(preferred_hostapi))
+
     # 1. Default device (spec is None)
     if spec is None:
+        auto_devices = (
+            valid_devices
+            if allow_wdm_ks
+            else [
+                d for d in valid_devices if not _is_wdm_ks_hostapi(str(d.get("hostapi_name", "")))
+            ]
+        )
+        if not auto_devices:
+            raise AudioDeviceNotFoundError(
+                f"No non-WDM-KS audio {kind} devices found on the system."
+            )
         if preferred_hostapi:
             try:
                 hostapis = sd.query_hostapis()
@@ -111,7 +129,7 @@ def resolve_audio_device(
                             "default_input_device" if kind == "input" else "default_output_device"
                         )
                         if pref_def is not None and pref_def >= 0:
-                            match = next((d for d in valid_devices if d["index"] == pref_def), None)
+                            match = next((d for d in auto_devices if d["index"] == pref_def), None)
                             if match is not None:
                                 return match
             except Exception as exc:
@@ -120,12 +138,20 @@ def resolve_audio_device(
         try:
             def_idx = sd.default.device[0 if kind == "input" else 1]
             if def_idx is not None and def_idx >= 0:
-                match = next((d for d in valid_devices if d["index"] == def_idx), None)
+                match = next((d for d in auto_devices if d["index"] == def_idx), None)
                 if match is not None:
                     return match
         except Exception as exc:
             logger.debug("Could not get sounddevice default device: %s", exc)
-        return valid_devices[0]
+        non_hfp = [
+            d
+            for d in auto_devices
+            if not _is_bluetooth_handsfree_input(str(d.get("name", "")))
+            and (kind != "input" or not _is_virtual_loopback_input(str(d.get("name", ""))))
+        ]
+        if non_hfp:
+            return non_hfp[0]
+        return auto_devices[0]
 
     # 2. Integer index
     if isinstance(spec, int):
@@ -143,10 +169,15 @@ def resolve_audio_device(
     if query.isdigit():
         return resolve_audio_device(int(query), kind=kind, preferred_hostapi=preferred_hostapi)
 
-    matches = [d for d in valid_devices if query.lower() in d["name"].lower()]
+    search_devices = (
+        valid_devices
+        if allow_wdm_ks
+        else [d for d in valid_devices if not _is_wdm_ks_hostapi(str(d.get("hostapi_name", "")))]
+    )
+    matches = [d for d in search_devices if query.lower() in d["name"].lower()]
 
     if not matches:
-        available = [f"#{d['index']}: {d['name']} ({d['hostapi_name']})" for d in valid_devices]
+        available = [f"#{d['index']}: {d['name']} ({d['hostapi_name']})" for d in search_devices]
         raise AudioDeviceNotFoundError(
             f"No audio {kind} device matching '{query}' found. Available devices: {available}"
         )
@@ -193,6 +224,124 @@ _BUILTIN_MIC_PATTERNS: tuple[str, ...] = (
     "realtek",
     "intel smart sound",
 )
+
+_BLOCKED_FALLBACK_HOSTAPI_PATTERNS: tuple[str, ...] = (
+    "wdm-ks",
+    "wdmks",
+)
+
+_BLUETOOTH_HFP_INPUT_PATTERNS: tuple[str, ...] = (
+    "bthhfenum",
+    "hands-free",
+    "hands free",
+    "ag audio",
+    "hf audio",
+    "headset (",
+)
+
+_BLUETOOTH_HFP_WORD_RE = re.compile(r"\bhfp\b", re.IGNORECASE)
+
+_WIN_CAPABILITY_MIC_SUBKEY = (
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"
+)
+_WIN_CAPABILITY_MIC_NONPACKAGED_SUBKEY = (
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager"
+    r"\ConsentStore\microphone\NonPackaged"
+)
+_WIN_POLICY_APP_PRIVACY_SUBKEY = r"SOFTWARE\Policies\Microsoft\Windows\AppPrivacy"
+
+
+def _is_wdm_ks_hostapi(hostapi_name: str) -> bool:
+    """Return True for Windows WDM-KS kernel-streaming host APIs.
+
+    WDM-KS opens audio driver pins directly, bypassing Windows Audio Engine and
+    Windows CapabilityAccessManager microphone privacy enforcement.
+    """
+    low = hostapi_name.strip().lower()
+    return any(pat in low for pat in _BLOCKED_FALLBACK_HOSTAPI_PATTERNS)
+
+
+def _is_bluetooth_handsfree_input(name: str) -> bool:
+    """Return True for Bluetooth Hands-Free (HFP) capture/render endpoints.
+
+    Opening a non-default Bluetooth HFP endpoint forces Bluetooth earphones out
+    of A2DP stereo output mode into narrowband HFP mode, muting stereo playback.
+    """
+    low = name.strip().lower()
+    if any(pat in low for pat in _BLUETOOTH_HFP_INPUT_PATTERNS):
+        return True
+    return bool(_BLUETOOTH_HFP_WORD_RE.search(low))
+
+
+def _read_winreg_value(root: int, subkey: str, value_name: str) -> Any | None:
+    """Read a single Windows Registry value read-only, returning None if absent/unreadable."""
+    if sys.platform != "win32":
+        return None
+    import winreg
+
+    access = winreg.KEY_READ | getattr(winreg, "KEY_WOW64_64KEY", 0)
+    try:
+        with winreg.OpenKey(root, subkey, 0, access) as key:
+            value, _reg_type = winreg.QueryValueEx(key, value_name)
+            return value
+    except OSError:
+        return None
+
+
+def is_microphone_access_allowed(
+    *,
+    _read_reg: Callable[[int, str, str], Any | None] | None = None,
+) -> tuple[bool, str]:
+    """Check whether OS microphone privacy settings allow desktop microphone capture.
+
+    On Windows, checks Group Policy ``LetAppsAccessMicrophone`` and
+    ``CapabilityAccessManager\\ConsentStore\\microphone`` (system-wide HKLM,
+    per-user HKCU, and ``NonPackaged`` desktop-app keys) strictly read-only.
+    Missing or unreadable keys fail open so environments without explicit
+    privacy keys are unaffected. Returns ``(True, "allowed")`` when allowed or
+    on non-Windows platforms, or ``(False, reason)`` when explicitly denied.
+    """
+    if sys.platform != "win32" and _read_reg is None:
+        return True, "allowed"
+
+    if _read_reg is None:
+        import winreg
+
+        hklm = winreg.HKEY_LOCAL_MACHINE
+        hkcu = winreg.HKEY_CURRENT_USER
+        reader: Callable[[int, str, str], Any | None] = _read_winreg_value
+    else:
+        if sys.platform == "win32":
+            import winreg
+
+            hklm = winreg.HKEY_LOCAL_MACHINE
+            hkcu = winreg.HKEY_CURRENT_USER
+        else:
+            hklm = 0x80000002
+            hkcu = 0x80000001
+        reader = _read_reg
+
+    policy_checks = (
+        (hklm, "windows_policy_microphone_denied"),
+        (hkcu, "windows_user_policy_microphone_denied"),
+    )
+    for root, reason in policy_checks:
+        policy_val = reader(root, _WIN_POLICY_APP_PRIVACY_SUBKEY, "LetAppsAccessMicrophone")
+        if isinstance(policy_val, int) and not isinstance(policy_val, bool) and policy_val == 2:
+            return False, reason
+
+    consent_checks = (
+        (hklm, _WIN_CAPABILITY_MIC_SUBKEY, "windows_system_microphone_denied"),
+        (hklm, _WIN_CAPABILITY_MIC_NONPACKAGED_SUBKEY, "windows_system_desktop_microphone_denied"),
+        (hkcu, _WIN_CAPABILITY_MIC_SUBKEY, "windows_user_microphone_denied"),
+        (hkcu, _WIN_CAPABILITY_MIC_NONPACKAGED_SUBKEY, "windows_desktop_apps_microphone_denied"),
+    )
+    for root, subkey, reason in consent_checks:
+        val = reader(root, subkey, "Value")
+        if isinstance(val, str) and val.strip().lower() == "deny":
+            return False, reason
+
+    return True, "allowed"
 
 
 def _is_virtual_loopback_input(name: str) -> bool:
@@ -393,11 +542,14 @@ def list_candidate_audio_devices(
     if isinstance(spec, int) or (isinstance(spec, str) and spec.strip().isdigit()):
         return candidates
 
+    allow_wdm_ks = bool(preferred_hostapi and _is_wdm_ks_hostapi(preferred_hostapi))
+
     devices = list_audio_devices()
     valid_devices = [
         d
         for d in devices
         if (d["max_input_channels"] > 0 if kind == "input" else d["max_output_channels"] > 0)
+        and (allow_wdm_ks or not _is_wdm_ks_hostapi(str(d.get("hostapi_name", ""))))
     ]
 
     def _host_rank(dev: dict[str, Any]) -> tuple[int, int, int]:
@@ -452,18 +604,27 @@ def list_candidate_audio_devices(
             _add(dev)
         return candidates
 
+    def _is_disallowed_fallback_device(dev: dict[str, Any]) -> bool:
+        """Never silently fall back onto a non-default Bluetooth Hands-Free endpoint."""
+        name = str(dev.get("name", ""))
+        return _is_bluetooth_handsfree_input(name) and not _is_same_audio_device_name(
+            name, primary_name
+        )
+
     # 2. System default device from PortAudio (often MME/DirectSound)
     try:
         def_idx = sd.default.device[0 if kind == "input" else 1]
         if def_idx is not None and def_idx >= 0:
             match = next((d for d in valid_devices if d["index"] == def_idx), None)
-            if match is not None:
+            if match is not None and not _is_disallowed_fallback_device(match):
                 _add(match)
     except Exception:
         pass
 
     # 3. Remaining valid devices ordered by host API preference, virtual/loopback last
     for dev in sorted(valid_devices, key=_host_rank):
+        if _is_disallowed_fallback_device(dev):
+            continue
         _add(dev)
 
     return candidates
@@ -877,6 +1038,10 @@ class AudioManager:
         stopped, callbacks stalled (WASAPI/Bluetooth hang), or sustained bit-exact
         all-zero buffers indicate a dead endpoint.
         """
+        mic_allowed, mic_reason = is_microphone_access_allowed()
+        if not mic_allowed:
+            return False, f"microphone_access_denied:{mic_reason}"
+
         with self._lock:
             if not self._running or self._input_stream is None:
                 return False, "input_stream_not_running"
@@ -914,6 +1079,15 @@ class AudioManager:
         with self._lifecycle_lock:
             with self._lock:
                 restore_output = self._output_stream is not None
+            mic_allowed, mic_reason = is_microphone_access_allowed()
+            if not mic_allowed:
+                self.stop()
+                logger.info(
+                    "Skipping AudioManager stream recovery while OS microphone access is denied "
+                    "(%s).",
+                    mic_reason,
+                )
+                return False
             try:
                 self.stop()
                 refresh_audio_devices()
@@ -921,6 +1095,9 @@ class AudioManager:
                 if restore_output:
                     self.start_output_stream()
                 return True
+            except MicrophoneAccessDeniedError as exc:
+                logger.info("AudioManager stream recovery paused: %s", exc)
+                return False
             except Exception as exc:
                 logger.warning("AudioManager stream recovery failed: %s", exc)
                 return False
@@ -932,7 +1109,7 @@ class AudioManager:
             try:
                 self._start_once()
                 return
-            except AmbiguousAudioDeviceError:
+            except (AmbiguousAudioDeviceError, MicrophoneAccessDeniedError):
                 raise
             except (AudioDeviceNotFoundError, sd.PortAudioError, OSError) as exc:
                 if attempt >= attempts:
@@ -1182,6 +1359,13 @@ class AudioManager:
                 else:
                     self._chunk_buffer.clear()
             self._clear_native_mono_buffer()
+
+            mic_allowed, mic_reason = is_microphone_access_allowed()
+            if not mic_allowed:
+                raise MicrophoneAccessDeniedError(
+                    f"OS microphone access is denied ({mic_reason}). "
+                    "Enable microphone access in OS privacy settings to use voice capture."
+                )
 
             # Capture current OS default endpoint IDs BEFORE resolving candidates so any
             # hot-swap occurring mid-startup is caught on the very next watchdog poll.

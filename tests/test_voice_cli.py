@@ -281,3 +281,40 @@ async def test_check_live_api_connection_reports_active_model_name(
     assert msg == "Connected successfully to Gemini Live API (gemini-4-live)."
     fake_backend.connect.assert_awaited_once()
     fake_backend.close.assert_awaited_once()
+
+
+def test_run_voice_diagnose_mic_handles_mic_privacy_denied_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """run_voice_diagnose_mic returns ok=False cleanly when OS mic privacy is denied."""
+    from clea.surfaces.cli.voice import run_voice_diagnose_mic
+
+    monkeypatch.setattr(
+        "clea.surfaces.voice.audio.is_microphone_access_allowed",
+        lambda: (False, "windows_system_microphone_denied"),
+    )
+    monkeypatch.setattr(
+        "clea.surfaces.cli.voice.list_candidate_audio_devices",
+        lambda *_a, **_kw: [
+            {
+                "index": 14,
+                "name": "Microphone Array (Realtek(R) Audio)",
+                "hostapi_name": "Windows WASAPI",
+                "default_samplerate": 48000.0,
+                "max_input_channels": 2,
+            }
+        ],
+    )
+    output_lines: list[str] = []
+    result = run_voice_diagnose_mic(
+        duration=0.2,
+        print_fn=output_lines.append,
+        detector_factory=lambda **_kw: MagicMock(
+            active_engine="livekit",
+            model_path="test.onnx",
+            threshold=0.5,
+        ),
+    )
+    assert result["ok"] is False
+    assert "windows_system_microphone_denied" in result["error"]
+    assert any("microphone access is denied" in line.lower() for line in output_lines)
