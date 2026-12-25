@@ -24,7 +24,43 @@ CallState = Literal["idle", "connecting", "active", "ending"]
 TranscriptRole = Literal["user", "assistant"]
 ScreenCaptureTarget = Literal["active_window", "full_screen"]
 VoiceTrigger = Literal["manual", "wake_word", "hotkey", "ui"]
-UiView = Literal["chat", "voice", "activity", "memory", "settings"]
+UiView = Literal["chat", "harness", "voice", "activity", "memory", "settings"]
+HarnessInteractionMode = Literal["plan", "execute"]
+HarnessPermissionMode = Literal[
+    "supervised",
+    "auto_workspace_edits",
+    "auto_safe",
+    "full_access",
+]
+HarnessModelRoute = Literal["auto", "local_only", "cloud"]
+HarnessRunStatus = Literal[
+    "queued",
+    "running",
+    "awaiting_approval",
+    "awaiting_plan",
+    "succeeded",
+    "failed",
+    "cancelled",
+]
+HarnessApprovalScope = Literal["once", "session_workspace"]
+HarnessCommandStream = Literal["stdout", "stderr"]
+HarnessItemKind = Literal[
+    "user_goal",
+    "plan",
+    "reasoning",
+    "tool_call",
+    "browser_action",
+    "uia_action",
+    "visual_ground",
+    "verification",
+    "approval",
+    "command",
+    "file_diff",
+    "checkpoint",
+    "compaction",
+    "steering",
+    "summary",
+]
 FactCategory = Literal[
     "preference",
     "environment",
@@ -522,6 +558,114 @@ class WorkspaceGitInspectParams(_Model):
     diff_stat_only: bool = True
 
 
+class HarnessTokenBudget(_Model):
+    input_tokens: int = Field(default=0, ge=0)
+    output_tokens: int = Field(default=0, ge=0)
+    cloud_tokens: int = Field(default=0, ge=0)
+    local_ceiling_tokens: int = Field(default=12_288, ge=1)
+    local_context_window: int = Field(default=16_384, ge=1)
+
+
+class HarnessRunSummary(_Model):
+    run_id: str
+    title: str
+    status: HarnessRunStatus = "running"
+    interaction_mode: HarnessInteractionMode = "execute"
+    permission_mode: HarnessPermissionMode = "supervised"
+    model_route: HarnessModelRoute = "auto"
+    provider_route: str = "local"
+    workspace_path: str | None = None
+    branch_name: str | None = None
+    source_chat_session_id: str | None = None
+    goal: str = ""
+    steps_taken: int = Field(default=0, ge=0)
+    max_steps: int = Field(default=12, ge=1)
+    goal_verified: bool | None = None
+    verification_scope: VerificationScope = "dispatch_only"
+    input_tokens: int = Field(default=0, ge=0)
+    output_tokens: int = Field(default=0, ge=0)
+    cloud_tokens: int = Field(default=0, ge=0)
+    latest_seq: int = Field(default=0, ge=0)
+    summary: str = ""
+    error: str | None = None
+    created_at: str = ""
+    updated_at: str = ""
+    finished_at: str | None = None
+
+
+class HarnessTimelineItem(_Model):
+    item_id: str
+    kind: HarnessItemKind
+    seq: int = Field(default=0, ge=0)
+    status: str = "completed"
+    title: str = ""
+    text: str = ""
+    tool: str | None = None
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    result: dict[str, Any] | None = None
+    tier: str | None = None
+    goal_verified: bool | None = None
+    verification_scope: VerificationScope | None = None
+    duration_ms: int | None = Field(default=None, ge=0)
+    approval_id: str | None = None
+    risk_level: RiskTier | None = None
+    decision: ApprovalDecision | None = None
+    scope: HarnessApprovalScope | None = None
+    created_at: str = ""
+    updated_at: str = ""
+
+
+class HarnessShellSnapshotParams(_Model):
+    limit: int = Field(default=50, ge=1, le=200)
+
+
+class HarnessRunSnapshotParams(_Model):
+    run_id: str = Field(min_length=1, max_length=128)
+    limit: int = Field(default=80, ge=1, le=500)
+
+
+class HarnessRunHistoryPageParams(_Model):
+    run_id: str = Field(min_length=1, max_length=128)
+    before_seq: int = Field(ge=0)
+    limit: int = Field(default=50, ge=1, le=200)
+
+
+class HarnessRunCreateParams(_Model):
+    goal: str = Field(min_length=1, max_length=4000)
+    title: str | None = Field(default=None, max_length=200)
+    workspace_path: str | None = None
+    interaction_mode: HarnessInteractionMode = "execute"
+    permission_mode: HarnessPermissionMode = "supervised"
+    model_route: HarnessModelRoute = "auto"
+    source_chat_session_id: str | None = None
+    max_steps: int = Field(default=12, ge=1, le=20)
+    run_id: str | None = Field(default=None, max_length=128)
+
+
+class HarnessRunSteerParams(_Model):
+    run_id: str = Field(min_length=1, max_length=128)
+    instruction: str = Field(min_length=1, max_length=2000)
+
+
+class HarnessRunCancelParams(_Model):
+    run_id: str = Field(min_length=1, max_length=128)
+    reason: str = Field(default="user_cancelled", max_length=200)
+
+
+class HarnessRunSetModeParams(_Model):
+    run_id: str = Field(min_length=1, max_length=128)
+    interaction_mode: HarnessInteractionMode | None = None
+    permission_mode: HarnessPermissionMode | None = None
+    model_route: HarnessModelRoute | None = None
+
+
+class HarnessRunApproveParams(_Model):
+    run_id: str = Field(min_length=1, max_length=128)
+    approval_id: str = Field(min_length=1, max_length=128)
+    decision: ApprovalDecision
+    scope: HarnessApprovalScope = "once"
+
+
 class _Request(_Model):
     frame_type: Literal["request"] = "request"
     id: str = Field(default_factory=new_id)
@@ -933,6 +1077,46 @@ class McpListServersRequest(_Request):
     params: _EmptyParams = Field(default_factory=_EmptyParams)
 
 
+class HarnessShellSnapshotRequest(_Request):
+    method: Literal["harness.shell_snapshot"] = "harness.shell_snapshot"
+    params: HarnessShellSnapshotParams = Field(default_factory=HarnessShellSnapshotParams)
+
+
+class HarnessRunSnapshotRequest(_Request):
+    method: Literal["harness.run_snapshot"] = "harness.run_snapshot"
+    params: HarnessRunSnapshotParams
+
+
+class HarnessRunHistoryPageRequest(_Request):
+    method: Literal["harness.run_history_page"] = "harness.run_history_page"
+    params: HarnessRunHistoryPageParams
+
+
+class HarnessRunCreateRequest(_Request):
+    method: Literal["harness.run_create"] = "harness.run_create"
+    params: HarnessRunCreateParams
+
+
+class HarnessRunSteerRequest(_Request):
+    method: Literal["harness.run_steer"] = "harness.run_steer"
+    params: HarnessRunSteerParams
+
+
+class HarnessRunCancelRequest(_Request):
+    method: Literal["harness.run_cancel"] = "harness.run_cancel"
+    params: HarnessRunCancelParams
+
+
+class HarnessRunSetModeRequest(_Request):
+    method: Literal["harness.run_set_mode"] = "harness.run_set_mode"
+    params: HarnessRunSetModeParams
+
+
+class HarnessRunApproveRequest(_Request):
+    method: Literal["harness.run_approve"] = "harness.run_approve"
+    params: HarnessRunApproveParams
+
+
 RequestFrame = Annotated[
     HealthPingRequest
     | SessionNewRequest
@@ -1007,7 +1191,15 @@ RequestFrame = Annotated[
     | TaskRunRequest
     | TaskSteerRequest
     | TaskCancelRequest
-    | McpListServersRequest,
+    | McpListServersRequest
+    | HarnessShellSnapshotRequest
+    | HarnessRunSnapshotRequest
+    | HarnessRunHistoryPageRequest
+    | HarnessRunCreateRequest
+    | HarnessRunSteerRequest
+    | HarnessRunCancelRequest
+    | HarnessRunSetModeRequest
+    | HarnessRunApproveRequest,
     Field(discriminator="method"),
 ]
 """Any client-to-daemon request (discriminated by ``method``)."""
@@ -2098,6 +2290,64 @@ class McpListServersResult(_Model):
     total_tools: int = 0
 
 
+class HarnessShellSnapshotResult(_Model):
+    ok: bool = True
+    global_seq: int = Field(default=0, ge=0)
+    runs: list[HarnessRunSummary] = Field(default_factory=list)
+
+
+class HarnessRunSnapshotResult(_Model):
+    ok: bool = True
+    run: HarnessRunSummary
+    items: list[HarnessTimelineItem] = Field(default_factory=list)
+    snapshot_seq: int = Field(default=0, ge=0)
+    has_older: bool = False
+    token_budget: HarnessTokenBudget = Field(default_factory=HarnessTokenBudget)
+    artifacts: dict[str, Any] = Field(default_factory=dict)
+    pending_approvals: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class HarnessRunHistoryPageResult(_Model):
+    ok: bool = True
+    run_id: str
+    items: list[HarnessTimelineItem] = Field(default_factory=list)
+    has_older: bool = False
+
+
+class HarnessRunCreateResult(_Model):
+    ok: bool = True
+    run: HarnessRunSummary
+
+
+class HarnessRunSteerResult(_Model):
+    ok: bool = True
+    run_id: str
+    accepted: bool = True
+    message: str = ""
+
+
+class HarnessRunCancelResult(_Model):
+    ok: bool = True
+    run_id: str
+    cancelled: bool = True
+    status: str = "cancelled"
+    message: str = ""
+
+
+class HarnessRunSetModeResult(_Model):
+    ok: bool = True
+    run: HarnessRunSummary
+
+
+class HarnessRunApproveResult(_Model):
+    ok: bool = True
+    run_id: str
+    approval_id: str
+    decision: ApprovalDecision
+    scope: HarnessApprovalScope = "once"
+    resolved: bool = True
+
+
 METHOD_RESULTS: dict[str, type[_Model]] = {
     "health.ping": HealthPingResult,
     "session.new": SessionNewResult,
@@ -2173,6 +2423,14 @@ METHOD_RESULTS: dict[str, type[_Model]] = {
     "task.steer": TaskSteerResult,
     "task.cancel": TaskCancelResult,
     "mcp.list_servers": McpListServersResult,
+    "harness.shell_snapshot": HarnessShellSnapshotResult,
+    "harness.run_snapshot": HarnessRunSnapshotResult,
+    "harness.run_history_page": HarnessRunHistoryPageResult,
+    "harness.run_create": HarnessRunCreateResult,
+    "harness.run_steer": HarnessRunSteerResult,
+    "harness.run_cancel": HarnessRunCancelResult,
+    "harness.run_set_mode": HarnessRunSetModeResult,
+    "harness.run_approve": HarnessRunApproveResult,
 }
 """Result payload model for each request method (carried in ``ResponseFrame.result``)."""
 
@@ -2450,6 +2708,98 @@ class TaskProgressEvent(_Event):
     data: TaskProgressData
 
 
+class HarnessRunUpdatedData(_Model):
+    run_id: str
+    seq: int = Field(default=0, ge=0)
+    status: HarnessRunStatus = "running"
+    interaction_mode: HarnessInteractionMode = "execute"
+    permission_mode: HarnessPermissionMode = "supervised"
+    model_route: HarnessModelRoute = "auto"
+    provider_route: str = "local"
+    steps_taken: int = Field(default=0, ge=0)
+    max_steps: int = Field(default=12, ge=1)
+    token_budget: HarnessTokenBudget = Field(default_factory=HarnessTokenBudget)
+    goal_verified: bool | None = None
+    verification_scope: VerificationScope = "dispatch_only"
+    summary: str = ""
+    error: str | None = None
+    updated_at: str = ""
+
+
+class HarnessItemDeltaData(_Model):
+    run_id: str
+    seq: int = Field(default=0, ge=0)
+    item_id: str
+    field: str = "text"
+    delta: str = ""
+
+
+class HarnessItemUpdatedData(_Model):
+    run_id: str
+    seq: int = Field(default=0, ge=0)
+    item: HarnessTimelineItem
+
+
+class HarnessCommandOutputData(_Model):
+    run_id: str
+    item_id: str
+    stream: HarnessCommandStream = "stdout"
+    chunk: str = ""
+    truncated: bool = False
+
+
+class HarnessApprovalRequestedData(_Model):
+    run_id: str
+    seq: int = Field(default=0, ge=0)
+    approval_id: str
+    item_id: str | None = None
+    tool: str
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    risk_level: RiskTier = "reversible"
+    timeout_seconds: float = 120.0
+    reason: str = ""
+
+
+class HarnessApprovalResolvedData(_Model):
+    run_id: str
+    seq: int = Field(default=0, ge=0)
+    approval_id: str
+    item_id: str | None = None
+    decision: ApprovalDecision
+    scope: HarnessApprovalScope = "once"
+    reason: ApprovalReason = "user"
+
+
+class HarnessRunUpdatedEvent(_Event):
+    event: Literal["harness.run_updated"] = "harness.run_updated"
+    data: HarnessRunUpdatedData
+
+
+class HarnessItemDeltaEvent(_Event):
+    event: Literal["harness.item_delta"] = "harness.item_delta"
+    data: HarnessItemDeltaData
+
+
+class HarnessItemUpdatedEvent(_Event):
+    event: Literal["harness.item_updated"] = "harness.item_updated"
+    data: HarnessItemUpdatedData
+
+
+class HarnessCommandOutputEvent(_Event):
+    event: Literal["harness.command_output"] = "harness.command_output"
+    data: HarnessCommandOutputData
+
+
+class HarnessApprovalRequestedEvent(_Event):
+    event: Literal["harness.approval_requested"] = "harness.approval_requested"
+    data: HarnessApprovalRequestedData
+
+
+class HarnessApprovalResolvedEvent(_Event):
+    event: Literal["harness.approval_resolved"] = "harness.approval_resolved"
+    data: HarnessApprovalResolvedData
+
+
 EventFrame = Annotated[
     AssistantTokenEvent
     | ToolCallStartedEvent
@@ -2471,7 +2821,13 @@ EventFrame = Annotated[
     | MemoryUpdatedEvent
     | TimerFiredEvent
     | ReminderFiredEvent
-    | TaskProgressEvent,
+    | TaskProgressEvent
+    | HarnessRunUpdatedEvent
+    | HarnessItemDeltaEvent
+    | HarnessItemUpdatedEvent
+    | HarnessCommandOutputEvent
+    | HarnessApprovalRequestedEvent
+    | HarnessApprovalResolvedEvent,
     Field(discriminator="event"),
 ]
 """Any daemon-to-client event (discriminated by ``event``)."""
@@ -2499,6 +2855,12 @@ EVENT_NAMES: tuple[str, ...] = (
     "conversation_created",
     "memory.updated",
     "task.progress",
+    "harness.run_updated",
+    "harness.item_delta",
+    "harness.item_updated",
+    "harness.command_output",
+    "harness.approval_requested",
+    "harness.approval_resolved",
 )
 
 

@@ -199,6 +199,38 @@ import type {
   TaskProgressData,
   McpServerItem,
   McpListServersResult,
+  HarnessInteractionMode,
+  HarnessPermissionMode,
+  HarnessModelRoute,
+  HarnessRunStatus,
+  HarnessApprovalScope,
+  HarnessCommandStream,
+  HarnessItemKind,
+  HarnessTokenBudget,
+  HarnessRunSummary,
+  HarnessTimelineItem,
+  HarnessShellSnapshotParams,
+  HarnessShellSnapshotResult,
+  HarnessRunSnapshotParams,
+  HarnessRunSnapshotResult,
+  HarnessRunHistoryPageParams,
+  HarnessRunHistoryPageResult,
+  HarnessRunCreateParams,
+  HarnessRunCreateResult,
+  HarnessRunSteerParams,
+  HarnessRunSteerResult,
+  HarnessRunCancelParams,
+  HarnessRunCancelResult,
+  HarnessRunSetModeParams,
+  HarnessRunSetModeResult,
+  HarnessRunApproveParams,
+  HarnessRunApproveResult,
+  HarnessRunUpdatedData,
+  HarnessItemDeltaData,
+  HarnessItemUpdatedData,
+  HarnessCommandOutputData,
+  HarnessApprovalRequestedData,
+  HarnessApprovalResolvedData,
 } from "./generated";
 
 export type {
@@ -402,6 +434,38 @@ export type {
   TaskProgressData,
   McpServerItem,
   McpListServersResult,
+  HarnessInteractionMode,
+  HarnessPermissionMode,
+  HarnessModelRoute,
+  HarnessRunStatus,
+  HarnessApprovalScope,
+  HarnessCommandStream,
+  HarnessItemKind,
+  HarnessTokenBudget,
+  HarnessRunSummary,
+  HarnessTimelineItem,
+  HarnessShellSnapshotParams,
+  HarnessShellSnapshotResult,
+  HarnessRunSnapshotParams,
+  HarnessRunSnapshotResult,
+  HarnessRunHistoryPageParams,
+  HarnessRunHistoryPageResult,
+  HarnessRunCreateParams,
+  HarnessRunCreateResult,
+  HarnessRunSteerParams,
+  HarnessRunSteerResult,
+  HarnessRunCancelParams,
+  HarnessRunCancelResult,
+  HarnessRunSetModeParams,
+  HarnessRunSetModeResult,
+  HarnessRunApproveParams,
+  HarnessRunApproveResult,
+  HarnessRunUpdatedData,
+  HarnessItemDeltaData,
+  HarnessItemUpdatedData,
+  HarnessCommandOutputData,
+  HarnessApprovalRequestedData,
+  HarnessApprovalResolvedData,
 };
 
 export type CleaMethod = NonNullable<Request["method"]>;
@@ -481,6 +545,14 @@ export interface MethodParamsMap {
   "task.steer": TaskSteerParams;
   "task.cancel": TaskCancelParams;
   "mcp.list_servers": Record<string, never>;
+  "harness.shell_snapshot": HarnessShellSnapshotParams;
+  "harness.run_snapshot": HarnessRunSnapshotParams;
+  "harness.run_history_page": HarnessRunHistoryPageParams;
+  "harness.run_create": HarnessRunCreateParams;
+  "harness.run_steer": HarnessRunSteerParams;
+  "harness.run_cancel": HarnessRunCancelParams;
+  "harness.run_set_mode": HarnessRunSetModeParams;
+  "harness.run_approve": HarnessRunApproveParams;
 }
 
 export interface MethodResultMap {
@@ -558,6 +630,14 @@ export interface MethodResultMap {
   "task.steer": TaskSteerResult;
   "task.cancel": TaskCancelResult;
   "mcp.list_servers": McpListServersResult;
+  "harness.shell_snapshot": HarnessShellSnapshotResult;
+  "harness.run_snapshot": HarnessRunSnapshotResult;
+  "harness.run_history_page": HarnessRunHistoryPageResult;
+  "harness.run_create": HarnessRunCreateResult;
+  "harness.run_steer": HarnessRunSteerResult;
+  "harness.run_cancel": HarnessRunCancelResult;
+  "harness.run_set_mode": HarnessRunSetModeResult;
+  "harness.run_approve": HarnessRunApproveResult;
 }
 
 export type ConnectionState =
