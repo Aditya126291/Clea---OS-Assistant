@@ -7,6 +7,7 @@ import socket
 from datetime import datetime
 from typing import Any
 
+from clea.core.policy import ToolPolicyMetadata
 from clea.tools.registry import RiskLevel, ToolRegistry
 
 
@@ -50,5 +51,12 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
             "additionalProperties": False,
         },
         risk_level=RiskLevel.READ_ONLY,
+        policy=ToolPolicyMetadata(
+            category="os",
+            capability_group="core",
+            effect="read_only",
+            parallel_safe=True,
+            compact_description="Get current local date/time and basic host OS info.",
+        ),
         handler=get_system_info,
     )

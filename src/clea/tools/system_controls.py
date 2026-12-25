@@ -16,6 +16,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from clea.core.policy import ToolPolicyMetadata
 from clea.surfaces.voice.win32 import (
     _MONITORINFOEXW,
     _RECT,
@@ -2751,6 +2752,15 @@ def register_system_control_tools(
             "additionalProperties": False,
         },
         risk_level=manage_window_risk,
+        policy=ToolPolicyMetadata(
+            category="os",
+            capability_group="core",
+            effect="os_mutate",
+            parallel_safe=False,
+            dynamic_effect_fn="manage_window",
+            expected_verification_scope="window_layout",
+            compact_description="List, inspect, focus, snap, resize, or close Windows windows.",
+        ),
         handler=manage_window_fn,
     )
 
@@ -2768,6 +2778,14 @@ def register_system_control_tools(
                 "additionalProperties": False,
             },
             risk_level=RiskLevel.READ_ONLY,
+            policy=ToolPolicyMetadata(
+                category="os",
+                capability_group="core",
+                effect="read_only",
+                parallel_safe=False,
+                expected_verification_scope="window_layout",
+                compact_description="Get zero-image Win32 Z-order window geometry and occlusion.",
+            ),
             handler=lambda: inspect_window_layout(
                 user32=user32,
                 focus_backend=focus_backend,
@@ -2810,6 +2828,16 @@ def register_system_control_tools(
             "additionalProperties": False,
         },
         risk_level=system_control_risk,
+        policy=ToolPolicyMetadata(
+            category="os",
+            capability_group="core",
+            effect="os_mutate",
+            parallel_safe=False,
+            requires_state_diff=False,
+            dynamic_effect_fn="system_control",
+            expected_verification_scope="media_session",
+            compact_description="Control volume, brightness, media playback, or Windows theme.",
+        ),
         handler=system_control_fn,
     )
 
@@ -2846,5 +2874,13 @@ def register_system_control_tools(
             "additionalProperties": False,
         },
         risk_level=system_diagnostics_risk,
+        policy=ToolPolicyMetadata(
+            category="os",
+            capability_group="core",
+            effect="read_only",
+            parallel_safe=False,
+            dynamic_effect_fn="system_diagnostics",
+            compact_description="Query battery, network, RAM, top processes, or TCP port listener.",
+        ),
         handler=system_diagnostics,
     )

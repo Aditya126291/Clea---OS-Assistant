@@ -6,6 +6,7 @@ import asyncio
 import logging
 from typing import Any
 
+from clea.core.policy import ToolPolicyMetadata
 from clea.memory.database import FACT_CATEGORIES, normalize_fact_category
 from clea.memory.store import FIXED_SECTIONS, MemoryStore
 from clea.tools.registry import RiskLevel, ToolRegistry
@@ -134,6 +135,13 @@ def register_memory_tools(registry: ToolRegistry, memory: MemoryStore) -> None:
             "additionalProperties": False,
         },
         risk_level=RiskLevel.REVERSIBLE,
+        policy=ToolPolicyMetadata(
+            category="memory",
+            capability_group="memory",
+            effect="os_mutate",
+            parallel_safe=False,
+            compact_description="Save a durable personal fact or preference.",
+        ),
         handler=remember_handler,
     )
 
@@ -155,6 +163,13 @@ def register_memory_tools(registry: ToolRegistry, memory: MemoryStore) -> None:
             "additionalProperties": False,
         },
         risk_level=RiskLevel.DESTRUCTIVE,
+        policy=ToolPolicyMetadata(
+            category="memory",
+            capability_group="memory",
+            effect="destructive",
+            parallel_safe=False,
+            compact_description="Delete durable memory facts matching query (destructive).",
+        ),
         handler=forget_handler,
     )
 
@@ -188,6 +203,13 @@ def register_memory_tools(registry: ToolRegistry, memory: MemoryStore) -> None:
             "additionalProperties": False,
         },
         risk_level=RiskLevel.READ_ONLY,
+        policy=ToolPolicyMetadata(
+            category="memory",
+            capability_group="memory",
+            effect="read_only",
+            parallel_safe=True,
+            compact_description="Search past chat/voice session summaries via FTS5 BM25.",
+        ),
         handler=search_episodic_memory_handler,
     )
 
@@ -236,5 +258,13 @@ def register_memory_tools(registry: ToolRegistry, memory: MemoryStore) -> None:
             "additionalProperties": False,
         },
         risk_level=RiskLevel.REVERSIBLE,
+        policy=ToolPolicyMetadata(
+            category="memory",
+            capability_group="memory",
+            effect="os_mutate",
+            parallel_safe=False,
+            dynamic_effect_fn="manage_memory",
+            compact_description="Add, update, or delete structured Tier 3 memory facts.",
+        ),
         handler=manage_memory_handler,
     )

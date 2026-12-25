@@ -25,6 +25,7 @@ from PIL import Image, ImageChops, ImageOps
 from pydantic import BaseModel, Field
 
 import clea.tools.windows_os as _windows_os
+from clea.core.policy import ToolPolicyMetadata
 from clea.memory.store import default_data_dir
 from clea.surfaces.voice.win32 import (
     _RECT,
@@ -1728,6 +1729,13 @@ def register_vision_tools(
             "additionalProperties": False,
         },
         risk_level=risk_level,
+        policy=ToolPolicyMetadata(
+            category="vision",
+            capability_group="vision",
+            effect="read_only",
+            parallel_safe=False,
+            compact_description="Capture and inspect active/background window or clipboard image.",
+        ),
         handler=lambda target="auto", question="", include_image=True: inspect_screen(
             target=target,
             question=question,

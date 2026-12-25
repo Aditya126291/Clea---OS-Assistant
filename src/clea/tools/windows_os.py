@@ -39,6 +39,7 @@ from clea.core.circuit_breaker import (
 from clea.core.circuit_breaker import (
     is_custom_protocol_uri as is_custom_protocol_uri,
 )
+from clea.core.policy import ToolPolicyMetadata
 from clea.tools.cdp_bridge import (
     CDP_REMOTE_DEBUGGING_HINT,
     CDPBridge,
@@ -11482,6 +11483,14 @@ def register_windows_os_tools(
         },
         risk_level=mutating_risk,
         auto_approve=mutating_auto_approve,
+        policy=ToolPolicyMetadata(
+            category="os",
+            capability_group="core",
+            effect="os_mutate",
+            parallel_safe=False,
+            expected_verification_scope="window_focus",
+            compact_description="Focus or launch installed native/Store/PWA desktop app.",
+        ),
         handler=_open_or_focus_handler,
     )
 
@@ -11517,6 +11526,15 @@ def register_windows_os_tools(
             },
             risk_level=mutating_risk,
             auto_approve=mutating_auto_approve,
+            policy=ToolPolicyMetadata(
+                category="browser",
+                capability_group="core",
+                effect="os_mutate",
+                parallel_safe=False,
+                requires_state_diff=True,
+                expected_verification_scope="browser_dom",
+                compact_description="Open http/https URL or custom protocol URI.",
+            ),
             handler=_open_url_handler,
         )
 
@@ -11550,6 +11568,13 @@ def register_windows_os_tools(
             "additionalProperties": False,
         },
         risk_level=read_only_risk,
+        policy=ToolPolicyMetadata(
+            category="uia",
+            capability_group="core",
+            effect="read_only",
+            parallel_safe=False,
+            compact_description="Snapshot UI refs ('b#' CDP, 'e#' UIA, 'o#' OCR).",
+        ),
         handler=_ui_snapshot_handler,
     )
 
@@ -11591,6 +11616,16 @@ def register_windows_os_tools(
         },
         risk_level=mutating_risk,
         auto_approve=mutating_auto_approve,
+        policy=ToolPolicyMetadata(
+            category="uia",
+            capability_group="core",
+            effect="os_mutate",
+            parallel_safe=False,
+            requires_state_diff=True,
+            requires_focus_guard=True,
+            expected_verification_scope="ui_element_delta",
+            compact_description="Act on a grounded ref ('b#', 'e#', 'o#', 'v#').",
+        ),
         handler=_ui_act_handler,
     )
 
@@ -11672,6 +11707,16 @@ def register_windows_os_tools(
         },
         risk_level=mutating_risk,
         auto_approve=mutating_auto_approve,
+        policy=ToolPolicyMetadata(
+            category="uia",
+            capability_group="core",
+            effect="os_mutate",
+            parallel_safe=False,
+            requires_state_diff=True,
+            requires_focus_guard=True,
+            expected_verification_scope="ui_element_delta",
+            compact_description="Run 1-6 deterministic UI steps with one before/after diff.",
+        ),
         handler=_ui_batch_handler,
     )
 
@@ -11702,6 +11747,16 @@ def register_windows_os_tools(
         },
         risk_level=mutating_risk,
         auto_approve=mutating_auto_approve,
+        policy=ToolPolicyMetadata(
+            category="uia",
+            capability_group="core",
+            effect="os_mutate",
+            parallel_safe=False,
+            requires_state_diff=True,
+            requires_focus_guard=True,
+            expected_verification_scope="ui_element_delta",
+            compact_description="Find and click a visible UI control by name.",
+        ),
         handler=_click_ui_element_handler,
     )
 
@@ -11779,6 +11834,18 @@ def register_windows_os_tools(
         },
         risk_level=mutating_risk,
         auto_approve=mutating_auto_approve,
+        policy=ToolPolicyMetadata(
+            category="os",
+            capability_group="core",
+            effect="os_mutate",
+            parallel_safe=False,
+            requires_state_diff=True,
+            requires_focus_guard=True,
+            allows_raw_coords=True,
+            dynamic_effect_fn="gui_action",
+            expected_verification_scope="in_app_view",
+            compact_description="Keyboard, scroll, wait, history, or ref input with focus guard.",
+        ),
         handler=_gui_action_handler,
     )
 
@@ -11803,6 +11870,13 @@ def register_windows_os_tools(
             "additionalProperties": False,
         },
         risk_level=read_only_risk,
+        policy=ToolPolicyMetadata(
+            category="uia",
+            capability_group="core",
+            effect="read_only",
+            parallel_safe=False,
+            compact_description="Inspect visible UI Automation controls and coordinates.",
+        ),
         handler=_inspect_ui_elements_handler,
     )
 
@@ -11843,5 +11917,16 @@ def register_windows_os_tools(
         },
         risk_level=mutating_risk,
         auto_approve=mutating_auto_approve,
+        policy=ToolPolicyMetadata(
+            category="vision",
+            capability_group="core",
+            effect="os_mutate",
+            parallel_safe=False,
+            requires_state_diff=True,
+            requires_focus_guard=True,
+            dynamic_effect_fn="locate_visual_target",
+            expected_verification_scope="in_app_view",
+            compact_description="Locate icon/control visually ('v#'); pass action='click'.",
+        ),
         handler=_locate_visual_target_handler,
     )

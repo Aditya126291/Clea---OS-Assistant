@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 
+from clea.core.policy import ToolPolicyMetadata
 from clea.tools.registry import RiskLevel, ToolRegistry
 
 logger = logging.getLogger(__name__)
@@ -1520,6 +1521,13 @@ def register_clipboard_tools(
             "additionalProperties": False,
         },
         risk_level=read_risk,
+        policy=ToolPolicyMetadata(
+            category="clipboard",
+            capability_group="clipboard",
+            effect="read_only",
+            parallel_safe=True,
+            compact_description="Inspect clipboard type, size, and text preview.",
+        ),
         handler=lambda max_chars=4000: read_clipboard(
             max_chars=max_chars, clipboard_service=service
         ),
@@ -1556,6 +1564,14 @@ def register_clipboard_tools(
             "additionalProperties": False,
         },
         risk_level=transform_risk,
+        policy=ToolPolicyMetadata(
+            category="clipboard",
+            capability_group="clipboard",
+            effect="os_mutate",
+            parallel_safe=False,
+            dynamic_effect_fn="transform_clipboard",
+            compact_description="Transform clipboard text (format/minify JSON, clean, unwrap).",
+        ),
         handler=lambda action, update_clipboard=True: transform_clipboard(
             action=action, update_clipboard=update_clipboard, clipboard_service=service
         ),
@@ -1584,6 +1600,13 @@ def register_clipboard_tools(
             "additionalProperties": False,
         },
         risk_level=save_risk,
+        policy=ToolPolicyMetadata(
+            category="clipboard",
+            capability_group="clipboard",
+            effect="workspace_write",
+            parallel_safe=False,
+            compact_description="Save clipboard content to Desktop or Documents.",
+        ),
         handler=lambda filename=None, directory="desktop": save_clipboard_to_file(
             filename=filename, directory=directory, clipboard_service=service
         ),
@@ -1617,6 +1640,13 @@ def register_clipboard_tools(
             "additionalProperties": False,
         },
         risk_level=open_risk,
+        policy=ToolPolicyMetadata(
+            category="clipboard",
+            capability_group="clipboard",
+            effect="os_mutate",
+            parallel_safe=False,
+            compact_description="Open a local file or http/https URL (or from clipboard).",
+        ),
         handler=lambda target=None, use_clipboard=False: open_path_or_url(
             target=target, use_clipboard=use_clipboard, clipboard_service=service
         ),
