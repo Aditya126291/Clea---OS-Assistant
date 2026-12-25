@@ -50,9 +50,8 @@ def extract_line_aligned_tail(
     nl_idx = decoded.find("\n")
     if nl_idx != -1 and nl_idx + 1 < len(decoded):
         decoded = decoded[nl_idx + 1 :]
-    elif nl_idx != -1 and nl_idx + 1 == len(decoded):
-        # Single huge line ended right at newline; keep clean empty tail instead of partial line.
-        decoded = ""
+    # When a single huge line ends right at '\n' (nl_idx + 1 == len(decoded)),
+    # keep the valid UTF-8 suffix instead of silently discarding the entire line.
     # Guarantee final encoded byte length never exceeds max_bytes.
     final_raw = decoded.encode("utf-8")
     if len(final_raw) > max_bytes:
@@ -74,6 +73,7 @@ class _CommandBuffer:
     total_bytes: int = 0
     total_lines: int = 0
     truncated: bool = False
+    last_ended_with_newline: bool = True
 
 
 class CommandOutputHub:
@@ -140,10 +140,14 @@ class CommandOutputHub:
                 if was_clipped:
                     buf.truncated = True
                 entry_bytes = len(clipped_text.encode("utf-8"))
-                entry_lines = max(1, clipped_text.count("\n"))
-                # Count trailing non-newline segment as a line when text has multiple lines.
-                if "\n" in clipped_text and not clipped_text.endswith("\n"):
-                    entry_lines += 1
+                newline_count = clipped_text.count("\n")
+                if buf.last_ended_with_newline:
+                    entry_lines = (
+                        newline_count if clipped_text.endswith("\n") else newline_count + 1
+                    )
+                else:
+                    entry_lines = newline_count
+                buf.last_ended_with_newline = clipped_text.endswith("\n")
                 buf.entries.append(
                     _OutputEntry(
                         stream=stream,
@@ -210,7 +214,7 @@ class CommandOutputHub:
         clear: bool = False,
     ) -> tuple[str, bool]:
         """Return a redacted, line-aligned tail (<= 64 KiB by default) for persistence."""
-        cap = self.persisted_tail_bytes if max_bytes is None else max(1, int(max_bytes))
+        cap = self.persisted_tail_bytes if max_bytes is None else max(0, int(max_bytes))
         with self._lock:
             buf = (
                 self._buffers.pop((run_id, item_id), None)
@@ -221,9 +225,9 @@ class CommandOutputHub:
                 return ("", False)
             full_text = "".join(e.text for e in buf.entries)
             prior_truncated = buf.truncated
-        tail_text, tail_truncated = extract_line_aligned_tail(full_text, max_bytes=cap)
-        safe_tail = _sanitize_audit_string(tail_text)
-        return (safe_tail, prior_truncated or tail_truncated)
+        safe_full = _sanitize_audit_string(full_text)
+        tail_text, tail_truncated = extract_line_aligned_tail(safe_full, max_bytes=cap)
+        return (tail_text, prior_truncated or tail_truncated)
 
     def clear_run(self, run_id: str) -> None:
         """Drop all in-memory command buffers belonging to *run_id*."""

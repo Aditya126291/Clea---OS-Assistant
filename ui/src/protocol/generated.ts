@@ -1986,6 +1986,7 @@ export type Ok38 = boolean;
 export type Items1 = HarnessTimelineItem[];
 export type SnapshotSeq = number;
 export type HasOlder = boolean;
+export type NextBeforeSeq = number | null;
 export type PendingApprovals = {
   [k: string]: unknown | undefined;
 }[];
@@ -1993,6 +1994,7 @@ export type Ok39 = boolean;
 export type RunId14 = string;
 export type Items2 = HarnessTimelineItem[];
 export type HasOlder1 = boolean;
+export type NextBeforeSeq1 = number | null;
 export type Ok40 = boolean;
 export type Ok41 = boolean;
 export type RunId15 = string;
@@ -4678,6 +4680,7 @@ export interface HarnessRunSnapshotResult {
   items?: Items1;
   snapshot_seq?: SnapshotSeq;
   has_older?: HasOlder;
+  next_before_seq?: NextBeforeSeq;
   token_budget?: HarnessTokenBudget;
   artifacts?: Artifacts;
   pending_approvals?: PendingApprovals;
@@ -4690,6 +4693,7 @@ export interface HarnessRunHistoryPageResult {
   run_id: RunId14;
   items?: Items2;
   has_older?: HasOlder1;
+  next_before_seq?: NextBeforeSeq1;
 }
 export interface HarnessRunCreateResult {
   ok?: Ok40;

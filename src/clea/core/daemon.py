@@ -556,14 +556,33 @@ class CleaDaemon:
             self.agent.task_planner = self.task_planner
         self._harness_event_coalescer = LiveEventQueueCoalescer()
         self._harness_flush_task: asyncio.Task[None] | None = None
-        self.harness_store: HarnessEventStore = harness_store or HarnessEventStore(
-            db_path=data_base_dir / "harness.db"
+        self.harness_store: HarnessEventStore = harness_store or (
+            harness_engine.store
+            if harness_engine is not None
+            else HarnessEventStore(db_path=data_base_dir / "harness.db")
+        )
+        # Never disguise the cloud agent provider fallback as HarnessEngine's local provider:
+        # doing so would let model_route="local_only" silently bill cloud Gemini as "local".
+        harness_local_provider: LLMProvider | None = (
+            resolved_planner_provider
+            if (
+                resolved_planner_provider is not None
+                and (
+                    planner_provider is not None
+                    or (
+                        resolved_planner_provider is not self.agent.provider
+                        and type(resolved_planner_provider) is not GeminiProvider
+                        and getattr(resolved_planner_provider, "provider_name", "") != "gemini"
+                    )
+                )
+            )
+            else None
         )
         self.harness_engine: HarnessEngine = harness_engine or HarnessEngine(
             store=self.harness_store,
             registry=self.agent.registry,
             mcp_host=self.mcp_host,
-            local_provider=resolved_planner_provider,
+            local_provider=harness_local_provider,
             cloud_provider=self.agent.provider,
             audit_logger=self.agent.registry._audit,
             on_event=self._emit_harness_event,

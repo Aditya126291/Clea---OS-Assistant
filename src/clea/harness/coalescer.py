@@ -54,10 +54,14 @@ class DeltaCoalescer:
             await self.flush_all()
         except asyncio.CancelledError:
             return
+        finally:
+            self._timer_task = None
+            if self._buffers and not self._closed:
+                self._schedule_timer()
 
     def push(self, run_id: str, item_id: str, field: str, delta: str) -> None:
         """Buffer a text delta fragment for ``(run_id, item_id, field)``."""
-        if not delta:
+        if not delta or self._closed:
             return
         key = (run_id, item_id, field)
         parts = self._buffers.get(key)
@@ -185,10 +189,7 @@ class LiveEventQueueCoalescer:
                 # Stale out-of-order frame arriving behind a newer queued snapshot.
                 self.collapsed_count += 1
                 return True
-            try:
-                self._queue.remove(existing_frame)
-            except ValueError:
-                pass
+            self._queue = deque(f for f in self._queue if f is not existing_frame)
             self._latest_item_entries[key] = (seq, frame)
             self._queue.append(frame)
             self.collapsed_count += 1

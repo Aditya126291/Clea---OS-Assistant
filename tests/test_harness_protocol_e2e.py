@@ -14,10 +14,11 @@ from clea.core.agent import AgentLoop
 from clea.core.auth import PROTOCOL_NAME, TOKEN_SUBPROTOCOL_PREFIX
 from clea.core.daemon import CleaDaemon
 from clea.core.policy import ToolPolicyMetadata
-from clea.core.protocol import ResponseFrame, parse_frame
+from clea.core.protocol import HarnessRunCreateParams, ResponseFrame, parse_frame
+from clea.harness.engine import _canonical_call_key
 from clea.harness.store import HarnessEventStore
 from clea.memory.store import MemoryStore
-from clea.providers.base import LLMProvider, Message, StreamChunk, ToolCall
+from clea.providers.base import LLMProvider, Message, StreamChunk, TokenUsage, ToolCall
 from clea.tools import AuditLogger, RiskLevel, ToolDefinition, ToolRegistry
 
 
@@ -517,6 +518,669 @@ def test_daemon_reconciles_orphaned_harness_run_on_startup(tmp_path: Path) -> No
             assert row is not None
             assert row["status"] == "failed"
             assert row["goal_verified"] is False
+        finally:
+            await daemon.stop()
+
+    asyncio.run(_run())
+
+
+def test_harness_concurrent_runs_deny_timeout_and_causal_ordering(tmp_path: Path) -> None:
+    calls_log: list[tuple[str, dict[str, Any]]] = []
+    ws_dir = tmp_path / "workspace"
+    ws_dir.mkdir()
+    target_file = str(ws_dir / "note.txt")
+    registry = _build_test_registry(tmp_path, calls_log)
+
+    class _RoutingProvider(LLMProvider):
+        provider_name = "mock"
+        compact_tool_schemas = False
+
+        def __init__(self) -> None:
+            self._counts: dict[str, int] = {}
+
+        @property
+        def model_name(self) -> str:
+            return "mock-concurrent"
+
+        async def stream_turn(
+            self,
+            *,
+            messages: list[Message],
+            tools: list[ToolDefinition],
+            system_prompt: str,
+        ) -> AsyncIterator[StreamChunk]:
+            goal = messages[0].content if messages else ""
+            n = self._counts.get(goal, 0)
+            self._counts[goal] = n + 1
+            if "APPROVE_ME" in goal and n == 0:
+                yield StreamChunk(
+                    type="tool_call",
+                    tool_call=ToolCall(
+                        id="c-app",
+                        name="manage_file",
+                        arguments={"action": "write", "path": target_file, "content": "ok"},
+                    ),
+                )
+            elif "DENY_ME" in goal and n == 0:
+                yield StreamChunk(
+                    type="tool_call",
+                    tool_call=ToolCall(
+                        id="c-deny",
+                        name="manage_file",
+                        arguments={"action": "write", "path": target_file, "content": "no"},
+                    ),
+                )
+            elif "FAST_READ" in goal and n == 0:
+                yield StreamChunk(
+                    type="tool_call",
+                    tool_call=ToolCall(id="c-read", name="read_clipboard", arguments={}),
+                )
+            else:
+                yield StreamChunk(type="text_delta", text="Done.")
+            yield StreamChunk(
+                type="done",
+                usage=TokenUsage(input_tokens=40, output_tokens=10),
+            )
+
+    async def _run() -> None:
+        memory = MemoryStore(base_dir=tmp_path / "memory")
+        agent = AgentLoop(
+            provider=_ScriptedProvider([]),
+            registry=registry,
+            memory=memory,
+            background_memory_hooks=False,
+        )
+        store = HarnessEventStore(db_path=tmp_path / "harness.db")
+        daemon = CleaDaemon(
+            agent=agent,
+            host="127.0.0.1",
+            port=0,
+            extension_bridge_port=0,
+            planner_provider=_RoutingProvider(),
+            harness_store=store,
+            approval_timeout=10.0,
+        )
+        await daemon.start()
+        try:
+            url = f"ws://127.0.0.1:{daemon.bound_port}"
+            events: list[Any] = []
+            async with websockets.connect(
+                url,
+                subprotocols=[PROTOCOL_NAME, f"{TOKEN_SUBPROTOCOL_PREFIX}{daemon.token}"],  # type: ignore[list-item]
+            ) as ws:
+                # Start Run A (pauses on approval) and Run B (completes concurrently)
+                r_a = await _ws_request(
+                    ws,
+                    events,
+                    "a1",
+                    "harness.run_create",
+                    {
+                        "goal": "APPROVE_ME",
+                        "workspace_path": str(ws_dir),
+                        "permission_mode": "supervised",
+                    },
+                )
+                rid_a = r_a.result["run"]["run_id"]
+                app_a = await _wait_for_event(
+                    ws,
+                    events,
+                    lambda f: (
+                        getattr(f, "event", None) == "harness.approval_requested"
+                        and f.data.run_id == rid_a
+                    ),
+                )
+
+                r_b = await _ws_request(
+                    ws,
+                    events,
+                    "b1",
+                    "harness.run_create",
+                    {"goal": "FAST_READ", "permission_mode": "auto_safe"},
+                )
+                rid_b = r_b.result["run"]["run_id"]
+                await _wait_for_event(
+                    ws,
+                    events,
+                    lambda f: (
+                        getattr(f, "event", None) == "harness.run_updated"
+                        and f.data.run_id == rid_b
+                        and f.data.status == "succeeded"
+                    ),
+                )
+                # Run B succeeded while Run A remained paused awaiting approval!
+                assert daemon.harness_store.get_run(rid_a)["status"] == "awaiting_approval"
+
+                # Approve Run A and verify strict causal ordering:
+                # approval_resolved BEFORE tool item_updated and terminal run_updated.
+                ev_start_idx = len(events)
+                res_a = await _ws_request(
+                    ws,
+                    events,
+                    "a2",
+                    "harness.run_approve",
+                    {
+                        "run_id": rid_a,
+                        "approval_id": app_a.data.approval_id,
+                        "decision": "allow",
+                        "scope": "once",
+                    },
+                )
+                assert res_a.ok is True
+                await _wait_for_event(
+                    ws,
+                    events,
+                    lambda f: (
+                        getattr(f, "event", None) == "harness.run_updated"
+                        and f.data.run_id == rid_a
+                        and f.data.status == "succeeded"
+                    ),
+                )
+                tail_a = [
+                    e for e in events[ev_start_idx:] if getattr(e.data, "run_id", None) == rid_a
+                ]
+                resolved_idx = next(
+                    i for i, e in enumerate(tail_a) if e.event == "harness.approval_resolved"
+                )
+                tool_idx = next(
+                    i
+                    for i, e in enumerate(tail_a)
+                    if (
+                        e.event == "harness.item_updated"
+                        and e.data.item.kind != "approval"
+                        and e.data.item.tool == "manage_file"
+                    )
+                )
+                assert resolved_idx < tool_idx
+
+                # Durable replay includes approval_requested and approval_resolved
+                replay_types = [
+                    e["event_type"] for e in daemon.harness_engine.replay_events(rid_a, limit=100)
+                ]
+                assert "approval_requested" in replay_types
+                assert "approval_resolved" in replay_types
+
+                # Token budget metered accurately (2 hops * 40 in, 10 out)
+                run_a_row = daemon.harness_store.get_run(rid_a)
+                assert run_a_row["input_tokens"] == 80
+                assert run_a_row["output_tokens"] == 20
+                assert run_a_row["cloud_tokens"] == 0
+
+                # Deny path: tool MUST NOT execute
+                calls_before_deny = len(calls_log)
+                r_d = await _ws_request(
+                    ws,
+                    events,
+                    "d1",
+                    "harness.run_create",
+                    {
+                        "goal": "DENY_ME",
+                        "workspace_path": str(ws_dir),
+                        "permission_mode": "supervised",
+                    },
+                )
+                rid_d = r_d.result["run"]["run_id"]
+                app_d = await _wait_for_event(
+                    ws,
+                    events,
+                    lambda f: (
+                        getattr(f, "event", None) == "harness.approval_requested"
+                        and f.data.run_id == rid_d
+                    ),
+                )
+                await _ws_request(
+                    ws,
+                    events,
+                    "d2",
+                    "harness.run_approve",
+                    {
+                        "run_id": rid_d,
+                        "approval_id": app_d.data.approval_id,
+                        "decision": "deny",
+                        "scope": "once",
+                    },
+                )
+                await _wait_for_event(
+                    ws,
+                    events,
+                    lambda f: (
+                        getattr(f, "event", None) == "harness.run_updated"
+                        and f.data.run_id == rid_d
+                        and f.data.status in ("succeeded", "failed")
+                    ),
+                )
+                assert len(calls_log) == calls_before_deny
+                assert daemon.harness_store.get_run(rid_d)["goal_verified"] is False
+
+                # Approval timeout path
+                daemon.harness_engine._approval_timeout = 0.08
+                r_t = await _ws_request(
+                    ws,
+                    events,
+                    "t1",
+                    "harness.run_create",
+                    {
+                        "goal": "DENY_ME timeout",
+                        "workspace_path": str(ws_dir),
+                        "permission_mode": "supervised",
+                    },
+                )
+                rid_t = r_t.result["run"]["run_id"]
+                t_res = await _wait_for_event(
+                    ws,
+                    events,
+                    lambda f: (
+                        getattr(f, "event", None) == "harness.approval_resolved"
+                        and f.data.run_id == rid_t
+                    ),
+                )
+                assert t_res.data.decision == "deny"
+                assert t_res.data.reason == "timeout"
+        finally:
+            await daemon.stop()
+
+    asyncio.run(_run())
+
+
+def test_harness_sensitive_redaction_scope_isolation_and_restart_plan_promote(
+    tmp_path: Path,
+) -> None:
+    ws_dir = tmp_path / "workspace"
+    ws_dir.mkdir()
+    safe_file = str(ws_dir / "safe.txt")
+    registry = ToolRegistry(audit_logger=AuditLogger(log_path=tmp_path / "logs" / "audit.jsonl"))
+
+    async def _open_url(url: str = "") -> dict[str, Any]:
+        return {
+            "ok": True,
+            "url": url,
+            "goal_verified": True,
+            "verification_scope": "browser_dom",
+        }
+
+    async def _ui_act(action: str = "type", ref: str = "e1", text: str = "") -> dict[str, Any]:
+        # Intentionally omit verification_scope to ensure it does NOT inherit browser_dom.
+        return {"ok": True, "goal_verified": True}
+
+    async def _manage_file(
+        action: str = "write", path: str = "", content: str = ""
+    ) -> dict[str, Any]:
+        return {"ok": True, "action": action, "path": path, "goal_verified": True}
+
+    registry.register(
+        name="open_url",
+        description="Open URL.",
+        input_schema={"type": "object", "properties": {"url": {"type": "string"}}},
+        risk_level=RiskLevel.REVERSIBLE,
+        policy=ToolPolicyMetadata(category="browser", effect="os_mutate"),
+        handler=_open_url,
+    )
+    registry.register(
+        name="ui_act",
+        description="UI act.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "action": {"type": "string"},
+                "ref": {"type": "string"},
+                "text": {"type": "string"},
+            },
+        },
+        risk_level=RiskLevel.REVERSIBLE,
+        policy=ToolPolicyMetadata(category="uia", effect="os_mutate"),
+        handler=_ui_act,
+    )
+    registry.register(
+        name="manage_file",
+        description="Manage file.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "action": {"type": "string"},
+                "path": {"type": "string"},
+                "content": {"type": "string"},
+            },
+        },
+        risk_level=RiskLevel.REVERSIBLE,
+        policy=ToolPolicyMetadata(
+            category="file", effect="workspace_write", dynamic_effect_fn="manage_file"
+        ),
+        handler=_manage_file,
+    )
+
+    provider = _ScriptedProvider(
+        [
+            [
+                StreamChunk(
+                    type="tool_call",
+                    tool_call=ToolCall(
+                        id="s1",
+                        name="open_url",
+                        arguments={"url": "https://example.com/?token=secret-url-tok"},
+                    ),
+                ),
+                StreamChunk(
+                    type="tool_call",
+                    tool_call=ToolCall(
+                        id="s2",
+                        name="ui_act",
+                        arguments={"action": "type", "ref": "e1", "text": "typed-pw-12345"},
+                    ),
+                ),
+                StreamChunk(type="done"),
+            ],
+            [StreamChunk(type="text_delta", text="Done."), StreamChunk(type="done")],
+        ]
+    )
+
+    async def _run() -> None:
+        daemon = _make_daemon(tmp_path, provider, registry)
+        await daemon.start()
+        try:
+            url = f"ws://127.0.0.1:{daemon.bound_port}"
+            events: list[Any] = []
+            async with websockets.connect(
+                url,
+                subprotocols=[PROTOCOL_NAME, f"{TOKEN_SUBPROTOCOL_PREFIX}{daemon.token}"],  # type: ignore[list-item]
+            ) as ws:
+                c = await _ws_request(
+                    ws,
+                    events,
+                    "r1",
+                    "harness.run_create",
+                    {"goal": "Fill form", "permission_mode": "auto_safe"},
+                )
+                rid = c.result["run"]["run_id"]
+                await _wait_for_event(
+                    ws,
+                    events,
+                    lambda f: (
+                        getattr(f, "event", None) == "harness.run_updated"
+                        and f.data.run_id == rid
+                        and f.data.status == "succeeded"
+                    ),
+                )
+                snap = await _ws_request(ws, events, "r2", "harness.run_snapshot", {"run_id": rid})
+                raw_snap = json.dumps(snap.result)
+                assert "secret-url-tok" not in raw_snap
+                assert "typed-pw-12345" not in raw_snap
+                raw_replay = daemon.harness_store.export_trajectory_jsonl(rid)
+                assert "secret-url-tok" not in raw_replay
+                assert "typed-pw-12345" not in raw_replay
+
+                items_by_tool = {i["tool"]: i for i in snap.result["items"] if i.get("tool")}
+                assert items_by_tool["open_url"]["verification_scope"] == "browser_dom"
+                assert items_by_tool["ui_act"]["verification_scope"] != "browser_dom"
+
+                # Test ephemeral command_output + coalesced item_delta over live WS
+                daemon.harness_engine.push_delta(rid, "delta-item", "text", "hel")
+                daemon.harness_engine.push_delta(rid, "delta-item", "text", "lo")
+                d_ev = await _wait_for_event(
+                    ws,
+                    events,
+                    lambda f: getattr(f, "event", None) == "harness.item_delta",
+                )
+                assert d_ev.data.delta == "hello"
+
+                big_out = "".join(f"{i:05d} stdout line {'y' * 80}\n" for i in range(900))
+                await daemon.harness_engine.emit_command_output(rid, "cmd-1", "stdout", big_out)
+                cmd_ev = await _wait_for_event(
+                    ws,
+                    events,
+                    lambda f: getattr(f, "event", None) == "harness.command_output",
+                )
+                assert cmd_ev.data.item_id == "cmd-1"
+                # Raw command_output is NOT persisted as an event
+                assert all(
+                    e["event_type"] != "command_output"
+                    for e in daemon.harness_engine.replay_events(rid, limit=200)
+                )
+                cmd_item = await daemon.harness_engine.finish_command_output(
+                    rid, "cmd-1", title="Big build", exit_code=0
+                )
+                assert cmd_item.result["truncated"] is True
+                assert len(cmd_item.text.encode("utf-8")) <= 64 * 1024
+
+                # Test plan mode surviving daemon restart + promotion
+                provider._script.extend(
+                    [
+                        [
+                            StreamChunk(
+                                type="tool_call",
+                                tool_call=ToolCall(
+                                    id="p1",
+                                    name="manage_file",
+                                    arguments={
+                                        "action": "write",
+                                        "path": safe_file,
+                                        "content": "a",
+                                    },
+                                ),
+                            ),
+                            StreamChunk(type="done"),
+                        ],
+                        [
+                            StreamChunk(type="text_delta", text="Plan ready."),
+                            StreamChunk(type="done"),
+                        ],
+                    ]
+                )
+                cp = await _ws_request(
+                    ws,
+                    events,
+                    "p1",
+                    "harness.run_create",
+                    {
+                        "goal": "Plan write",
+                        "workspace_path": str(ws_dir),
+                        "interaction_mode": "plan",
+                        "permission_mode": "auto_safe",
+                    },
+                )
+                plan_rid = cp.result["run"]["run_id"]
+                await _wait_for_event(
+                    ws,
+                    events,
+                    lambda f: (
+                        getattr(f, "event", None) == "harness.run_updated"
+                        and f.data.run_id == plan_rid
+                        and f.data.status == "awaiting_plan"
+                    ),
+                )
+        finally:
+            await daemon.stop()
+
+        # Restart with a fresh daemon pointing at the same harness.db
+        post_provider = _ScriptedProvider(
+            [
+                [
+                    StreamChunk(
+                        type="tool_call",
+                        tool_call=ToolCall(
+                            id="ex1",
+                            name="manage_file",
+                            arguments={"action": "write", "path": safe_file, "content": "a"},
+                        ),
+                    ),
+                    StreamChunk(type="done"),
+                ],
+                [StreamChunk(type="text_delta", text="Executed."), StreamChunk(type="done")],
+            ]
+        )
+        daemon2 = _make_daemon(tmp_path, post_provider, registry)
+        await daemon2.start()
+        try:
+            url2 = f"ws://127.0.0.1:{daemon2.bound_port}"
+            events2: list[Any] = []
+            async with websockets.connect(
+                url2,
+                subprotocols=[PROTOCOL_NAME, f"{TOKEN_SUBPROTOCOL_PREFIX}{daemon2.token}"],  # type: ignore[list-item]
+            ) as ws2:
+                promoted = await _ws_request(
+                    ws2,
+                    events2,
+                    "prom1",
+                    "harness.run_set_mode",
+                    {"run_id": plan_rid, "interaction_mode": "execute"},
+                )
+                assert promoted.ok is True
+                assert promoted.result["run"]["status"] == "running"
+                await _wait_for_event(
+                    ws2,
+                    events2,
+                    lambda f: (
+                        getattr(f, "event", None) == "harness.run_updated"
+                        and f.data.run_id == plan_rid
+                        and f.data.status == "succeeded"
+                    ),
+                )
+                # Ensure awaiting_plan run promoted cleanly after restart
+                assert daemon2.harness_store.get_run(plan_rid)["status"] == "succeeded"
+        finally:
+            await daemon2.stop()
+
+    asyncio.run(_run())
+
+
+def test_harness_cloud_metering_and_cancel_timeout_honesty(tmp_path: Path) -> None:
+    calls_log: list[tuple[str, dict[str, Any]]] = []
+    registry = _build_test_registry(tmp_path, calls_log)
+
+    class _CloudProvider(LLMProvider):
+        provider_name = "gemini"
+        compact_tool_schemas = False
+
+        @property
+        def model_name(self) -> str:
+            return "mock-gemini"
+
+        async def stream_turn(
+            self,
+            *,
+            messages: list[Message],
+            tools: list[ToolDefinition],
+            system_prompt: str,
+        ) -> AsyncIterator[StreamChunk]:
+            yield StreamChunk(type="text_delta", text="Cloud answer.")
+            yield StreamChunk(
+                type="done",
+                usage=TokenUsage(input_tokens=120, output_tokens=30),
+            )
+
+    async def _run() -> None:
+        memory = MemoryStore(base_dir=tmp_path / "memory")
+        cloud = _CloudProvider()
+        agent = AgentLoop(
+            provider=cloud,
+            registry=registry,
+            memory=memory,
+            background_memory_hooks=False,
+        )
+        store = HarnessEventStore(db_path=tmp_path / "harness.db")
+        daemon = CleaDaemon(
+            agent=agent,
+            host="127.0.0.1",
+            port=0,
+            extension_bridge_port=0,
+            planner_provider=None,
+            harness_store=store,
+        )
+        await daemon.start()
+        try:
+            # local_only must NOT select cloud_provider even when local_provider is None
+            sel_prov, sel_route = daemon.harness_engine._select_provider_for_route(
+                "r-local", "local_only"
+            )
+            assert sel_prov is None
+            assert sel_route == "local"
+
+            # cloud route uses cloud_provider and records budget + run counters
+            summary = await daemon.harness_engine.create_run(
+                HarnessRunCreateParams(
+                    goal="Cloud run",
+                    model_route="cloud",
+                    permission_mode="auto_safe",
+                )
+            )
+            for _ in range(50):
+                row = daemon.harness_store.get_run(summary.run_id)
+                if row and row["status"] in ("succeeded", "failed"):
+                    break
+                await asyncio.sleep(0.02)
+            row = daemon.harness_store.get_run(summary.run_id)
+            assert row is not None
+            assert row["provider_route"] == "cloud"
+            assert row["input_tokens"] == 120
+            assert row["output_tokens"] == 30
+            assert row["cloud_tokens"] == 150
+            assert (
+                daemon.harness_engine.model_router.budget.snapshot(summary.run_id).run_input_tokens
+                == 120
+            )
+
+            # cancel_run returns cancelled=False when a task refuses to stop before timeout
+            release_stubborn = asyncio.Event()
+
+            async def _stubborn() -> None:
+                try:
+                    await release_stubborn.wait()
+                except asyncio.CancelledError:
+                    await release_stubborn.wait()
+
+            r_cancel = await daemon.harness_engine.create_run(
+                HarnessRunCreateParams(goal="Stubborn", model_route="local_only"),
+                start_immediately=False,
+            )
+            active = daemon.harness_engine._runs[r_cancel.run_id]
+            active.task = asyncio.create_task(_stubborn())
+            await asyncio.sleep(0.02)
+            res = await daemon.harness_engine.cancel_run(r_cancel.run_id, reason="test")
+            assert res["ok"] is False
+            assert res["cancelled"] is False
+            assert res["status"] == "cancelling"
+            release_stubborn.set()
+            await asyncio.gather(active.task, return_exceptions=True)
+        finally:
+            await daemon.stop()
+
+    asyncio.run(_run())
+
+
+def test_harness_once_grant_bound_to_args_and_never_leaks(tmp_path: Path) -> None:
+    calls_log: list[tuple[str, dict[str, Any]]] = []
+    ws_dir = tmp_path / "workspace"
+    ws_dir.mkdir()
+    safe_file = str(ws_dir / "safe.txt")
+    danger_file = str(ws_dir / "important.txt")
+    registry = _build_test_registry(tmp_path, calls_log)
+
+    async def _run() -> None:
+        daemon = _make_daemon(tmp_path, _ScriptedProvider([]), registry)
+        await daemon.start()
+        try:
+            summary = await daemon.harness_engine.create_run(
+                HarnessRunCreateParams(
+                    goal="Scoped approval check",
+                    workspace_path=str(ws_dir),
+                    permission_mode="supervised",
+                ),
+                start_immediately=False,
+            )
+            active = daemon.harness_engine._runs[summary.run_id]
+            defn = registry.get("manage_file")
+
+            # Grant once ONLY for write safe.txt
+            safe_args = {"action": "write", "path": safe_file, "content": "hi"}
+            danger_args = {"action": "delete_permanent", "path": danger_file}
+            active.approved_once_grants[_canonical_call_key("manage_file", safe_args)] = 1
+
+            # Calling confirm with DIFFERENT args MUST NOT consume or reuse the grant!
+            confirm_cb = active.planner._confirm_callback
+            assert confirm_cb is not None
+            assert confirm_cb(defn, danger_args) is False
+            # Grant for safe_args is still intact until consumed by safe_args
+            assert confirm_cb(defn, safe_args) is True
+            # Now consumed — calling safe_args again requires fresh approval
+            assert confirm_cb(defn, safe_args) is False
         finally:
             await daemon.stop()
 

@@ -327,3 +327,135 @@ class TestCoalescers:
         assert drained[3].data.item.text == "v3"
         assert drained[3].data.seq == 3
         assert drained[4].data.run_id == "r2"
+
+
+class TestReviewRegressionFixes:
+    def test_sensitive_tool_inputs_redacted_in_store(self, tmp_path: Path) -> None:
+        store = HarnessEventStore(tmp_path / "harness.db")
+        try:
+            run = store.create_run(goal="Type password")
+            ev = store.append_event(
+                run["run_id"],
+                "item_updated",
+                {
+                    "item_id": "i1",
+                    "kind": "uia_action",
+                    "tool": "ui_act",
+                    "arguments": {"action": "type", "ref": "e1", "text": "MySuperSecretPass!"},
+                },
+                item_id="i1",
+            )
+            assert ev["payload"]["arguments"]["text"] == "[REDACTED]"
+            ev2 = store.append_event(
+                run["run_id"],
+                "item_updated",
+                {
+                    "item_id": "i2",
+                    "kind": "browser_action",
+                    "tool": "browser_act",
+                    "arguments": {"action": "fill", "ref": "b2", "value": "hunter2"},
+                },
+                item_id="i2",
+            )
+            assert ev2["payload"]["arguments"]["value"] == "[REDACTED]"
+            ev3 = store.append_event(
+                run["run_id"],
+                "item_updated",
+                {
+                    "item_id": "i3",
+                    "kind": "tool_call",
+                    "tool": "write_clipboard",
+                    "arguments": {"text": "bank-pin-9999"},
+                },
+                item_id="i3",
+            )
+            assert ev3["payload"]["arguments"]["text"] == "[REDACTED]"
+        finally:
+            store.close()
+
+    def test_next_before_seq_cursor_avoids_dupes_after_item_update(self, tmp_path: Path) -> None:
+        store = HarnessEventStore(tmp_path / "harness.db")
+        try:
+            rid = store.create_run(goal="Cursor test")["run_id"]
+            for idx in range(1, 7):
+                store.append_event(
+                    rid,
+                    "item_updated",
+                    {"item_id": f"i{idx}", "kind": "tool_call", "title": f"s{idx}"},
+                    item_id=f"i{idx}",
+                )
+            # Update i4 at seq=7 so i4.seq (7) > i5.seq (5), while i4's first_seq is still 4.
+            store.append_event(
+                rid,
+                "item_updated",
+                {"item_id": "i4", "kind": "tool_call", "title": "s4-updated"},
+                item_id="i4",
+            )
+            win = store.get_items_window_cursor(rid, limit=3)
+            assert win is not None
+            items, snapshot_seq, has_older, next_before_seq = win
+            assert snapshot_seq == 7
+            assert has_older is True
+            assert [i["item_id"] for i in items] == ["i4", "i5", "i6"]
+            assert items[0]["seq"] == 7
+            assert next_before_seq == 4
+
+            page = store.get_items_before_cursor(rid, before_seq=next_before_seq, limit=3)
+            assert page is not None
+            p_items, p_has_older, p_next = page
+            assert [i["item_id"] for i in p_items] == ["i1", "i2", "i3"]
+            assert p_has_older is False
+            assert p_next is None
+        finally:
+            store.close()
+
+    def test_output_hub_huge_single_line_redaction_cap_and_chunked_lines(self) -> None:
+        # Single huge line ending in newline must keep a valid UTF-8 suffix instead of "".
+        huge = ("x" * 70_000) + "\n"
+        tail, truncated = extract_line_aligned_tail(huge, max_bytes=PERSISTED_TAIL_BYTES)
+        assert truncated is True
+        assert 0 < len(tail.encode("utf-8")) <= PERSISTED_TAIL_BYTES
+        assert tail.endswith("x\n")
+
+        # Redaction expansion must never push finalize_tail above max_bytes.
+        hub = CommandOutputHub()
+        secret_line = ("a" * 50) + " password=z\n"
+        hub.append_sync("r1", "cmd", "stdout", secret_line)
+        bounded, _ = hub.finalize_tail("r1", "cmd", max_bytes=40, clear=True)
+        assert len(bounded.encode("utf-8")) <= 40
+
+        # Many tiny non-newline chunks of the same single line must NOT evict at MAX_BUFFER_LINES.
+        hub2 = CommandOutputHub()
+        for _ in range(MAX_BUFFER_LINES + 50):
+            hub2.append_sync("r2", "cmd", "stdout", "a")
+        stats = hub2.get_stats("r2", "cmd")
+        assert stats["lines"] == 1
+        assert stats["truncated"] is False
+
+    def test_delta_coalescer_post_close_and_reschedule_during_flush(self) -> None:
+        emitted: list[tuple[str, str, str, str]] = []
+        started_flush = asyncio.Event()
+        allow_finish = asyncio.Event()
+
+        async def _slow_flush(run_id: str, item_id: str, field: str, delta: str) -> None:
+            emitted.append((run_id, item_id, field, delta))
+            if delta == "first":
+                started_flush.set()
+                await allow_finish.wait()
+
+        async def _run() -> None:
+            c = DeltaCoalescer(_slow_flush, flush_interval_s=0.02)
+            c.push("r1", "i1", "text", "first")
+            await asyncio.wait_for(started_flush.wait(), timeout=1.0)
+            # Push while _timer_flush is suspended inside _slow_flush.
+            c.push("r1", "i1", "text", "second")
+            allow_finish.set()
+            await asyncio.sleep(0.08)
+            assert ("r1", "i1", "text", "first") in emitted
+            assert ("r1", "i1", "text", "second") in emitted
+            await c.close()
+            # Push after close is ignored cleanly.
+            c.push("r1", "i1", "text", "after-close")
+            assert c.pending_count == 0
+
+        asyncio.run(_run())

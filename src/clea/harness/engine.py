@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import inspect
+import json
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -70,8 +72,14 @@ from clea.harness.coalescer import DEFAULT_DELTA_FLUSH_INTERVAL_S, DeltaCoalesce
 from clea.harness.output_hub import CommandOutputHub, OutputStream
 from clea.harness.store import HarnessEventStore
 from clea.mcp.host import McpClientHost
-from clea.providers.base import LLMProvider
-from clea.tools.registry import AuditLogger, ToolRegistry, _sanitize_audit_value
+from clea.providers.base import LLMProvider, Message, StreamChunk, TokenUsage
+from clea.tools.registry import (
+    AuditLogger,
+    ToolDefinition,
+    ToolRegistry,
+    _sanitize_audit_arguments,
+    _sanitize_audit_value,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -131,6 +139,63 @@ def _dict_to_timeline_item(raw: dict[str, Any]) -> HarnessTimelineItem:
     return HarnessTimelineItem.model_validate(raw)
 
 
+_VALID_VERIFICATION_SCOPES: frozenset[str] = frozenset(
+    {
+        "dispatch_only",
+        "window_focus",
+        "window_layout",
+        "media_session",
+        "ui_element_delta",
+        "in_app_view",
+        "browser_dom",
+        "mcp",
+    }
+)
+
+
+def _canonical_call_key(tool_name: str, arguments: dict[str, Any] | None) -> tuple[str, str]:
+    """Return a deterministic ``(tool_name, args_sha256)`` key binding an approval to exact args."""
+    payload = json.dumps(arguments or {}, sort_keys=True, separators=(",", ":"), default=str)
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return (tool_name, digest)
+
+
+class _MeteredProvider(LLMProvider):
+    """Wraps an ``LLMProvider`` to report per-hop token usage back to ``HarnessEngine``."""
+
+    def __init__(
+        self,
+        inner: LLMProvider,
+        on_usage: Callable[[TokenUsage], Awaitable[None] | None],
+    ) -> None:
+        self._inner = inner
+        self._on_usage = on_usage
+        self.provider_name = getattr(inner, "provider_name", "unknown")
+        self.compact_tool_schemas = getattr(inner, "compact_tool_schemas", False)
+
+    @property
+    def model_name(self) -> str:
+        return self._inner.model_name
+
+    async def stream_turn(
+        self,
+        *,
+        messages: list[Message],
+        tools: list[ToolDefinition],
+        system_prompt: str,
+    ) -> AsyncIterator[StreamChunk]:
+        async for chunk in self._inner.stream_turn(
+            messages=messages,
+            tools=tools,
+            system_prompt=system_prompt,
+        ):
+            if chunk.type == "done" and chunk.usage is not None:
+                res = self._on_usage(chunk.usage)
+                if inspect.isawaitable(res):
+                    await res
+            yield chunk
+
+
 @dataclass
 class _PendingApproval:
     approval_id: str
@@ -142,6 +207,7 @@ class _PendingApproval:
     reason: str
     future: asyncio.Future[ApprovalDecision]
     created_at: str = field(default_factory=_utc_now_iso)
+    resolving: bool = False
 
 
 @dataclass
@@ -154,9 +220,10 @@ class _ActiveRun:
     model_route: HarnessModelRoute
     workspace_root: Path | None
     planner: TaskPlanner
+    provider_route: str = "local"
     task: asyncio.Task[None] | None = None
     pending_approvals: dict[str, _PendingApproval] = field(default_factory=dict)
-    approved_once_counts: dict[str, int] = field(default_factory=dict)
+    approved_once_grants: dict[tuple[str, str], int] = field(default_factory=dict)
     approved_workspace_tools: set[str] = field(default_factory=set)
     proposed_plan: list[dict[str, Any]] = field(default_factory=list)
     artifacts: dict[str, Any] = field(default_factory=dict)
@@ -258,28 +325,74 @@ class HarnessEngine:
             local_context_window=self.model_router.local_context_window,
         )
 
-    async def _emit_run_updated(self, run_dict: dict[str, Any]) -> None:
-        await self._emit(
-            HarnessRunUpdatedEvent(
-                data=HarnessRunUpdatedData(
-                    run_id=str(run_dict["run_id"]),
-                    seq=int(run_dict.get("latest_seq") or 0),
-                    status=run_dict["status"],
-                    interaction_mode=run_dict["interaction_mode"],
-                    permission_mode=run_dict["permission_mode"],
-                    model_route=run_dict["model_route"],
-                    provider_route=str(run_dict.get("provider_route") or "local"),
-                    steps_taken=int(run_dict.get("steps_taken") or 0),
-                    max_steps=int(run_dict.get("max_steps") or 12),
-                    token_budget=self._token_budget_for_run(run_dict),
-                    goal_verified=run_dict.get("goal_verified"),
-                    verification_scope=run_dict.get("verification_scope") or "dispatch_only",
-                    summary=str(run_dict.get("summary") or ""),
-                    error=run_dict.get("error"),
-                    updated_at=str(run_dict.get("updated_at") or _utc_now_iso()),
-                )
-            )
+    def _build_run_updated_data(
+        self, run_dict: dict[str, Any], *, seq: int | None = None
+    ) -> HarnessRunUpdatedData:
+        return HarnessRunUpdatedData(
+            run_id=str(run_dict["run_id"]),
+            seq=int(run_dict.get("latest_seq") or 0) if seq is None else int(seq),
+            status=run_dict["status"],
+            interaction_mode=run_dict["interaction_mode"],
+            permission_mode=run_dict["permission_mode"],
+            model_route=run_dict["model_route"],
+            provider_route=str(run_dict.get("provider_route") or "local"),
+            steps_taken=int(run_dict.get("steps_taken") or 0),
+            max_steps=int(run_dict.get("max_steps") or 12),
+            token_budget=self._token_budget_for_run(run_dict),
+            goal_verified=run_dict.get("goal_verified"),
+            verification_scope=run_dict.get("verification_scope") or "dispatch_only",
+            summary=str(run_dict.get("summary") or ""),
+            error=run_dict.get("error"),
+            updated_at=str(run_dict.get("updated_at") or _utc_now_iso()),
         )
+
+    async def _emit_run_updated(self, run_dict: dict[str, Any], *, seq: int | None = None) -> None:
+        await self._emit(
+            HarnessRunUpdatedEvent(data=self._build_run_updated_data(run_dict, seq=seq))
+        )
+
+    async def _persist_and_emit_run_updated(
+        self,
+        run_id: str,
+        run_dict: dict[str, Any],
+        *,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        payload = self._build_run_updated_data(run_dict).model_dump(mode="json")
+        if extra:
+            payload.update(extra)
+        ev = self.store.append_event(run_id, "run_updated", payload)
+        await self._emit_run_updated(run_dict, seq=int(ev["seq"]))
+
+    async def _record_usage(
+        self,
+        run_id: str,
+        provider_route: str,
+        usage: TokenUsage,
+    ) -> None:
+        in_tok = max(0, int(usage.input_tokens or 0))
+        out_tok = max(0, int(usage.output_tokens or 0))
+        if in_tok == 0 and out_tok == 0:
+            return
+        run_row = self.store.get_run(run_id)
+        if run_row is None:
+            return
+        is_cloud = provider_route == "cloud"
+        cloud_add = (in_tok + out_tok) if is_cloud else 0
+        if is_cloud:
+            self.model_router.budget.record(
+                run_id,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+            )
+        updated = self.store.update_run(
+            run_id,
+            input_tokens=int(run_row.get("input_tokens") or 0) + in_tok,
+            output_tokens=int(run_row.get("output_tokens") or 0) + out_tok,
+            cloud_tokens=int(run_row.get("cloud_tokens") or 0) + cloud_add,
+        )
+        if updated is not None:
+            await self._emit_run_updated(updated)
 
     async def _persist_and_emit_item(
         self,
@@ -367,10 +480,10 @@ class HarnessEngine:
         run_raw = self.store.get_run(run_id)
         if run_raw is None:
             return None
-        window = self.store.get_items_window(run_id, limit=limit)
+        window = self.store.get_items_window_cursor(run_id, limit=limit)
         if window is None:
             return None
-        raw_items, snapshot_seq, has_older = window
+        raw_items, snapshot_seq, has_older, next_before_seq = window
         active = self._runs.get(run_id)
         pending = (
             [
@@ -378,7 +491,7 @@ class HarnessEngine:
                     "approval_id": p.approval_id,
                     "item_id": p.item_id,
                     "tool": p.tool,
-                    "arguments": _sanitize_audit_value(p.arguments),
+                    "arguments": _sanitize_audit_arguments(p.tool, p.arguments),
                     "risk_level": p.risk_level,
                     "timeout_seconds": p.timeout_seconds,
                     "reason": p.reason,
@@ -401,6 +514,7 @@ class HarnessEngine:
             items=[_dict_to_timeline_item(i) for i in raw_items],
             snapshot_seq=snapshot_seq,
             has_older=has_older,
+            next_before_seq=next_before_seq,
             token_budget=self._token_budget_for_run(run_raw),
             artifacts=artifacts,
             pending_approvals=pending,
@@ -414,15 +528,16 @@ class HarnessEngine:
         limit: int = 50,
     ) -> HarnessRunHistoryPageResult | None:
         """Return cursor-paged older timeline items with creation seq ``< before_seq``."""
-        page = self.store.get_items_before(run_id, before_seq=before_seq, limit=limit)
+        page = self.store.get_items_before_cursor(run_id, before_seq=before_seq, limit=limit)
         if page is None:
             return None
-        raw_items, has_older = page
+        raw_items, has_older, next_before_seq = page
         return HarnessRunHistoryPageResult(
             ok=True,
             run_id=run_id,
             items=[_dict_to_timeline_item(i) for i in raw_items],
             has_older=has_older,
+            next_before_seq=next_before_seq,
         )
 
     def replay_events(
@@ -550,11 +665,17 @@ class HarnessEngine:
                     and decision.inside_workspace is True
                     and ctx.tool_name in active.approved_workspace_tools
                 ):
-                    active.approved_once_counts[ctx.tool_name] = (
-                        active.approved_once_counts.get(ctx.tool_name, 0) + 1
+                    grant_key = _canonical_call_key(ctx.tool_name, ctx.arguments)
+                    active.approved_once_grants[grant_key] = (
+                        active.approved_once_grants.get(grant_key, 0) + 1
                     )
 
         async def _trajectory_emit(ctx: HookContext) -> None:
+            # Clear any unconsumed once-grant for this exact call so a blocked/failed
+            # dispatch can never leave a stale approval behind for a later call.
+            grant_key = _canonical_call_key(ctx.tool_name, ctx.arguments)
+            active.approved_once_grants.pop(grant_key, None)
+
             active.steps_taken += 1
             raw = ctx.raw_result if isinstance(ctx.raw_result, dict) else {"value": ctx.raw_result}
             gv = (
@@ -563,21 +684,21 @@ class HarnessEngine:
                 else raw.get("goal_verified")
             )
             vscope_raw = raw.get("verification_scope")
-            if isinstance(vscope_raw, str) and vscope_raw in {
-                "dispatch_only",
-                "window_focus",
-                "window_layout",
-                "media_session",
-                "ui_element_delta",
-                "in_app_view",
-                "browser_dom",
-                "mcp",
-            }:
-                active.last_verification_scope = vscope_raw  # type: ignore[assignment]
+            if isinstance(vscope_raw, str) and vscope_raw in _VALID_VERIFICATION_SCOPES:
+                item_verification_scope: VerificationScope = vscope_raw  # type: ignore[assignment]
+                active.last_verification_scope = item_verification_scope
+            elif ctx.is_error or raw.get("ok") is False:
+                item_verification_scope = "dispatch_only"
+            elif ctx.tool_definition is not None:
+                item_verification_scope = (
+                    ctx.tool_definition.effective_policy().expected_verification_scope
+                )
+            else:
+                item_verification_scope = "dispatch_only"
             kind = _classify_item_kind(ctx.tool_name, ctx.arguments)
             status = "error" if (ctx.is_error or raw.get("ok") is False) else "completed"
             item_id = f"tool-{new_id()[:12]}"
-            sanitized_args = _sanitize_audit_value(ctx.arguments)
+            sanitized_args = _sanitize_audit_arguments(ctx.tool_name, ctx.arguments)
             sanitized_res = _sanitize_audit_value(raw)
             duration_ms = int(ctx.metadata.get("duration_ms") or 0) or None
             if ctx.tool_name == "ui_snapshot" and status == "completed":
@@ -596,12 +717,12 @@ class HarnessEngine:
                 title=ctx.tool_name,
                 text=str(raw.get("summary") or raw.get("error") or ""),
                 tool=ctx.tool_name,
-                arguments=sanitized_args if isinstance(sanitized_args, dict) else {},
+                arguments=sanitized_args,
                 result=sanitized_res
                 if isinstance(sanitized_res, dict)
                 else {"value": sanitized_res},
                 goal_verified=gv if isinstance(gv, bool) else None,
-                verification_scope=active.last_verification_scope,
+                verification_scope=item_verification_scope,
                 duration_ms=duration_ms,
             )
             await self._persist_and_emit_item(active.run_id, item)
@@ -622,11 +743,26 @@ class HarnessEngine:
         pipe.add("on_run_complete", HonestOutcomeGateHook())
         return pipe
 
+    def _wrap_metered_provider(
+        self,
+        run_id: str,
+        provider: LLMProvider | None,
+        provider_route: str,
+    ) -> LLMProvider | None:
+        if provider is None:
+            return None
+
+        async def _on_usage(usage: TokenUsage) -> None:
+            await self._record_usage(run_id, provider_route, usage)
+
+        return _MeteredProvider(provider, _on_usage)
+
     def _make_planner_for_run(
         self,
         *,
         run_id: str,
         provider: LLMProvider | None,
+        provider_route: str,
         interaction_mode: InteractionMode,
         permission_mode: RuntimePermissionMode,
         workspace_root: Path | None,
@@ -667,16 +803,21 @@ class HarnessEngine:
                 and defn.name in active.approved_workspace_tools
             ):
                 return True
-            remaining = active.approved_once_counts.get(defn.name, 0)
+            grant_key = _canonical_call_key(defn.name, args)
+            remaining = active.approved_once_grants.get(grant_key, 0)
             if remaining > 0:
-                active.approved_once_counts[defn.name] = remaining - 1
+                if remaining == 1:
+                    active.approved_once_grants.pop(grant_key, None)
+                else:
+                    active.approved_once_grants[grant_key] = remaining - 1
                 return True
             return False
 
+        metered_provider = self._wrap_metered_provider(run_id, provider, provider_route)
         return TaskPlanner(
             registry=self._registry,
             mcp_host=self._mcp_host,
-            provider=provider,
+            provider=metered_provider,
             on_progress=_on_progress,
             on_cancel_inflight=self._on_cancel_inflight,
             audit_logger=self._audit,
@@ -725,6 +866,7 @@ class HarnessEngine:
         planner = self._make_planner_for_run(
             run_id=rid,
             provider=provider,
+            provider_route=provider_route,
             interaction_mode=imode,
             permission_mode=pmode,
             workspace_root=ws_root,
@@ -740,6 +882,7 @@ class HarnessEngine:
             model_route=params.model_route,
             workspace_root=ws_root,
             planner=planner,
+            provider_route=provider_route,
         )
         active.planner.hook_pipeline = self._build_run_hook_pipeline(active)
         self._runs[rid] = active
@@ -754,7 +897,7 @@ class HarnessEngine:
                 text=params.goal.strip(),
             ),
         )
-        await self._emit_run_updated(run_raw)
+        await self._persist_and_emit_run_updated(rid, self.store.get_run(rid) or run_raw)
 
         if start_immediately:
             active.task = asyncio.create_task(
@@ -799,17 +942,11 @@ class HarnessEngine:
                     summary=summary_text,
                 )
                 if updated is not None:
-                    self.store.append_event(
+                    await self._persist_and_emit_run_updated(
                         rid,
-                        "run_updated",
-                        {
-                            "status": final_status,
-                            "goal_verified": final_verified,
-                            "summary": summary_text,
-                            "proposed_step_count": len(active.proposed_plan),
-                        },
+                        updated,
+                        extra={"proposed_step_count": len(active.proposed_plan)},
                     )
-                    await self._emit_run_updated(self.store.get_run(rid) or updated)
                 return
 
             final_status = "succeeded" if result.status == "succeeded" else "failed"
@@ -841,17 +978,7 @@ class HarnessEngine:
                 finished_at=now,
             )
             if updated is not None:
-                self.store.append_event(
-                    rid,
-                    "run_updated",
-                    {
-                        "status": final_status,
-                        "goal_verified": result.goal_verified,
-                        "summary": summary_text,
-                        "error": result.error,
-                    },
-                )
-                await self._emit_run_updated(self.store.get_run(rid) or updated)
+                await self._persist_and_emit_run_updated(rid, updated)
             self._runs.pop(rid, None)
         except asyncio.CancelledError:
             await self.delta_coalescer.flush_run(rid)
@@ -870,12 +997,7 @@ class HarnessEngine:
                 finished_at=now,
             )
             if updated is not None:
-                self.store.append_event(
-                    rid,
-                    "run_updated",
-                    {"status": "failed", "goal_verified": False, "error": err_msg},
-                )
-                await self._emit_run_updated(self.store.get_run(rid) or updated)
+                await self._persist_and_emit_run_updated(rid, updated)
             self._runs.pop(rid, None)
 
     async def _finalize_cancelled(self, active: _ActiveRun, reason: str) -> None:
@@ -892,12 +1014,7 @@ class HarnessEngine:
             finished_at=now,
         )
         if updated is not None:
-            self.store.append_event(
-                rid,
-                "run_updated",
-                {"status": "cancelled", "goal_verified": False, "reason": reason},
-            )
-            await self._emit_run_updated(self.store.get_run(rid) or updated)
+            await self._persist_and_emit_run_updated(rid, updated, extra={"reason": reason})
         self._runs.pop(rid, None)
 
     async def steer_run(self, run_id: str, instruction: str) -> dict[str, Any]:
@@ -967,8 +1084,21 @@ class HarnessEngine:
         await active.planner.cancel(run_id, reason=active.cancel_reason)
         if active.task is not None and not active.task.done():
             active.task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
+            try:
                 await asyncio.wait_for(asyncio.shield(active.task), timeout=2.0)
+            except TimeoutError:
+                return {
+                    "ok": False,
+                    "run_id": run_id,
+                    "cancelled": False,
+                    "status": "cancelling",
+                    "message": (
+                        f"Cancellation requested for run '{run_id}', "
+                        "but task did not stop within timeout."
+                    ),
+                }
+            except (asyncio.CancelledError, Exception):
+                pass
         else:
             await self._finalize_cancelled(active, active.cancel_reason)
         return {
@@ -1009,6 +1139,45 @@ class HarnessEngine:
                     and run_raw["status"] == "awaiting_plan"
                 ):
                     promote_to_execute = True
+            elif (
+                str(run_raw.get("interaction_mode") or "") == InteractionMode.PLAN.value
+                and imode is InteractionMode.EXECUTE
+                and run_raw["status"] == "awaiting_plan"
+            ):
+                # Reconstruct an in-memory run after restart so awaiting_plan promotes cleanly.
+                eff_pmode = RuntimePermissionMode(
+                    permission_mode or str(run_raw.get("permission_mode") or "supervised")
+                )
+                eff_route: HarnessModelRoute = model_route or run_raw.get("model_route") or "auto"
+                ws_raw = run_raw.get("workspace_path")
+                ws_root = Path(ws_raw).expanduser().resolve() if ws_raw else None
+                provider, provider_route = self._select_provider_for_route(run_id, eff_route)
+                dummy_pipe = HookPipeline()
+                planner = self._make_planner_for_run(
+                    run_id=run_id,
+                    provider=provider,
+                    provider_route=provider_route,
+                    interaction_mode=imode,
+                    permission_mode=eff_pmode,
+                    workspace_root=ws_root,
+                    max_steps=int(run_raw.get("max_steps") or 12),
+                    hook_pipeline=dummy_pipe,
+                )
+                active = _ActiveRun(
+                    run_id=run_id,
+                    goal=str(run_raw.get("goal") or ""),
+                    max_steps=int(run_raw.get("max_steps") or 12),
+                    interaction_mode=imode,
+                    permission_mode=eff_pmode,
+                    model_route=eff_route,
+                    workspace_root=ws_root,
+                    planner=planner,
+                    provider_route=provider_route,
+                )
+                active.planner.hook_pipeline = self._build_run_hook_pipeline(active)
+                self._runs[run_id] = active
+                updates["provider_route"] = provider_route
+                promote_to_execute = True
 
         if permission_mode is not None:
             pmode = RuntimePermissionMode(permission_mode)
@@ -1023,8 +1192,10 @@ class HarnessEngine:
             updates["provider_route"] = provider_route
             if active is not None:
                 active.model_route = model_route
-                if provider is not None:
-                    active.planner._provider = provider
+                active.provider_route = provider_route
+                metered = self._wrap_metered_provider(run_id, provider, provider_route)
+                if metered is not None:
+                    active.planner._provider = metered
 
         if promote_to_execute and active is not None:
             updates["status"] = "running"
@@ -1033,25 +1204,23 @@ class HarnessEngine:
         updated = self.store.update_run(run_id, **updates)
         if updated is None:
             return None
-        self.store.append_event(
+        await self._persist_and_emit_run_updated(
             run_id,
-            "run_updated",
-            {
+            updated,
+            extra={
                 "mode_changed": True,
-                "interaction_mode": updated["interaction_mode"],
-                "permission_mode": updated["permission_mode"],
-                "model_route": updated["model_route"],
                 "promoted_to_execute": promote_to_execute,
             },
         )
         latest = self.store.get_run(run_id) or updated
-        await self._emit_run_updated(latest)
 
-        if promote_to_execute and active is not None:
-            provider, _ = self._select_provider_for_route(run_id, active.model_route)
+        if promote_to_execute and active is not None and not active.cancel_requested:
+            provider, provider_route = self._select_provider_for_route(run_id, active.model_route)
+            active.provider_route = provider_route
             active.planner = self._make_planner_for_run(
                 run_id=run_id,
                 provider=provider,
+                provider_route=provider_route,
                 interaction_mode=active.interaction_mode,
                 permission_mode=active.permission_mode,
                 workspace_root=active.workspace_root,
@@ -1087,8 +1256,7 @@ class HarnessEngine:
         approval_id = new_id()
         item_id = f"approval-{approval_id[:8]}"
         timeout = self._approval_timeout if timeout_seconds is None else max(0.05, timeout_seconds)
-        sanitized_args = _sanitize_audit_value(arguments)
-        args_dict = sanitized_args if isinstance(sanitized_args, dict) else {}
+        args_dict = _sanitize_audit_arguments(tool, arguments)
         fut: asyncio.Future[ApprovalDecision] = loop.create_future()
         pending = _PendingApproval(
             approval_id=approval_id,
@@ -1113,49 +1281,57 @@ class HarnessEngine:
             approval_id=approval_id,
             risk_level=risk_level,
         )
-        persisted_item = await self._persist_and_emit_item(run_id, item)
+        await self._persist_and_emit_item(run_id, item)
         updated_run = self.store.update_run(run_id, status="awaiting_approval")
         if updated_run is not None:
-            await self._emit_run_updated(updated_run)
+            await self._persist_and_emit_run_updated(run_id, updated_run)
+        app_req_data = HarnessApprovalRequestedData(
+            run_id=run_id,
+            seq=0,
+            approval_id=approval_id,
+            item_id=item_id,
+            tool=tool,
+            arguments=args_dict,
+            risk_level=risk_level,
+            timeout_seconds=timeout,
+            reason=reason,
+        )
+        req_ev = self.store.append_event(
+            run_id,
+            "approval_requested",
+            app_req_data.model_dump(mode="json"),
+            item_id=item_id,
+        )
         await self._emit(
             HarnessApprovalRequestedEvent(
-                data=HarnessApprovalRequestedData(
-                    run_id=run_id,
-                    seq=persisted_item.seq,
-                    approval_id=approval_id,
-                    item_id=item_id,
-                    tool=tool,
-                    arguments=args_dict,
-                    risk_level=risk_level,
-                    timeout_seconds=timeout,
-                    reason=reason,
-                )
+                data=app_req_data.model_copy(update={"seq": int(req_ev["seq"])})
             )
         )
 
         decision: ApprovalDecision = "deny"
-        resolve_reason: ApprovalReason = "timeout"
         try:
             decision = await asyncio.wait_for(asyncio.shield(fut), timeout=timeout)
-            resolve_reason = "user"
         except TimeoutError:
-            decision = "deny"
-            resolve_reason = "timeout"
-            if not fut.done():
-                fut.set_result("deny")
-            await self._emit_approval_resolved(
-                active,
-                pending,
-                decision="deny",
-                scope="once",
-                reason=resolve_reason,
-            )
+            if pending.resolving or fut.done():
+                decision = fut.result() if fut.done() else "deny"
+            else:
+                pending.resolving = True
+                decision = "deny"
+                await self._emit_approval_resolved(
+                    active,
+                    pending,
+                    decision="deny",
+                    scope="once",
+                    reason="timeout",
+                )
+                if not fut.done():
+                    fut.set_result("deny")
         finally:
             active.pending_approvals.pop(approval_id, None)
             if not active.cancel_requested and not active.pending_approvals:
                 restored = self.store.update_run(run_id, status="running")
                 if restored is not None:
-                    await self._emit_run_updated(restored)
+                    await self._persist_and_emit_run_updated(run_id, restored)
         return decision
 
     async def _emit_approval_resolved(
@@ -1180,18 +1356,25 @@ class HarnessEngine:
             decision=decision,
             scope=scope,
         )
-        persisted = await self._persist_and_emit_item(active.run_id, item)
+        await self._persist_and_emit_item(active.run_id, item)
+        res_data = HarnessApprovalResolvedData(
+            run_id=active.run_id,
+            seq=0,
+            approval_id=pending.approval_id,
+            item_id=pending.item_id,
+            decision=decision,
+            scope=scope,
+            reason=reason,
+        )
+        res_ev = self.store.append_event(
+            active.run_id,
+            "approval_resolved",
+            res_data.model_dump(mode="json"),
+            item_id=pending.item_id,
+        )
         await self._emit(
             HarnessApprovalResolvedEvent(
-                data=HarnessApprovalResolvedData(
-                    run_id=active.run_id,
-                    seq=persisted.seq,
-                    approval_id=pending.approval_id,
-                    item_id=pending.item_id,
-                    decision=decision,
-                    scope=scope,
-                    reason=reason,
-                )
+                data=res_data.model_copy(update={"seq": int(res_ev["seq"])})
             )
         )
 
@@ -1205,15 +1388,18 @@ class HarnessEngine:
         pendings = list(active.pending_approvals.values())
         active.pending_approvals.clear()
         for pending in pendings:
+            if pending.resolving or pending.future.done():
+                continue
+            pending.resolving = True
+            await self._emit_approval_resolved(
+                active,
+                pending,
+                decision=decision,
+                scope="once",
+                reason=reason,
+            )
             if not pending.future.done():
                 pending.future.set_result(decision)
-                await self._emit_approval_resolved(
-                    active,
-                    pending,
-                    decision=decision,
-                    scope="once",
-                    reason=reason,
-                )
 
     async def resolve_approval(
         self,
@@ -1223,7 +1409,7 @@ class HarnessEngine:
         *,
         scope: HarnessApprovalScope = "once",
     ) -> dict[str, Any]:
-        """Resolve a pending per-run approval future."""
+        """Resolve a pending per-run approval future with strict causal event ordering."""
         active = self._runs.get(run_id)
         if active is None:
             return {
@@ -1236,7 +1422,7 @@ class HarnessEngine:
                 "error": f"No active Harness run found with run_id '{run_id}'.",
             }
         pending = active.pending_approvals.get(approval_id)
-        if pending is None or pending.future.done():
+        if pending is None or pending.resolving or pending.future.done():
             return {
                 "ok": False,
                 "run_id": run_id,
@@ -1246,9 +1432,11 @@ class HarnessEngine:
                 "resolved": False,
                 "error": f"Unknown or already resolved approval '{approval_id}'.",
             }
+        pending.resolving = True
         if decision == "allow" and scope == "session_workspace":
             active.approved_workspace_tools.add(pending.tool)
-        pending.future.set_result(decision)
+        # Emit approval_resolved BEFORE waking the waiting task so downstream tool
+        # items and terminal run_updated events never overtake approval_resolved.
         await self._emit_approval_resolved(
             active,
             pending,
@@ -1256,6 +1444,8 @@ class HarnessEngine:
             scope=scope,
             reason="user",
         )
+        if not pending.future.done():
+            pending.future.set_result(decision)
         return {
             "ok": True,
             "run_id": run_id,
@@ -1268,8 +1458,17 @@ class HarnessEngine:
     # ------------------------------------------------------------------ shutdown
 
     async def close(self) -> None:
-        """Cancel active runs, flush coalescers, clear output buffers, and checkpoint WAL."""
-        for rid in list(self._runs.keys()):
+        """Cancel active runs, preserve paused ``awaiting_plan`` runs, flush, and checkpoint."""
+        for rid, active in list(self._runs.items()):
+            run_row = self.store.get_run(rid)
+            is_paused_plan = (
+                run_row is not None
+                and str(run_row.get("status") or "") == "awaiting_plan"
+                and (active.task is None or active.task.done())
+            )
+            if is_paused_plan:
+                self._runs.pop(rid, None)
+                continue
             with contextlib.suppress(Exception):
                 await self.cancel_run(rid, reason="daemon_shutdown")
         with contextlib.suppress(Exception):

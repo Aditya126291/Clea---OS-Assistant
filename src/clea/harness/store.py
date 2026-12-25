@@ -20,7 +20,11 @@ from typing import Any
 from uuid import uuid4
 
 from clea.paths import default_data_dir
-from clea.tools.registry import _sanitize_audit_string, _sanitize_audit_value
+from clea.tools.registry import (
+    _sanitize_audit_arguments,
+    _sanitize_audit_string,
+    _sanitize_audit_value,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -69,9 +73,15 @@ def _close_sqlite_conn_quietly(conn_box: list[sqlite3.Connection | None]) -> Non
 
 
 def _sanitize_payload(payload: dict[str, Any]) -> dict[str, Any]:
-    """Redact secrets/credentials before persisting any payload into harness.db."""
+    """Redact secrets/credentials and sensitive typed inputs before persisting to harness.db."""
     cleaned = _sanitize_audit_value(payload, redact_input_keys=False)
-    return cleaned if isinstance(cleaned, dict) else {}
+    if not isinstance(cleaned, dict):
+        return {}
+    tool_name = cleaned.get("tool")
+    arguments = cleaned.get("arguments")
+    if isinstance(tool_name, str) and tool_name.strip() and isinstance(arguments, dict):
+        cleaned["arguments"] = _sanitize_audit_arguments(tool_name, arguments)
+    return cleaned
 
 
 def _row_to_run_dict(row: sqlite3.Row) -> dict[str, Any]:
@@ -504,6 +514,19 @@ class HarnessEventStore:
         limit: int = 80,
     ) -> tuple[list[dict[str, Any]], int, bool] | None:
         """Return ``(latest_items, snapshot_seq, has_older)`` or ``None`` if run is missing."""
+        res = self.get_items_window_cursor(run_id, limit=limit)
+        if res is None:
+            return None
+        items, snapshot_seq, has_older, _ = res
+        return (items, snapshot_seq, has_older)
+
+    def get_items_window_cursor(
+        self,
+        run_id: str,
+        *,
+        limit: int = 80,
+    ) -> tuple[list[dict[str, Any]], int, bool, int | None] | None:
+        """Return ``(latest_items, snapshot_seq, has_older, next_before_seq)``."""
         self.ensure_schema()
         lim = max(1, min(500, int(limit)))
         with self._connect() as conn:
@@ -517,7 +540,8 @@ class HarnessEventStore:
             materialized = self._materialize_items_locked(conn, run_id)
         has_older = len(materialized) > lim
         window = materialized[-lim:] if has_older else materialized
-        return ([item for _, item in window], snapshot_seq, has_older)
+        next_before_seq = window[0][0] if (has_older and window) else None
+        return ([item for _, item in window], snapshot_seq, has_older, next_before_seq)
 
     def get_items_before(
         self,
@@ -527,6 +551,20 @@ class HarnessEventStore:
         limit: int = 50,
     ) -> tuple[list[dict[str, Any]], bool] | None:
         """Cursor-paged older timeline items whose creation seq is strictly ``< before_seq``."""
+        res = self.get_items_before_cursor(run_id, before_seq=before_seq, limit=limit)
+        if res is None:
+            return None
+        items, has_older, _ = res
+        return (items, has_older)
+
+    def get_items_before_cursor(
+        self,
+        run_id: str,
+        *,
+        before_seq: int,
+        limit: int = 50,
+    ) -> tuple[list[dict[str, Any]], bool, int | None] | None:
+        """Return ``(older_items, has_older, next_before_seq)`` using item ``first_seq``."""
         self.ensure_schema()
         cutoff = max(0, int(before_seq))
         lim = max(1, min(500, int(limit)))
@@ -541,7 +579,8 @@ class HarnessEventStore:
         older = [(first_seq, item) for first_seq, item in materialized if first_seq < cutoff]
         has_older = len(older) > lim
         page = older[-lim:] if has_older else older
-        return ([item for _, item in page], has_older)
+        next_before_seq = page[0][0] if (has_older and page) else None
+        return ([item for _, item in page], has_older, next_before_seq)
 
     def reconcile_orphaned_running(
         self,

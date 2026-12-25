@@ -2302,6 +2302,7 @@ class HarnessRunSnapshotResult(_Model):
     items: list[HarnessTimelineItem] = Field(default_factory=list)
     snapshot_seq: int = Field(default=0, ge=0)
     has_older: bool = False
+    next_before_seq: int | None = None
     token_budget: HarnessTokenBudget = Field(default_factory=HarnessTokenBudget)
     artifacts: dict[str, Any] = Field(default_factory=dict)
     pending_approvals: list[dict[str, Any]] = Field(default_factory=list)
@@ -2312,6 +2313,7 @@ class HarnessRunHistoryPageResult(_Model):
     run_id: str
     items: list[HarnessTimelineItem] = Field(default_factory=list)
     has_older: bool = False
+    next_before_seq: int | None = None
 
 
 class HarnessRunCreateResult(_Model):
