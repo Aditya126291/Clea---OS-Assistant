@@ -12,16 +12,31 @@ import urllib.parse
 from collections.abc import Awaitable, Callable, Coroutine
 from typing import Any
 
+from clea.config import load_routing_config
 from clea.core.circuit_breaker import (
-    should_escalate_view_unchanged,
     snapshot_progress_signature,
 )
+from clea.core.hooks import (
+    ArgValidationHook,
+    ContextBudgetHook,
+    EscalationHintHook,
+    GroundingEnforcementHook,
+    HonestOutcomeGateHook,
+    HookContext,
+    HookPipeline,
+    InterruptStopHook,
+    SnapshotSupersedeHook,
+    VerificationHonestyHook,
+)
+from clea.core.policy import RuntimePermissionMode, RuntimePolicyEngine
+from clea.core.router import ModelRouter, is_desktop_operator_goal
 from clea.core.sessions import Session
 from clea.memory.facts import FactBankReconciler
 from clea.memory.store import MemoryStore
 from clea.memory.three_tier import build_extractive_session_summary
-from clea.memory.working import WorkingMemoryManager, compact_superseded_ui_artifacts
+from clea.memory.working import WorkingMemoryManager
 from clea.providers.base import LLMProvider, Message, TokenUsage, ToolCall
+from clea.providers.openai_compat import OpenAICompatProvider, is_localhost_url
 from clea.tools.action_harness import (
     ActionCircuitBreaker,
     StateCaptureFn,
@@ -258,6 +273,76 @@ _READ_ONLY_TOOLS: frozenset[str] = frozenset(
         "list_timers_and_reminders",
         "recall",
     }
+)
+
+_CHAT_OPTIONAL_GROUP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "clipboard",
+        re.compile(
+            r"\b(clipboard|copy|copied|paste|pasted|clip|snippet|ctrl\+[cv]|save\s+it|save\s+this)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "file",
+        re.compile(
+            r"(\b(file|files|folder|folders|directory|dir|path|document|documents|downloads|"
+            r"desktop|notes?|report|resume|pdf|docx|xlsx|csv|txt|json|markdown|archive|zip|"
+            r"rename|recycle|move\s+file|organize|search\s+files?|git|repo|repository|branch|"
+            r"commit|diff|workspace)\b|[a-z]:\\|/[a-z0-9_.-]+/)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "timer",
+        re.compile(
+            r"(\b(timer|timers|alarm|alarms|remind|reminder|reminders|countdown|stopwatch|"
+            r"schedule|alert|wake\s+me|min|mins|minute|minutes|sec|secs|second|seconds|"
+            r"hr|hrs|hour|hours)\b|\b\d{1,2}:\d{2}\b|\b\d{1,2}\s*(?:am|pm)\b)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "memory",
+        re.compile(
+            r"\b(remember|forget|memory|memories|recall|prefer|preference|preferences|"
+            r"yesterday|last\s+time|earlier|previous\s+chat|past\s+session|did\s+i\s+tell|"
+            r"did\s+we\s+talk|what\s+do\s+you\s+know\s+about)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "vision",
+        re.compile(
+            r"\b(screen|screenshot|look\s+at|see\s+what|what(?:'s|\s+is)\s+on\s+(?:my|the)|"
+            r"image|picture|photo|ocr|visually|occlud|behind|covering|capture)\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+_CHAT_CORE_ACTION_RE = re.compile(
+    r"\b(open|launch|focus|switch|go\s+to|visit|navigate|click|press|scroll|type|drag|"
+    r"snap|maximize|minimize|restore|close|window|windows|volume|mute|unmute|brightness|"
+    r"media|play|pause|resume|skip|track|song|video|theme|dark|light|battery|wifi|network|"
+    r"ram|cpu|memory\s+usage|process|processes|port|diagnostic|diagnostics|time|date|today|"
+    r"app|browser|chrome|edge|youtube|spotify|whatsapp|gmail|github|notepad|calculator|"
+    r"settings|terminal|vscode|explorer|discord|slack|notion|system)\b|https?://|www\.",
+    re.IGNORECASE,
+)
+
+_CHAT_PURE_QA_RE = re.compile(
+    r"^\s*(?:what\s+(?:is|are|was|were)|who\s+(?:is|are|was|were)|when\s+(?:is|was|did)|"
+    r"where\s+(?:is|are|was)|why\s+(?:is|are|does|did|do)|how\s+(?:does|do|is|to|can\s+i)|"
+    r"explain|define|translate|summarize|tell\s+me\s+(?:about|a\s+joke|a\s+story)|"
+    r"write\s+(?:a|an)\s+(?:poem|story|essay|email))\b",
+    re.IGNORECASE,
+)
+
+_CHAT_BASE_QA_TOOLS: frozenset[str] = frozenset({"get_system_info", "search_episodic_memory"})
+_CHAT_DYNAMIC_TOOLS_THRESHOLD = 12
+_LOCAL_PLANNER_ESCALATION_ABORTS: frozenset[str] = frozenset(
+    {"planner_llm_error", "consecutive_noop_loop"}
 )
 
 _COMPLETION_CLAIM_RE = re.compile(
@@ -859,6 +944,11 @@ class AgentLoop:
         media_backend: MediaVerificationBackend | None = None,
         cdp_bridge: CDPBridge | None = None,
         state_capture_fn: StateCaptureFn | None = None,
+        router: ModelRouter | None = None,
+        policy_engine: RuntimePolicyEngine | None = None,
+        hook_pipeline: HookPipeline | None = None,
+        task_planner: Any | None = None,
+        dynamic_tools: bool | None = None,
     ) -> None:
         self.provider = provider
         self.registry = registry
@@ -886,11 +976,95 @@ class AgentLoop:
         self._media_backend = media_backend
         self._cdp_bridge = cdp_bridge
         self._state_capture_fn = state_capture_fn
+        routing_cfg = load_routing_config()
+        self.router: ModelRouter = router or ModelRouter(
+            routing_mode=routing_cfg.routing_mode,
+            max_input_tokens_per_run=routing_cfg.cloud_max_input_tokens_per_run,
+            daily_token_budget=routing_cfg.cloud_daily_token_budget,
+        )
+        self.policy_engine: RuntimePolicyEngine = policy_engine or RuntimePolicyEngine(
+            default_permission_mode=RuntimePermissionMode.AUTO_SAFE,
+        )
+        self._dynamic_tools_override = dynamic_tools
+        self.task_planner = task_planner
+        if hook_pipeline is not None:
+            self.hook_pipeline = hook_pipeline
+        else:
+            pipe = HookPipeline()
+            pipe.add("before_turn", ContextBudgetHook(self.router))
+            pipe.add("before_tool_call", ArgValidationHook())
+            pipe.add("before_tool_call", GroundingEnforcementHook(enforce_grounded_refs=False))
+            pipe.add("after_tool_call", VerificationHonestyHook())
+            pipe.add("after_tool_call", EscalationHintHook())
+            pipe.add("after_tool_call", InterruptStopHook())
+            pipe.add("on_compaction", SnapshotSupersedeHook())
+            pipe.add("on_run_complete", HonestOutcomeGateHook())
+            self.hook_pipeline = pipe
         self._background_memory_tasks: set[asyncio.Task[Any]] = set()
         self._session_memory_locks: dict[str, asyncio.Lock] = {}
         self._tools_schema_tokens_cache: (
             tuple[tuple[tuple[str, str, int], ...], tuple[ToolDefinition, ...], int] | None
         ) = None
+
+    def _is_dynamic_tools_enabled(self) -> bool:
+        if self._dynamic_tools_override is not None:
+            return self._dynamic_tools_override
+        return load_routing_config().chat_dynamic_tools
+
+    def _has_local_planner(self) -> bool:
+        if self.task_planner is None:
+            return False
+        planner_provider = getattr(self.task_planner, "_provider", None)
+        if isinstance(planner_provider, OpenAICompatProvider):
+            return is_localhost_url(planner_provider.base_url)
+        return False
+
+    def select_tools_for_turn(
+        self,
+        user_text: str,
+        *,
+        session: Session,
+        has_image: bool = False,
+    ) -> list[ToolDefinition]:
+        """Select a goal-scoped tool subset when ``CLEA_CHAT_DYNAMIC_TOOLS=1``."""
+        all_tools = self.registry.list_definitions()
+        if not self._is_dynamic_tools_enabled() or len(all_tools) <= _CHAT_DYNAMIC_TOOLS_THRESHOLD:
+            return all_tools
+
+        selected_groups: set[str] = set()
+        for group_name, pattern in _CHAT_OPTIONAL_GROUP_PATTERNS:
+            if pattern.search(user_text or ""):
+                selected_groups.add(group_name)
+        if has_image:
+            selected_groups.add("vision")
+
+        # Keep recently used capability groups sticky across follow-up turns in this session.
+        by_name = {t.name: t for t in all_tools}
+        for msg in session.messages[-6:]:
+            if msg.tool_name and msg.tool_name in by_name:
+                grp = by_name[msg.tool_name].effective_policy().capability_group
+                selected_groups.add(grp)
+            if msg.tool_calls:
+                for tc in msg.tool_calls:
+                    if tc.name in by_name:
+                        grp = by_name[tc.name].effective_policy().capability_group
+                        selected_groups.add(grp)
+
+        is_pure_qa = bool(_CHAT_PURE_QA_RE.search(user_text or "")) and not bool(
+            _CHAT_CORE_ACTION_RE.search(user_text or "")
+        )
+        include_core = (not is_pure_qa) or ("core" in selected_groups)
+        # If no optional group or core keyword matched, still keep lightweight Q&A tools.
+        chosen: list[ToolDefinition] = []
+        for tool in all_tools:
+            grp = tool.effective_policy().capability_group
+            if grp in selected_groups:
+                chosen.append(tool)
+            elif include_core and grp == "core":
+                chosen.append(tool)
+            elif tool.name in _CHAT_BASE_QA_TOOLS:
+                chosen.append(tool)
+        return chosen or all_tools
 
     def _estimate_tools_schema_tokens(self, tools: list[ToolDefinition]) -> int:
         key = tuple((t.name, t.description, id(t.input_schema)) for t in tools)
@@ -924,6 +1098,14 @@ class AgentLoop:
             return False
         if is_state_diff_tool(call.name, call.arguments):
             return False
+        try:
+            defn = self.registry.get(call.name)
+            if defn.policy is not None:
+                return defn.policy.parallel_safe and (
+                    self.policy_engine.effective_effect(defn, call.arguments) == "read_only"
+                )
+        except KeyError:
+            pass
         return self._tool_risk_level(call.name, call.arguments) == "read_only"
 
     @staticmethod
@@ -1267,7 +1449,11 @@ class AgentLoop:
         consecutive_identical_snapshots = 0
         circuit_breaker = ActionCircuitBreaker()
 
-        tools = self.registry.list_definitions()
+        tools = self.select_tools_for_turn(
+            user_text,
+            session=session,
+            has_image=bool(image_bytes),
+        )
         tools_schema_tokens_est = self._estimate_tools_schema_tokens(tools)
         system_prompt_tokens_est = 0
         initial_history_messages = len(session.messages)
@@ -1314,12 +1500,112 @@ class AgentLoop:
             initial_history_tokens_est = _estimate_history_tokens(session.messages)
             system_prompt_tokens_est = _estimate_tokens(system_prompt)
 
+            # Evaluate ModelRouter via before_turn HookPipeline.
+            est_prompt_tokens = (
+                system_prompt_tokens_est + tools_schema_tokens_est + initial_history_tokens_est
+            )
+            turn_ctx = await self.hook_pipeline.run_before_turn(
+                HookContext(
+                    stage="before_turn",
+                    run_id=session.id,
+                    user_text=user_text,
+                    messages=session.messages,
+                    estimated_prompt_tokens=est_prompt_tokens,
+                    has_image=bool(image_bytes),
+                    system_prompt=system_prompt,
+                    metadata={"turn_number": session.turn_count},
+                )
+            )
+            routing_decision = turn_ctx.routing_decision
+
+            # Local-first dispatch of eligible desktop/operator chat turns through TaskPlanner.
+            if (
+                self._has_local_planner()
+                and is_desktop_operator_goal(user_text, has_image=bool(image_bytes))
+                and routing_decision is not None
+                and routing_decision.route == "local"
+                and routing_decision.blocked_reason is None
+            ):
+                plan_res = await self.task_planner.run_task(user_text)
+                if plan_res.ok and plan_res.goal_verified:
+                    local_reply = plan_res.summary or "Done."
+                    if on_text_delta is not None:
+                        await on_text_delta(local_reply)
+                    session.messages.append(Message(role="assistant", content=local_reply))
+                    mem_post_start = time.perf_counter()
+                    await self._run_memory_io(
+                        self.memory.append_daily_turn,
+                        session_id=session.id,
+                        user_text=user_text,
+                        assistant_text=local_reply,
+                        tool_calls=None,
+                    )
+                    await self._post_turn_memory_hooks(session=session, user_text=user_text)
+                    memory_ms += (time.perf_counter() - mem_post_start) * 1000.0
+                    status = "ok_local_planner"
+                    return local_reply
+                if self.router.routing_mode == "local_only" or (
+                    plan_res.abort_reason not in _LOCAL_PLANNER_ESCALATION_ABORTS
+                ):
+                    honest_reply = plan_res.summary or "Could not verify task completion."
+                    if on_text_delta is not None:
+                        await on_text_delta(honest_reply)
+                    session.messages.append(Message(role="assistant", content=honest_reply))
+                    mem_post_start = time.perf_counter()
+                    await self._run_memory_io(
+                        self.memory.append_daily_turn,
+                        session_id=session.id,
+                        user_text=user_text,
+                        assistant_text=honest_reply,
+                        tool_calls=None,
+                    )
+                    await self._post_turn_memory_hooks(session=session, user_text=user_text)
+                    memory_ms += (time.perf_counter() - mem_post_start) * 1000.0
+                    status = "local_planner_failed"
+                    return honest_reply
+                # Deterministic escalation trigger fired after local planner failure.
+                escalation_decision = self.router.decide(
+                    run_id=session.id,
+                    estimated_prompt_tokens=est_prompt_tokens,
+                    local_unavailable=(plan_res.abort_reason == "planner_llm_error"),
+                    consecutive_noops=2 if plan_res.abort_reason == "consecutive_noop_loop" else 0,
+                )
+                routing_decision = escalation_decision
+
+            # Fail closed on local_only blocks or cloud budget hard caps.
+            if routing_decision is not None and routing_decision.blocked_reason is not None:
+                if self.router.routing_mode == "local_only" or (
+                    routing_decision.route == "cloud" and not routing_decision.cloud_budget_allowed
+                ):
+                    blocked_reply = routing_decision.blocked_reason
+                    if on_text_delta is not None:
+                        await on_text_delta(blocked_reply)
+                    session.messages.append(Message(role="assistant", content=blocked_reply))
+                    status = "routing_blocked"
+                    return blocked_reply
+            if (
+                self.router.routing_mode == "local_only"
+                and getattr(self.provider, "provider_name", "") == "gemini"
+            ):
+                blocked_reply = (
+                    "Cloud Gemini call blocked by local_only mode "
+                    "(no local chat provider is configured for this turn)."
+                )
+                if on_text_delta is not None:
+                    await on_text_delta(blocked_reply)
+                session.messages.append(Message(role="assistant", content=blocked_reply))
+                status = "routing_blocked"
+                return blocked_reply
+
             for round_idx in range(self.max_tool_rounds):
                 if round_idx > 0:
-                    compact_superseded_ui_artifacts(
-                        session.messages,
-                        keep_latest_snapshots=1,
-                        keep_latest_images=1,
+                    await self.hook_pipeline.run_on_compaction(
+                        HookContext(
+                            stage="on_compaction",
+                            run_id=session.id,
+                            messages=session.messages,
+                            compact_context=False,
+                        )
                     )
                 text_parts: list[str] = []
                 tool_calls: list[ToolCall] = []
@@ -1358,6 +1644,12 @@ class AgentLoop:
                     call_durations_ms.append(round(call_ms, 1))
                     if call_usage is not None:
                         call_usages.append(call_usage)
+                        if getattr(self.provider, "provider_name", "") == "gemini":
+                            self.router.record_cloud_usage(
+                                session.id,
+                                input_tokens=call_usage.input_tokens or 0,
+                                output_tokens=call_usage.output_tokens or 0,
+                            )
 
                     logger.info(
                         "model_call session=%s round=%d status=%s duration_ms=%.1f ttft_ms=%s "
@@ -1382,6 +1674,16 @@ class AgentLoop:
                     turn_text = _dedupe_response_text(raw_turn_text)
                     if unrecovered_failures and not _is_honest_failure_response(turn_text):
                         turn_text = _build_failed_turn_message(unrecovered_failures)
+                    complete_ctx = await self.hook_pipeline.run_on_run_complete(
+                        HookContext(
+                            stage="on_run_complete",
+                            run_id=session.id,
+                            user_text=user_text,
+                            goal_verified=False if unrecovered_failures else None,
+                            summary=turn_text,
+                        )
+                    )
+                    turn_text = complete_ctx.summary or turn_text
 
                     if on_text_delta is not None:
                         if turn_text == raw_turn_text:
@@ -1582,10 +1884,27 @@ class AgentLoop:
                         session.messages.append(tool_msg)
                         continue
 
-                    # Hard click / snapshot-failure circuit breaker (per-turn)
+                    # Hard click / snapshot-failure circuit breaker & shared HookPipeline guards
                     call_norm_pre = (call.name or "").strip().lower()
                     is_snapshot_call = call_norm_pre in {"ui_snapshot", "os.ui_snapshot"}
-                    blocked_payload = circuit_breaker.check_before_tool(call.name, call.arguments)
+                    pre_tool_ctx = await self.hook_pipeline.run_before_tool_call(
+                        HookContext(
+                            stage="before_tool_call",
+                            run_id=session.id,
+                            user_text=user_text,
+                            tool_name=call.name,
+                            arguments=dict(call.arguments or {}),
+                            tool_definition=next((t for t in tools if t.name == call.name), None),
+                            permission_mode=self.policy_engine.default_permission_mode,
+                        )
+                    )
+                    if pre_tool_ctx.arguments != (call.arguments or {}):
+                        call = call.model_copy(update={"arguments": pre_tool_ctx.arguments})
+                    blocked_payload = pre_tool_ctx.blocked_payload
+                    if blocked_payload is None:
+                        blocked_payload = circuit_breaker.check_before_tool(
+                            call.name, call.arguments
+                        )
                     if blocked_payload is None and identical_failure_counts.get(call_sig, 0) >= 2:
                         blocked_payload = {
                             "ok": False,
@@ -1869,59 +2188,22 @@ class AgentLoop:
                             else:
                                 output = _serialize_tool_output(raw_result)
 
-                    # Track repeated identical failures & stale_ref hints to prevent spinning
-                    step_failure_info = _detect_tool_failure(call, raw_result, output, is_error)
-                    if step_failure_info is not None:
-                        fail_count = identical_failure_counts.get(call_sig, 0) + 1
-                        identical_failure_counts[call_sig] = fail_count
-                        if not is_error and isinstance(raw_result, dict):
-                            mutated_hint = False
-                            is_stale_ref_err = bool(
-                                raw_result.get("stale_ref") is True
-                                or str(raw_result.get("status") or "").strip().lower()
-                                in {"stale_ref", "stale_bounds"}
-                            )
-                            if is_stale_ref_err and "recovery_hint" not in raw_result:
-                                raw_result = dict(raw_result)
-                                raw_result["recovery_hint"] = (
-                                    "UI ref is stale because the view or window changed. "
-                                    "Call ui_snapshot() once for fresh refs, then act."
-                                )
-                                mutated_hint = True
-                            if fail_count >= 2 and "anti_loop_hint" not in raw_result:
-                                raw_result = dict(raw_result)
-                                raw_result["anti_loop_hint"] = (
-                                    f"'{call.name}' has failed {fail_count} times with identical "
-                                    "arguments. Change strategy immediately or report honestly."
-                                )
-                                mutated_hint = True
-                            if mutated_hint:
-                                if "attachment" in raw_result:
-                                    clean_result = {
-                                        k: v for k, v in raw_result.items() if k != "attachment"
-                                    }
-                                    output = _serialize_tool_output(clean_result)
-                                else:
-                                    output = _serialize_tool_output(raw_result)
-                    else:
-                        identical_failure_counts.pop(call_sig, None)
-
-                    # Parity with TaskPlanner: immediate view_changed=False -> locate_visual_target
-                    # escalation hint on ui_act / ui_batch so AgentLoop does not repeat dead clicks.
-                    if (
-                        not is_error
-                        and isinstance(raw_result, dict)
-                        and should_escalate_view_unchanged(call.name, call.arguments, raw_result)
-                    ):
-                        raw_result = dict(raw_result)
-                        raw_result["escalation_required"] = "locate_visual_target"
-                        if raw_result.get("name"):
-                            raw_result["suggested_target_description"] = str(raw_result["name"])
-                        raw_result["hint"] = (
-                            "Click returned view_changed=false. Do NOT repeat this click; "
-                            "escalate to locate_visual_target(target_description, action='click') "
-                            "or try another grounded target."
+                    # Run shared HookPipeline after_tool_call stage (stale_ref recovery hint,
+                    # view_changed=False -> locate_visual_target escalation, interrupt detection).
+                    post_tool_ctx = await self.hook_pipeline.run_after_tool_call(
+                        HookContext(
+                            stage="after_tool_call",
+                            run_id=session.id,
+                            user_text=user_text,
+                            tool_name=call.name,
+                            arguments=call.arguments or {},
+                            raw_result=raw_result,
+                            is_error=is_error,
+                            state_diff=merged_state_diff,
                         )
+                    )
+                    if post_tool_ctx.result_mutated and isinstance(post_tool_ctx.raw_result, dict):
+                        raw_result = post_tool_ctx.raw_result
                         if "attachment" in raw_result:
                             clean_result = {
                                 k: v for k, v in raw_result.items() if k != "attachment"
@@ -1929,6 +2211,32 @@ class AgentLoop:
                             output = _serialize_tool_output(clean_result)
                         else:
                             output = _serialize_tool_output(raw_result)
+
+                    # Track repeated identical failures to prevent spinning
+                    step_failure_info = _detect_tool_failure(call, raw_result, output, is_error)
+                    if step_failure_info is not None:
+                        fail_count = identical_failure_counts.get(call_sig, 0) + 1
+                        identical_failure_counts[call_sig] = fail_count
+                        if (
+                            not is_error
+                            and isinstance(raw_result, dict)
+                            and fail_count >= 2
+                            and "anti_loop_hint" not in raw_result
+                        ):
+                            raw_result = dict(raw_result)
+                            raw_result["anti_loop_hint"] = (
+                                f"'{call.name}' has failed {fail_count} times with identical "
+                                "arguments. Change strategy immediately or report honestly."
+                            )
+                            if "attachment" in raw_result:
+                                clean_result = {
+                                    k: v for k, v in raw_result.items() if k != "attachment"
+                                }
+                                output = _serialize_tool_output(clean_result)
+                            else:
+                                output = _serialize_tool_output(raw_result)
+                    else:
+                        identical_failure_counts.pop(call_sig, None)
 
                     # Detect consecutive identical no-progress ui_snapshot spins
                     if is_snapshot_call:

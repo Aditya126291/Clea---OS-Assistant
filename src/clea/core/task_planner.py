@@ -21,12 +21,37 @@ import re
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from clea.config import build_planner_provider, load_planner_config
 from clea.core.circuit_breaker import (
-    should_escalate_view_unchanged,
     snapshot_progress_signature,
+)
+from clea.core.hooks import (
+    UNGROUNDED_GUI_ACTIONS as _UNGROUNDED_GUI_ACTIONS,
+)
+from clea.core.hooks import (
+    ArgValidationHook,
+    EscalationHintHook,
+    GroundingEnforcementHook,
+    HonestOutcomeGateHook,
+    HookContext,
+    HookPipeline,
+    RuntimePolicyApprovalHook,
+    SnapshotSupersedeHook,
+    VerificationHonestyHook,
+)
+from clea.core.hooks import (
+    normalize_grounded_tool_args as _normalize_grounded_tool_args,
+)
+from clea.core.hooks import (
+    validate_grounded_tool_call as _validate_grounded_tool_call,
+)
+from clea.core.policy import (
+    InteractionMode,
+    RuntimePermissionMode,
+    RuntimePolicyEngine,
 )
 from clea.core.protocol import (
     TaskProgressData,
@@ -36,7 +61,6 @@ from clea.core.protocol import (
 )
 from clea.mcp.host import McpClientHost
 from clea.mcp.router import DEFAULT_MAX_MCP_TOOLS
-from clea.memory.working import compact_superseded_ui_artifacts
 from clea.providers.base import LLMProvider, Message, TokenUsage, ToolCall
 from clea.providers.openai_compat import is_localhost_url
 from clea.tools.registry import AuditLogger, ToolDefinition, ToolRegistry
@@ -46,11 +70,6 @@ logger = logging.getLogger(__name__)
 DEFAULT_PLANNER_MODEL = "gemini-3.8-flash"
 DEFAULT_MAX_PLANNER_STEPS = 12
 DEFAULT_MAX_CONSECUTIVE_NOOPS = 2
-
-_UNGROUNDED_GUI_ACTIONS: frozenset[str] = frozenset(
-    {"click_at", "double_click", "double_click_at", "right_click", "right_click_at", "move"}
-)
-_GROUNDED_REF_RE = re.compile(r"^[beov]\d+$", re.IGNORECASE)
 
 # Registry tools intentionally exposed to TaskPlanner (excludes raw screenshot/vision dump
 # tools like inspect_screen/look_at_screen so raw PNGs never leak back into Voice).
@@ -218,6 +237,11 @@ _TIME_EXPR_RE = re.compile(
     re.IGNORECASE,
 )
 _CLIPBOARD_SHORTCUT_RE = re.compile(r"\bctrl\+[cv]\b", re.IGNORECASE)
+_MULTI_STEP_BATCH_RE = re.compile(
+    r"\b(?:batch|sequence|steps?|multi[- ]?step|in\s+one\s+go|then|afterwards|after\s+that|"
+    r"type\b.*\band\s+(?:press|hit|submit)|press\s+(?:enter|tab)\s+after)\b",
+    re.IGNORECASE,
+)
 
 _PLANNER_REGISTRY_ALLOWLIST_SET: frozenset[str] = frozenset(_PLANNER_REGISTRY_ALLOWLIST)
 
@@ -234,6 +258,10 @@ def _select_registry_allowlist_for_goal(
         return set(available_allowlisted)
 
     selected = set(_PLANNER_CORE_DESKTOP_TOOLS)
+    # Gate ui_batch to explicit multi-step/batch goals on compact local models (~335 tok saved
+    # per single-action hop; ui_act handles individual grounded clicks/fills cleanly).
+    if "ui_batch" in selected and not _MULTI_STEP_BATCH_RE.search(goal):
+        selected.discard("ui_batch")
     lowered = goal.lower()
     tokens = set(_GOAL_TOKEN_RE.findall(lowered))
     for tool_group, keywords in _PLANNER_OPTIONAL_TOOL_GROUPS:
@@ -359,18 +387,38 @@ def resolve_planner_model(model: str | None = None) -> str:
     return load_planner_config(model=model).model
 
 
-def _sanitize_tool_definition_for_planner(defn: ToolDefinition) -> ToolDefinition:
-    """Strip ungrounded coordinate-click actions from planner-exposed tool schemas."""
+_SLIM_GUI_OVERLAP_ACTIONS: frozenset[str] = frozenset({"click", "type", "press"})
+_SLIM_UI_BATCH_OPS: frozenset[str] = frozenset(
+    {"focus", "ui_act", "open_url", "press_keys", "scroll", "wait_ms"}
+)
+_SLIM_UI_BATCH_ITEM_KEYS: frozenset[str] = frozenset(
+    {"op", "ref", "action", "value", "keys", "delta", "ms", "app_name", "url"}
+)
+
+
+def _sanitize_tool_definition_for_planner(
+    defn: ToolDefinition,
+    *,
+    compact_schema: bool = True,
+) -> ToolDefinition:
+    """Strip ungrounded coordinate-click actions and slim overlapping local planner schemas."""
     if defn.name == "gui_action":
         schema = copy.deepcopy(defn.input_schema)
         props = schema.get("properties")
         if isinstance(props, dict):
             action_prop = props.get("action")
             if isinstance(action_prop, dict) and isinstance(action_prop.get("enum"), list):
+                excluded = (
+                    _UNGROUNDED_GUI_ACTIONS | _SLIM_GUI_OVERLAP_ACTIONS
+                    if compact_schema
+                    else _UNGROUNDED_GUI_ACTIONS
+                )
                 action_prop["enum"] = [
-                    a for a in action_prop["enum"] if str(a).lower() not in _UNGROUNDED_GUI_ACTIONS
+                    a for a in action_prop["enum"] if str(a).lower() not in excluded
                 ]
-            for coord_key in (
+                if compact_schema:
+                    action_prop["description"] = "Input, scroll, wait, or history action."
+            drop_keys = [
                 "x",
                 "y",
                 "coord_space",
@@ -383,17 +431,32 @@ def _sanitize_tool_definition_for_planner(defn: ToolDefinition) -> ToolDefinitio
                 "dpi_scale",
                 "clicks",
                 "button",
-            ):
+            ]
+            if compact_schema:
+                # Overlapping with ui_act (ref/key) or unused by local planner (hwnd/interval_ms)
+                drop_keys.extend(["ref", "key", "interval_ms", "expected_hwnd"])
+                for k in ("text", "keys", "delta", "seconds", "app_name"):
+                    if isinstance(props.get(k), dict):
+                        props[k].pop("description", None)
+                if isinstance(props.get("action"), dict):
+                    props["action"].pop("description", None)
+            for coord_key in drop_keys:
                 props.pop(coord_key, None)
         return ToolDefinition(
             name=defn.name,
             description=(
+                "Keyboard input (type_text, press_keys), scroll, wait, or browser history. "
+                "Raw click_at is forbidden; use ui_act for ref clicks/fills."
+            )
+            if compact_schema
+            else (
                 "Keyboard input (type_text, press_keys), scroll, wait, browser history, or "
                 "grounded ref='b#' actions. Raw click_at is forbidden; use ui_act."
             ),
             input_schema=schema,
             risk_level=defn.risk_level,
             auto_approve=defn.auto_approve,
+            policy=defn.policy,
         )
 
     if defn.name == "locate_visual_target":
@@ -406,227 +469,76 @@ def _sanitize_tool_definition_for_planner(defn: ToolDefinition) -> ToolDefinitio
             input_schema=defn.input_schema,
             risk_level=defn.risk_level,
             auto_approve=defn.auto_approve,
+            policy=defn.policy,
         )
 
     if defn.name == "ui_batch":
         schema = copy.deepcopy(defn.input_schema)
         props = schema.get("properties")
         if isinstance(props, dict):
+            if compact_schema:
+                props.pop("stop_on_error", None)
+                props.pop("stop_on_window_change", None)
             steps_prop = props.get("steps")
             if isinstance(steps_prop, dict):
                 steps_prop["maxItems"] = 6
+                if compact_schema:
+                    steps_prop["description"] = "1-6 UI steps."
                 items = steps_prop.get("items")
                 if isinstance(items, dict) and isinstance(items.get("properties"), dict):
                     item_props = items["properties"]
                     op_prop = item_props.get("op")
                     if isinstance(op_prop, dict) and isinstance(op_prop.get("enum"), list):
-                        op_prop["enum"] = [
-                            op
-                            for op in op_prop["enum"]
-                            if str(op).lower() not in _UNGROUNDED_GUI_ACTIONS
-                        ]
-                    ga_prop = item_props.get("gui_action")
-                    if isinstance(ga_prop, dict) and isinstance(ga_prop.get("enum"), list):
-                        ga_prop["enum"] = [
-                            a
-                            for a in ga_prop["enum"]
-                            if str(a).lower() not in _UNGROUNDED_GUI_ACTIONS
-                        ]
-                    for coord_key in (
-                        "x",
-                        "y",
-                        "coord_space",
-                        "image_width",
-                        "image_height",
-                        "clicks",
-                        "button",
-                    ):
-                        item_props.pop(coord_key, None)
+                        if compact_schema:
+                            op_prop["enum"] = [
+                                op
+                                for op in op_prop["enum"]
+                                if str(op).lower() in _SLIM_UI_BATCH_OPS
+                            ]
+                        else:
+                            op_prop["enum"] = [
+                                op
+                                for op in op_prop["enum"]
+                                if str(op).lower() not in _UNGROUNDED_GUI_ACTIONS
+                            ]
+                    if compact_schema:
+                        for k in list(item_props.keys()):
+                            if k not in _SLIM_UI_BATCH_ITEM_KEYS:
+                                item_props.pop(k, None)
+                        for k in ("action", "ms"):
+                            if isinstance(item_props.get(k), dict):
+                                item_props[k].pop("description", None)
+                    else:
+                        ga_prop = item_props.get("gui_action")
+                        if isinstance(ga_prop, dict) and isinstance(ga_prop.get("enum"), list):
+                            ga_prop["enum"] = [
+                                a
+                                for a in ga_prop["enum"]
+                                if str(a).lower() not in _UNGROUNDED_GUI_ACTIONS
+                            ]
+                        for coord_key in (
+                            "x",
+                            "y",
+                            "coord_space",
+                            "image_width",
+                            "image_height",
+                            "clicks",
+                            "button",
+                        ):
+                            item_props.pop(coord_key, None)
         return ToolDefinition(
             name=defn.name,
             description=(
-                "Execute 1-6 UI steps in sequence. Prefer op='ui_act' with ref "
-                "('b#'/'e#'/'o#'/'v#'), action ('click'|'set_value'|'type'|'press'), and value."
+                "Run 1-6 UI steps (op='ui_act' with ref/action/value, focus, open_url, "
+                "press_keys, scroll, wait_ms)."
             ),
             input_schema=schema,
             risk_level=defn.risk_level,
             auto_approve=defn.auto_approve,
+            policy=defn.policy,
         )
 
     return defn
-
-
-def _normalize_grounded_ref(raw_ref: Any) -> Any:
-    """Normalize local-model ref quirks like '@b1' or ' e2 ' into canonical 'b1'/'e2'."""
-    if not isinstance(raw_ref, str):
-        return raw_ref
-    stripped = raw_ref.strip()
-    candidate = stripped.lstrip("@")
-    if candidate != raw_ref and _GROUNDED_REF_RE.match(candidate):
-        return candidate
-    return raw_ref
-
-
-def _normalize_grounded_tool_args(
-    tool_name: str,
-    arguments: dict[str, Any],
-) -> dict[str, Any]:
-    """Normalize grounded ref strings in ``arguments`` without mutating invalid refs."""
-    if tool_name in {"ui_act", "gui_action"} and "ref" in arguments:
-        norm_ref = _normalize_grounded_ref(arguments.get("ref"))
-        if norm_ref != arguments.get("ref"):
-            updated = dict(arguments)
-            updated["ref"] = norm_ref
-            return updated
-        return arguments
-    if tool_name == "ui_batch" and isinstance(arguments.get("steps"), list):
-        changed = False
-        new_steps: list[Any] = []
-        for step in arguments["steps"]:
-            if isinstance(step, dict) and "ref" in step:
-                norm_ref = _normalize_grounded_ref(step.get("ref"))
-                if norm_ref != step.get("ref"):
-                    step_copy = dict(step)
-                    step_copy["ref"] = norm_ref
-                    new_steps.append(step_copy)
-                    changed = True
-                    continue
-            new_steps.append(step)
-        if changed:
-            updated = dict(arguments)
-            updated["steps"] = new_steps
-            return updated
-    return arguments
-
-
-def _validate_grounded_tool_call(
-    tool_name: str,
-    arguments: dict[str, Any],
-) -> dict[str, Any] | None:
-    """Return a structured rejection dict if ``tool_name`` attempts an ungrounded click."""
-    if tool_name == "gui_action":
-        act = str(arguments.get("action") or "").strip().lower()
-        if act in _UNGROUNDED_GUI_ACTIONS:
-            return {
-                "ok": False,
-                "error": "ungrounded_coordinate_click_forbidden",
-                "goal_verified": False,
-                "verification_scope": "dispatch_only",
-                "hint": (
-                    f"gui_action(action={act!r}) with raw coordinates is forbidden in TaskPlanner. "
-                    "Use ui_act(ref='b#'|'e#'|'o#'|'v#') or locate_visual_target(action='click')."
-                ),
-            }
-        if act == "click":
-            ref = str(arguments.get("ref") or "").strip()
-            if not _GROUNDED_REF_RE.match(ref):
-                return {
-                    "ok": False,
-                    "error": "ungrounded_coordinate_click_forbidden",
-                    "goal_verified": False,
-                    "verification_scope": "dispatch_only",
-                    "hint": (
-                        "gui_action(action='click') requires a grounded ref (b#, e#, o#, or v#). "
-                        "Use ui_snapshot or locate_visual_target first."
-                    ),
-                }
-
-    if tool_name == "ui_act":
-        ref = str(arguments.get("ref") or "").strip()
-        if not _GROUNDED_REF_RE.match(ref):
-            return {
-                "ok": False,
-                "error": "ungrounded_ref_forbidden",
-                "goal_verified": False,
-                "verification_scope": "dispatch_only",
-                "hint": (f"ui_act ref {ref!r} is not a grounded ref (expected b#, e#, o#, or v#)."),
-            }
-
-    if tool_name == "ui_batch":
-        steps = arguments.get("steps")
-        if isinstance(steps, list):
-            seen_grounded_step = False
-            for idx, step in enumerate(steps):
-                if not isinstance(step, dict):
-                    continue
-                op = str(step.get("op") or "").strip().lower()
-                if op in _UNGROUNDED_GUI_ACTIONS:
-                    return {
-                        "ok": False,
-                        "error": "ungrounded_coordinate_click_forbidden",
-                        "goal_verified": False,
-                        "verification_scope": "dispatch_only",
-                        "hint": (
-                            f"ui_batch step {idx} op={op!r} is forbidden in TaskPlanner. "
-                            "Use op='ui_act' with a grounded ref (b#, e#, o#, or v#)."
-                        ),
-                    }
-                if op == "type_text" and not seen_grounded_step:
-                    return {
-                        "ok": False,
-                        "error": "ungrounded_type_text_forbidden",
-                        "goal_verified": False,
-                        "verification_scope": "dispatch_only",
-                        "hint": (
-                            f"ui_batch step {idx} op='type_text' has no grounded target ref. "
-                            "Call ui_act(ref='b#', action='set_value', value='...') on the "
-                            "input ref instead."
-                        ),
-                    }
-                if op == "gui_action":
-                    ga = str(step.get("gui_action") or step.get("action") or "").strip().lower()
-                    if ga in _UNGROUNDED_GUI_ACTIONS:
-                        return {
-                            "ok": False,
-                            "error": "ungrounded_coordinate_click_forbidden",
-                            "goal_verified": False,
-                            "verification_scope": "dispatch_only",
-                            "hint": (
-                                f"ui_batch step {idx} gui_action={ga!r} is forbidden "
-                                "in TaskPlanner."
-                            ),
-                        }
-                    if ga == "type_text" and not seen_grounded_step:
-                        return {
-                            "ok": False,
-                            "error": "ungrounded_type_text_forbidden",
-                            "goal_verified": False,
-                            "verification_scope": "dispatch_only",
-                            "hint": (
-                                f"ui_batch step {idx} gui_action='type_text' has no grounded "
-                                "target ref. Use ui_act(ref='b#', action='set_value', value='...')."
-                            ),
-                        }
-                    if ga == "click":
-                        ref = str(step.get("ref") or "").strip()
-                        if not _GROUNDED_REF_RE.match(ref):
-                            return {
-                                "ok": False,
-                                "error": "ungrounded_coordinate_click_forbidden",
-                                "goal_verified": False,
-                                "verification_scope": "dispatch_only",
-                                "hint": (
-                                    f"ui_batch step {idx} gui_action='click' requires a grounded "
-                                    "ref (b#, e#, o#, or v#)."
-                                ),
-                            }
-                        seen_grounded_step = True
-                if op in {"act", "ui_act"}:
-                    ref = str(step.get("ref") or "").strip()
-                    if not _GROUNDED_REF_RE.match(ref):
-                        return {
-                            "ok": False,
-                            "error": "ungrounded_ref_forbidden",
-                            "goal_verified": False,
-                            "verification_scope": "dispatch_only",
-                            "hint": (
-                                f"ui_batch step {idx} ref {ref!r} must be a grounded ref "
-                                "(b#, e#, o#, or v#)."
-                            ),
-                        }
-                    seen_grounded_step = True
-
-    return None
 
 
 def _classify_tier(
@@ -1164,6 +1076,11 @@ class TaskPlanner:
         max_steps: int = DEFAULT_MAX_PLANNER_STEPS,
         max_mcp_tools: int = DEFAULT_MAX_MCP_TOOLS,
         max_consecutive_noops: int = DEFAULT_MAX_CONSECUTIVE_NOOPS,
+        policy_engine: RuntimePolicyEngine | None = None,
+        hook_pipeline: HookPipeline | None = None,
+        interaction_mode: InteractionMode = InteractionMode.EXECUTE,
+        permission_mode: RuntimePermissionMode = RuntimePermissionMode.AUTO_SAFE,
+        workspace_root: Path | None = None,
     ) -> None:
         self._registry = registry
         self._mcp_host = mcp_host
@@ -1176,14 +1093,34 @@ class TaskPlanner:
         self._default_max_steps = max(1, min(20, int(max_steps)))
         self._max_mcp_tools = max(1, min(DEFAULT_MAX_MCP_TOOLS, int(max_mcp_tools)))
         self._max_consecutive_noops = max(1, int(max_consecutive_noops))
+        self.policy_engine = policy_engine or RuntimePolicyEngine(
+            default_interaction_mode=interaction_mode,
+            default_permission_mode=permission_mode,
+        )
+        self.interaction_mode = interaction_mode
+        self.permission_mode = permission_mode
+        self.workspace_root = workspace_root
+        if hook_pipeline is not None:
+            self.hook_pipeline = hook_pipeline
+        else:
+            pipe = HookPipeline()
+            pipe.add("before_tool_call", ArgValidationHook())
+            pipe.add("before_tool_call", GroundingEnforcementHook(enforce_grounded_refs=True))
+            pipe.add("before_tool_call", RuntimePolicyApprovalHook(self.policy_engine))
+            pipe.add("after_tool_call", VerificationHonestyHook())
+            pipe.add("after_tool_call", EscalationHintHook())
+            pipe.add("on_compaction", SnapshotSupersedeHook())
+            pipe.add("on_run_complete", HonestOutcomeGateHook())
+            self.hook_pipeline = pipe
         self._active_tasks: dict[str, _RunningTask] = {}
-        self._sanitized_registry_cache_key: tuple[tuple[str, int], ...] | None = None
+        self._sanitized_registry_cache_key: tuple[bool, tuple[tuple[str, int], ...]] | None = None
         self._sanitized_registry_cache_refs: tuple[ToolDefinition, ...] = ()
         self._sanitized_registry_cache_tools: list[ToolDefinition] = []
 
     def _get_sanitized_registry_tools(self) -> list[ToolDefinition]:
         reg_defs = self._registry.list_definitions()
-        cache_key = tuple((d.name, id(d)) for d in reg_defs)
+        compact_schema = self._uses_compact_tool_routing()
+        cache_key = (compact_schema, tuple((d.name, id(d)) for d in reg_defs))
         if self._sanitized_registry_cache_key == cache_key:
             return self._sanitized_registry_cache_tools
         registry_by_name = {d.name: d for d in reg_defs}
@@ -1191,7 +1128,9 @@ class TaskPlanner:
         for allowed_name in _PLANNER_REGISTRY_ALLOWLIST:
             defn = registry_by_name.get(allowed_name)
             if defn is not None:
-                sanitized.append(_sanitize_tool_definition_for_planner(defn))
+                sanitized.append(
+                    _sanitize_tool_definition_for_planner(defn, compact_schema=compact_schema)
+                )
         self._sanitized_registry_cache_key = cache_key
         # Retain strong refs so Python GC cannot recycle id(d) into a false cache hit.
         self._sanitized_registry_cache_refs = tuple(reg_defs)
@@ -1209,6 +1148,18 @@ class TaskPlanner:
         if is_mcp and self._mcp_host is not None:
             info = self._mcp_host.get_tool(tool_name)
             return info is not None and info.risk_tier == "read_only"
+        try:
+            defn = self._registry.get(tool_name)
+            if defn.policy is not None:
+                if defn.policy.parallel_safe:
+                    return True
+                if defn.policy.dynamic_effect_fn is not None:
+                    return self.policy_engine.effective_effect(defn, arguments) == "read_only" and (
+                        tool_name == "manage_file"
+                    )
+                return False
+        except KeyError:
+            pass
         if tool_name in {"read_clipboard", "search_files", "inspect_git_workspace"}:
             return True
         if tool_name == "manage_file":
@@ -1558,6 +1509,17 @@ class TaskPlanner:
                         f"Could not verify completion: {last_noop_hint or final_summary}"
                     )
 
+                complete_ctx = await self.hook_pipeline.run_on_run_complete(
+                    HookContext(
+                        stage="on_run_complete",
+                        run_id=tid,
+                        user_text=goal_text,
+                        goal_verified=final_verified,
+                        summary=final_summary,
+                    )
+                )
+                final_summary = complete_ctx.summary or final_summary
+
                 res = TaskRunResult(
                     ok=final_verified,
                     task_id=tid,
@@ -1691,30 +1653,39 @@ class TaskPlanner:
 
                 running.steps_taken += 1
                 any_tool_called = True
-                call_args = _normalize_grounded_tool_args(call.name, dict(call.arguments or {}))
-                target_key = _target_fingerprint(call.name, call_args)
+                raw_call_args = dict(call.arguments or {})
                 is_mcp = self._mcp_host is not None and self._mcp_host.is_mcp_tool(call.name)
-
-                # Guard 0: Reject malformed tool-call JSON arguments before invoking handler
-                rejection: dict[str, Any] | None = None
-                soft_blocked_snapshot = False
-                if "_argument_parse_error" in call_args:
-                    rejection = {
-                        "ok": False,
-                        "error": "malformed_tool_call_arguments",
-                        "details": str(
-                            call_args.get("_argument_parse_error") or "Invalid JSON arguments"
-                        ),
-                        "goal_verified": False,
-                        "verification_scope": "dispatch_only",
-                        "hint": (
-                            f"Tool call '{call.name}' contained invalid JSON arguments. "
-                            "Retry with strictly valid JSON matching the tool's parameter schema."
-                        ),
-                    }
+                tool_def_for_hook: ToolDefinition | None = None
+                if is_mcp and self._mcp_host is not None:
+                    tool_def_for_hook = self._mcp_host.get_tool_definition(call.name)
                 else:
-                    # Guard 1: Strictly block ungrounded raw coordinate clicks
-                    rejection = _validate_grounded_tool_call(call.name, call_args)
+                    try:
+                        tool_def_for_hook = self._registry.get(call.name)
+                    except KeyError:
+                        tool_def_for_hook = None
+
+                # Delegate Guard 0 (malformed JSON), Guard 1 (grounding + @ref normalization),
+                # and RuntimePolicyEngine (plan mode, workspace containment, protected paths)
+                # to the shared HookPipeline.
+                pre_ctx = await self.hook_pipeline.run_before_tool_call(
+                    HookContext(
+                        stage="before_tool_call",
+                        run_id=tid,
+                        user_text=goal_text,
+                        tool_name=call.name,
+                        arguments=raw_call_args,
+                        tool_definition=tool_def_for_hook,
+                        interaction_mode=self.interaction_mode,
+                        permission_mode=self.permission_mode,
+                        workspace_root=self.workspace_root,
+                        is_mcp=is_mcp,
+                        compact_context=compact_context,
+                    )
+                )
+                call_args = pre_ctx.arguments
+                target_key = _target_fingerprint(call.name, call_args)
+                rejection: dict[str, Any] | None = pre_ctx.blocked_payload
+                soft_blocked_snapshot = False
                 if rejection is not None:
                     result_dict = rejection
                     is_error = True
@@ -2141,29 +2112,24 @@ class TaskPlanner:
                         or result_dict.get("hint")
                         or f"{call.name}({target_key}) produced no observed change"
                     )
-                    # Guide recovery: stale_ref -> ui_snapshot;
-                    # view_changed=False -> locate_visual_target
-                    is_stale_ref_err = bool(
-                        result_dict.get("stale_ref") is True
-                        or str(result_dict.get("status") or "").strip().lower()
-                        in {"stale_ref", "stale_bounds"}
+                    # Guide recovery via shared HookPipeline after_tool_call stage
+                    # (stale_ref -> ui_snapshot; view_changed=False -> locate_visual_target).
+                    post_ctx = await self.hook_pipeline.run_after_tool_call(
+                        HookContext(
+                            stage="after_tool_call",
+                            run_id=tid,
+                            user_text=goal_text,
+                            tool_name=call.name,
+                            arguments=call_args,
+                            tool_definition=tool_def_for_hook,
+                            is_mcp=is_mcp,
+                            raw_result=result_dict,
+                            is_error=is_error,
+                            compact_context=compact_context,
+                        )
                     )
-                    if is_stale_ref_err and "recovery_hint" not in result_dict:
-                        result_dict = dict(result_dict)
-                        result_dict["recovery_hint"] = (
-                            "UI ref is stale because the view or window changed. Call "
-                            "ui_snapshot() once to get fresh refs, then act on the fresh ref."
-                        )
-                    elif should_escalate_view_unchanged(call.name, call_args, result_dict):
-                        result_dict = dict(result_dict)
-                        result_dict["escalation_required"] = "locate_visual_target"
-                        if result_dict.get("name"):
-                            result_dict["suggested_target_description"] = str(result_dict["name"])
-                        result_dict["hint"] = (
-                            "Click returned view_changed=false. Do NOT repeat this click; "
-                            "escalate to locate_visual_target(target_description, action='click') "
-                            "or try another grounded target."
-                        )
+                    if post_ctx.result_mutated and isinstance(post_ctx.raw_result, dict):
+                        result_dict = post_ctx.raw_result
 
                     # Hard anti-loop break after >= max_consecutive_noops
                     # (skip once on Turn 3 soft-block so the model gets the blocked warning;
@@ -2259,47 +2225,17 @@ class TaskPlanner:
                     )
                 )
 
-                # Unified snapshot superseding (immediately after appending a successful
-                # ui_snapshot, before small-context history compaction can strip elements).
+                # Unified snapshot superseding via HookPipeline on_compaction stage
                 if call.name == "ui_snapshot" and not is_error and result_dict.get("ok") is True:
-                    if compact_context:
-                        superseded_content = (
-                            '{"ok":true,"superseded":true,"status":"superseded_snapshot"}'
+                    await self.hook_pipeline.run_on_compaction(
+                        HookContext(
+                            stage="on_compaction",
+                            run_id=tid,
+                            messages=messages,
+                            compact_context=compact_context,
+                            metadata={} if compact_context else {"min_snapshot_chars": 0},
                         )
-                        for idx in range(len(messages) - 1):
-                            prev_msg = messages[idx]
-                            if (
-                                prev_msg.role == "tool"
-                                and prev_msg.tool_name == "ui_snapshot"
-                                and not prev_msg.is_error
-                                and not prev_msg.artifact_expired
-                            ):
-                                try:
-                                    prev_parsed = json.loads(prev_msg.content or "")
-                                except Exception:
-                                    prev_parsed = None
-                                if isinstance(prev_parsed, dict) and (
-                                    prev_parsed.get("ok") is False or prev_parsed.get("is_error")
-                                ):
-                                    continue
-                                messages[idx] = prev_msg.model_copy(
-                                    update={
-                                        "content": superseded_content,
-                                        "artifact_expired": True,
-                                    }
-                                )
-                        compact_superseded_ui_artifacts(
-                            messages,
-                            keep_latest_snapshots=1,
-                            keep_latest_images=1,
-                        )
-                    else:
-                        compact_superseded_ui_artifacts(
-                            messages,
-                            keep_latest_snapshots=1,
-                            keep_latest_images=1,
-                            min_snapshot_chars=0,
-                        )
+                    )
 
                 if running.cancel_event.is_set():
                     return await self._finish_cancelled(running)
@@ -2363,10 +2299,27 @@ class TaskPlanner:
             )
 
         try:
+
+            def _confirm_with_policy(defn: ToolDefinition, args: dict[str, Any]) -> bool:
+                decision = self.policy_engine.evaluate(
+                    defn,
+                    args,
+                    interaction_mode=self.interaction_mode,
+                    permission_mode=self.permission_mode,
+                    workspace_root=self.workspace_root,
+                )
+                if not decision.allowed:
+                    return False
+                if not decision.requires_approval:
+                    return True
+                # In TaskPlanner, non-destructive approval mirrors legacy behavior when
+                # permission_mode is auto_safe or full_access; otherwise fail closed.
+                return False
+
             raw = await self._registry.execute(
                 tool_name,
                 arguments,
-                confirm=lambda defn, _args: defn.risk_level.value != "destructive",
+                confirm=_confirm_with_policy,
             )
             cleaned = _sanitize_result_for_planner(raw)
             is_err = cleaned.get("ok") is False
