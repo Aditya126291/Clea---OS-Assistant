@@ -168,6 +168,12 @@ def test_all_required_event_types_exist_and_roundtrip() -> None:
         "ui.navigate",
         "memory.updated",
         "task.progress",
+        "harness.run_updated",
+        "harness.item_delta",
+        "harness.item_updated",
+        "harness.command_output",
+        "harness.approval_requested",
+        "harness.approval_resolved",
     }
     assert set(EVENT_NAMES) == required
 
@@ -288,6 +294,17 @@ def test_every_method_has_a_result_model() -> None:
             ("task.steer", {"task_id": "t1", "instruction": "Use Calculator"}),
             ("task.cancel", {"task_id": "t1"}),
             ("mcp.list_servers", {}),
+            ("harness.shell_snapshot", {}),
+            ("harness.run_snapshot", {"run_id": "r1"}),
+            ("harness.run_history_page", {"run_id": "r1", "before_seq": 10}),
+            ("harness.run_create", {"goal": "Run tests"}),
+            ("harness.run_steer", {"run_id": "r1", "instruction": "Focus on unit tests"}),
+            ("harness.run_cancel", {"run_id": "r1"}),
+            ("harness.run_set_mode", {"run_id": "r1", "interaction_mode": "execute"}),
+            (
+                "harness.run_approve",
+                {"run_id": "r1", "approval_id": "a1", "decision": "allow"},
+            ),
         ]
     }
     assert methods == set(METHOD_RESULTS)
