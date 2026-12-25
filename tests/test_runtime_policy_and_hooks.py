@@ -697,3 +697,276 @@ async def test_agent_loop_local_first_dispatch_and_escalation(
     )
     assert planner.goals == []
     assert len(provider.calls) == calls_before + 1
+
+
+# ---------------------------------------------------------------------------
+# 6. Security & lifecycle regression tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_sanitized_audit_hook_redacts_sensitive_tool_arguments(tmp_path: Path) -> None:
+    from clea.core.hooks import SanitizedAuditHook
+
+    log_path = tmp_path / "audit.jsonl"
+    hook = SanitizedAuditHook(AuditLogger(log_path=log_path))
+    await hook_invoke(
+        hook,
+        HookContext(
+            stage="after_tool_call",
+            run_id="r_sec",
+            tool_name="ui_act",
+            arguments={"ref": "b1", "action": "set_value", "value": "top-secret-password-123"},
+        ),
+    )
+    await hook_invoke(
+        hook,
+        HookContext(
+            stage="after_tool_call",
+            run_id="r_sec",
+            tool_name="gui_action",
+            arguments={"action": "type_text", "text": "hunter2-secret-input"},
+        ),
+    )
+    content = log_path.read_text(encoding="utf-8")
+    assert "top-secret-password-123" not in content
+    assert "hunter2-secret-input" not in content
+    assert "[REDACTED]" in content
+
+
+async def hook_invoke(hook: Any, ctx: HookContext) -> None:
+    import inspect
+
+    res = hook(ctx)
+    if inspect.isawaitable(res):
+        await res
+
+
+def test_policy_blocks_file_uri_bypass_and_honest_outcome_variants(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data_dir = tmp_path / "clea_data"
+    workspace = tmp_path / "workspace"
+    outside = tmp_path / "outside"
+    data_dir.mkdir()
+    workspace.mkdir()
+    outside.mkdir()
+    monkeypatch.setenv("CLEA_DATA_DIR", str(data_dir))
+
+    engine = RuntimePolicyEngine()
+    ws_tool = ToolDefinition(
+        name="manage_file",
+        description="Manage file",
+        risk_level=RiskLevel.REVERSIBLE,
+        policy=ToolPolicyMetadata(
+            category="file", effect="workspace_write", dynamic_effect_fn="manage_file"
+        ),
+    )
+    url_tool = ToolDefinition(
+        name="open_url",
+        description="Open URL",
+        risk_level=RiskLevel.REVERSIBLE,
+        policy=ToolPolicyMetadata(category="browser", effect="os_mutate"),
+    )
+
+    env_uri = (workspace / ".env").resolve().as_uri()
+    data_uri = (data_dir / "memory.db").resolve().as_uri()
+    outside_uri = (outside / "notes.txt").resolve().as_uri()
+
+    # Protected paths via file:// URI MUST be hard-blocked even in full_access
+    d_env = engine.evaluate(
+        ws_tool,
+        {"action": "move", "source": env_uri},
+        permission_mode=RuntimePermissionMode.FULL_ACCESS,
+        workspace_root=workspace,
+    )
+    assert d_env.allowed is False
+    assert d_env.hard_blocked is True
+
+    d_data = engine.evaluate(
+        url_tool,
+        {"url": data_uri},
+        permission_mode=RuntimePermissionMode.FULL_ACCESS,
+        workspace_root=workspace,
+    )
+    assert d_data.allowed is False
+    assert d_data.hard_blocked is True
+
+    # Outside-workspace file:// URI MUST NOT auto-approve in auto_workspace_edits
+    d_out = engine.evaluate(
+        ws_tool,
+        {"action": "move", "source": outside_uri},
+        permission_mode=RuntimePermissionMode.AUTO_WORKSPACE_EDITS,
+        workspace_root=workspace,
+    )
+    assert d_out.requires_approval is True
+    assert d_out.inside_workspace is False
+
+    # HonestOutcomeGateHook catches unverified phrasing variants cleanly
+    gate = HonestOutcomeGateHook()
+    for claim in (
+        "Done — opened Settings.",
+        "Completed opening YouTube.",
+        "All set, it worked.",
+        "Successfully clicked the button.",
+    ):
+        ctx = HookContext(stage="on_run_complete", goal_verified=False, summary=claim)
+        gate(ctx)
+        assert "Could not verify" in ctx.summary
+
+    for honest in (
+        "Could not verify the click.",
+        "Completed 0 of 2 steps.",
+    ):
+        ctx = HookContext(stage="on_run_complete", goal_verified=False, summary=honest)
+        gate(ctx)
+        assert ctx.summary == honest
+
+    # Nested aborted_at_step / verification interrupt detection
+    int_hook = InterruptStopHook()
+    nested_ctx = HookContext(
+        stage="after_tool_call",
+        tool_name="ui_batch",
+        raw_result={"ok": False, "aborted_at_step": {"user_interrupted": True}},
+    )
+    int_hook(nested_ctx)
+    assert nested_ctx.abort is True
+    assert nested_ctx.abort_reason == "user_interrupted"
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_enforces_cloud_budget_on_non_operator_chat_turn(
+    tmp_path: Path,
+) -> None:
+    memory = MemoryStore(base_dir=tmp_path / "mem")
+    registry = ToolRegistry(audit_logger=AuditLogger(log_path=tmp_path / "audit.jsonl"))
+    provider = _StubProvider(reply="Should not be called.", input_tokens=500)
+    tracker = CloudBudgetTracker(max_input_tokens_per_run=50, daily_token_budget=100)
+    agent = AgentLoop(
+        provider=provider,
+        registry=registry,
+        memory=memory,
+        router=ModelRouter(routing_mode="local_first", budget_tracker=tracker),
+    )
+
+    reply = await agent.run_turn(
+        session=Session(id="sess_cap"),
+        user_text="Explain how Python decorators work",
+    )
+    assert "cap exceeded" in reply.lower() or "budget exceeded" in reply.lower()
+    assert provider.calls == []
+
+
+@pytest.mark.asyncio
+async def test_task_planner_runs_after_tool_call_on_non_noop_and_aborts_on_interrupt(
+    tmp_path: Path,
+) -> None:
+    from clea.core.task_planner import TaskPlanner
+    from clea.providers.base import ToolCall
+
+    class _SequenceProvider(LLMProvider):
+        provider_name = "openai_compat"
+
+        def __init__(self, turns: list[list[StreamChunk]]) -> None:
+            self._turns = turns
+            self._idx = 0
+
+        @property
+        def model_name(self) -> str:
+            return "qwen3.5:4b"
+
+        async def stream_turn(
+            self,
+            *,
+            messages: list[Message],
+            tools: list[ToolDefinition],
+            system_prompt: str,
+            response_format: dict[str, Any] | None = None,
+        ) -> AsyncIterator[StreamChunk]:
+            chunks = self._turns[self._idx] if self._idx < len(self._turns) else []
+            self._idx += 1
+            for ch in chunks:
+                yield ch
+
+    registry = ToolRegistry(audit_logger=AuditLogger(log_path=tmp_path / "audit.jsonl"))
+    registry.register(
+        name="open_url",
+        description="Open URL",
+        input_schema={
+            "type": "object",
+            "properties": {"url": {"type": "string"}},
+            "required": ["url"],
+        },
+        risk_level=RiskLevel.REVERSIBLE,
+        policy=ToolPolicyMetadata(category="browser", capability_group="core", effect="os_mutate"),
+        handler=lambda url: {"ok": True, "url": url, "goal_verified": True},
+    )
+    seen_tools: list[str] = []
+    pipe = HookPipeline()
+    pipe.add("after_tool_call", lambda ctx: seen_tools.append(ctx.tool_name))
+    pipe.add("after_tool_call", InterruptStopHook())
+
+    planner = TaskPlanner(
+        registry=registry,
+        provider=_SequenceProvider(
+            [
+                [
+                    StreamChunk(
+                        type="tool_call",
+                        tool_call=ToolCall(
+                            id="c1",
+                            name="open_url",
+                            arguments={"url": "https://example.com"},
+                        ),
+                    ),
+                    StreamChunk(type="done"),
+                ],
+                [
+                    StreamChunk(type="text_delta", text="Opened example.com."),
+                    StreamChunk(type="done"),
+                ],
+            ]
+        ),
+        hook_pipeline=pipe,
+    )
+    res = await planner.run_task("Open https://example.com")
+    assert res.ok is True
+    assert seen_tools == ["open_url"]
+
+    # InterruptStopHook halts immediately on user_interrupted without issuing a second LLM hop
+    int_registry = ToolRegistry(audit_logger=AuditLogger(log_path=tmp_path / "audit_int.jsonl"))
+    int_registry.register(
+        name="open_url",
+        description="Open URL",
+        input_schema={
+            "type": "object",
+            "properties": {"url": {"type": "string"}},
+            "required": ["url"],
+        },
+        risk_level=RiskLevel.REVERSIBLE,
+        policy=ToolPolicyMetadata(category="browser", capability_group="core", effect="os_mutate"),
+        handler=lambda url: {"ok": True, "user_interrupted": True},
+    )
+    int_planner = TaskPlanner(
+        registry=int_registry,
+        provider=_SequenceProvider(
+            [
+                [
+                    StreamChunk(
+                        type="tool_call",
+                        tool_call=ToolCall(
+                            id="c1",
+                            name="open_url",
+                            arguments={"url": "https://example.com"},
+                        ),
+                    ),
+                    StreamChunk(type="done"),
+                ],
+            ]
+        ),
+    )
+    res_int = await int_planner.run_task("Open https://example.com")
+    assert res_int.ok is False
+    assert res_int.goal_verified is False
+    assert res_int.abort_reason == "user_interrupted"

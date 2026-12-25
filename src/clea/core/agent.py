@@ -1548,6 +1548,16 @@ class AgentLoop:
                     plan_res.abort_reason not in _LOCAL_PLANNER_ESCALATION_ABORTS
                 ):
                     honest_reply = plan_res.summary or "Could not verify task completion."
+                    complete_ctx = await self.hook_pipeline.run_on_run_complete(
+                        HookContext(
+                            stage="on_run_complete",
+                            run_id=session.id,
+                            user_text=user_text,
+                            goal_verified=False,
+                            summary=honest_reply,
+                        )
+                    )
+                    honest_reply = complete_ctx.summary or honest_reply
                     if on_text_delta is not None:
                         await on_text_delta(honest_reply)
                     session.messages.append(Message(role="assistant", content=honest_reply))
@@ -1618,6 +1628,31 @@ class AgentLoop:
 
                 call_history_messages = len(session.messages)
                 call_history_tokens_est = _estimate_history_tokens(session.messages)
+
+                # Enforce per-run and daily cloud token budget caps before every Gemini hop,
+                # including non-operator chat turns in local_first mode and multi-round tool loops.
+                if getattr(self.provider, "provider_name", "") == "gemini":
+                    est_cloud_in = (
+                        system_prompt_tokens_est + tools_schema_tokens_est + call_history_tokens_est
+                    )
+                    budget_ok, budget_warn, budget_block_reason = self.router.budget.check(
+                        session.id,
+                        estimated_input_tokens=est_cloud_in,
+                    )
+                    if budget_warn and budget_ok:
+                        logger.warning(
+                            "cloud_budget_warning session=%s round=%d est_input_tokens=%d",
+                            session.id,
+                            round_idx + 1,
+                            est_cloud_in,
+                        )
+                    if not budget_ok:
+                        blocked_reply = budget_block_reason or "Cloud token budget exceeded."
+                        if on_text_delta is not None:
+                            await on_text_delta(blocked_reply)
+                        session.messages.append(Message(role="assistant", content=blocked_reply))
+                        status = "routing_blocked"
+                        return blocked_reply
 
                 try:
                     async for chunk in self.provider.stream_turn(

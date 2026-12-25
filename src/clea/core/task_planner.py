@@ -38,6 +38,7 @@ from clea.core.hooks import (
     HonestOutcomeGateHook,
     HookContext,
     HookPipeline,
+    InterruptStopHook,
     RuntimePolicyApprovalHook,
     SnapshotSupersedeHook,
     VerificationHonestyHook,
@@ -416,8 +417,6 @@ def _sanitize_tool_definition_for_planner(
                 action_prop["enum"] = [
                     a for a in action_prop["enum"] if str(a).lower() not in excluded
                 ]
-                if compact_schema:
-                    action_prop["description"] = "Input, scroll, wait, or history action."
             drop_keys = [
                 "x",
                 "y",
@@ -1109,6 +1108,7 @@ class TaskPlanner:
             pipe.add("before_tool_call", RuntimePolicyApprovalHook(self.policy_engine))
             pipe.add("after_tool_call", VerificationHonestyHook())
             pipe.add("after_tool_call", EscalationHintHook())
+            pipe.add("after_tool_call", InterruptStopHook())
             pipe.add("on_compaction", SnapshotSupersedeHook())
             pipe.add("on_run_complete", HonestOutcomeGateHook())
             self.hook_pipeline = pipe
@@ -2083,6 +2083,53 @@ class TaskPlanner:
                     pending_ui_action = None
                     consecutive_unchanged_cycles = 0
 
+                # Run shared HookPipeline after_tool_call stage on EVERY executed tool call
+                # (verification honesty, stale_ref/visual escalation hints, interrupt stop,
+                # audit/trajectory hooks).
+                post_ctx = await self.hook_pipeline.run_after_tool_call(
+                    HookContext(
+                        stage="after_tool_call",
+                        run_id=tid,
+                        user_text=goal_text,
+                        tool_name=call.name,
+                        arguments=call_args,
+                        tool_definition=tool_def_for_hook,
+                        is_mcp=is_mcp,
+                        raw_result=result_dict,
+                        is_error=is_error,
+                        compact_context=compact_context,
+                    )
+                )
+                if post_ctx.result_mutated and isinstance(post_ctx.raw_result, dict):
+                    result_dict = post_ctx.raw_result
+                if post_ctx.abort:
+                    abort_reason = post_ctx.abort_reason or "user_interrupted"
+                    abort_summary = f"Stopped immediately due to {abort_reason} during {call.name}."
+                    res = TaskRunResult(
+                        ok=False,
+                        task_id=tid,
+                        status="failed",
+                        goal_verified=False,
+                        verification_scope=last_verification_scope,
+                        summary=abort_summary,
+                        steps_taken=running.steps_taken,
+                        used_tiers=list(running.used_tiers),
+                        abort_reason=abort_reason,
+                    )
+                    await self._emit_progress(
+                        TaskProgressData(
+                            task_id=tid,
+                            status="failed",
+                            step=running.steps_taken,
+                            max_steps=step_budget,
+                            tier=tier,
+                            tool=call.name,
+                            summary=abort_summary,
+                            goal_verified=False,
+                        )
+                    )
+                    return res
+
                 if step_is_noop:
                     consecutive_noops += 1
                     if not unchanged_cycle_noop and not unchanged_cycle_abort:
@@ -2112,24 +2159,6 @@ class TaskPlanner:
                         or result_dict.get("hint")
                         or f"{call.name}({target_key}) produced no observed change"
                     )
-                    # Guide recovery via shared HookPipeline after_tool_call stage
-                    # (stale_ref -> ui_snapshot; view_changed=False -> locate_visual_target).
-                    post_ctx = await self.hook_pipeline.run_after_tool_call(
-                        HookContext(
-                            stage="after_tool_call",
-                            run_id=tid,
-                            user_text=goal_text,
-                            tool_name=call.name,
-                            arguments=call_args,
-                            tool_definition=tool_def_for_hook,
-                            is_mcp=is_mcp,
-                            raw_result=result_dict,
-                            is_error=is_error,
-                            compact_context=compact_context,
-                        )
-                    )
-                    if post_ctx.result_mutated and isinstance(post_ctx.raw_result, dict):
-                        result_dict = post_ctx.raw_result
 
                     # Hard anti-loop break after >= max_consecutive_noops
                     # (skip once on Turn 3 soft-block so the model gets the blocked warning;

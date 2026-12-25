@@ -12,6 +12,8 @@ Provides a single source of truth for:
 from __future__ import annotations
 
 import os
+import urllib.parse
+import urllib.request
 from collections.abc import Callable
 from enum import StrEnum
 from pathlib import Path
@@ -250,6 +252,22 @@ def is_protected_path(path: str | Path, *, workspace_root: Path | None = None) -
     return False
 
 
+def _parse_file_uri_path(raw: str) -> str | None:
+    """Extract a local filesystem path from a ``file://`` URI, or return ``None``."""
+    stripped = raw.strip()
+    if not stripped.lower().startswith("file://"):
+        return None
+    parsed = urllib.parse.urlparse(stripped)
+    if parsed.scheme.lower() != "file":
+        return None
+    raw_path = urllib.parse.unquote(parsed.path or "")
+    if parsed.netloc and parsed.netloc.lower() != "localhost":
+        raw_path = f"//{parsed.netloc}{raw_path}"
+    if not raw_path:
+        return None
+    return urllib.request.url2pathname(raw_path)
+
+
 def extract_target_paths(tool_name: str, arguments: dict[str, Any] | None) -> list[str]:
     """Extract filesystem path arguments relevant for workspace and safety checks."""
     args = arguments or {}
@@ -259,14 +277,24 @@ def extract_target_paths(tool_name: str, arguments: dict[str, Any] | None) -> li
     for key in _PATH_ARGUMENT_KEYS:
         val = args.get(key)
         if isinstance(val, str) and val.strip():
-            # Skip HTTP/HTTPS/custom URLs passed to open_path_or_url or open_url.
             stripped = val.strip()
+            file_uri_path = _parse_file_uri_path(stripped)
+            if file_uri_path is not None:
+                paths.append(file_uri_path)
+                continue
+            # Skip non-file HTTP/HTTPS/custom URLs passed to path keys.
             if "://" in stripped or stripped.lower().startswith("www."):
                 continue
             # Skip symbolic directory selector values used by search_files / save_clipboard_to_file.
             if key == "directory" and stripped.lower() in {"user_dirs", "desktop", "documents"}:
                 continue
             paths.append(stripped)
+
+    url_val = args.get("url")
+    if isinstance(url_val, str) and url_val.strip():
+        file_uri_path = _parse_file_uri_path(url_val)
+        if file_uri_path is not None:
+            paths.append(file_uri_path)
 
     if norm == "save_clipboard_to_file":
         filename = args.get("filename")
@@ -283,7 +311,10 @@ def extract_target_paths(tool_name: str, arguments: dict[str, Any] | None) -> li
         target = args.get("target")
         if isinstance(target, str) and target.strip():
             t = target.strip()
-            if "://" not in t and not t.lower().startswith("www."):
+            file_uri_path = _parse_file_uri_path(t)
+            if file_uri_path is not None:
+                paths.append(file_uri_path)
+            elif "://" not in t and not t.lower().startswith("www."):
                 paths.append(t)
 
     return paths

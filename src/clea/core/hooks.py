@@ -359,6 +359,34 @@ def supersede_prior_snapshots(
         )
 
 
+def _extract_nested_interrupt(
+    raw_result: dict[str, Any],
+) -> tuple[bool, str, str]:
+    """Check top-level and nested ``aborted_at_step`` / ``verification`` dicts."""
+    status = str(raw_result.get("status") or "").strip().lower()
+    reason = str(raw_result.get("reason") or raw_result.get("abort_reason") or "").strip().lower()
+    user_interrupted = bool(raw_result.get("user_interrupted") is True)
+    focus_lost = raw_result.get("focus_lost") is True
+
+    for nested_key in ("aborted_at_step", "verification"):
+        nested = raw_result.get(nested_key)
+        if not isinstance(nested, dict):
+            continue
+        if nested.get("user_interrupted") is True:
+            user_interrupted = True
+        if nested.get("focus_lost") is True:
+            focus_lost = True
+        if not reason:
+            n_reason = str(nested.get("reason") or nested.get("abort_reason") or "").strip().lower()
+            if n_reason in _INTERRUPT_REASONS:
+                reason = n_reason
+        if not status:
+            n_status = str(nested.get("status") or "").strip().lower()
+            if n_status in _INTERRUPT_STATUSES:
+                status = n_status
+    return user_interrupted, status, reason if not focus_lost else (reason or "focus_lost")
+
+
 def detect_interrupt_or_focus_lost(
     tool_name: str,
     raw_result: Any,
@@ -366,9 +394,7 @@ def detect_interrupt_or_focus_lost(
     """Return structured interrupt details if *raw_result* reports user interrupt / focus loss."""
     if not isinstance(raw_result, dict):
         return None
-    status = str(raw_result.get("status") or "").strip().lower()
-    reason = str(raw_result.get("reason") or raw_result.get("abort_reason") or "").strip().lower()
-    user_interrupted = bool(raw_result.get("user_interrupted") is True)
+    user_interrupted, status, reason = _extract_nested_interrupt(raw_result)
     focus_lost = (
         status in _INTERRUPT_STATUSES
         or reason in _INTERRUPT_REASONS
@@ -783,6 +809,8 @@ class SanitizedAuditHook:
     def __call__(self, ctx: HookContext) -> None:
         if self._audit is None:
             return
+        from clea.tools.registry import _sanitize_audit_arguments
+
         self._audit.record_event(
             action="hook_tool_call",
             details={
@@ -790,7 +818,7 @@ class SanitizedAuditHook:
                 "tool": ctx.tool_name,
                 "is_error": ctx.is_error,
                 "goal_verified": ctx.goal_verified,
-                "arguments": ctx.arguments,
+                "arguments": _sanitize_audit_arguments(ctx.tool_name, ctx.arguments),
             },
         )
 
@@ -842,16 +870,20 @@ class SmallContextFoldHook:
         self._fold_fn(ctx.messages)
 
 
+_UNVERIFIED_CLAIM_PREFIX_RE = re.compile(
+    r"^\s*(?:done\b|completed\b(?!\s+0\b)|all\s+set\b|succeeded\b|successfully\b)",
+    re.IGNORECASE,
+)
+
+
 class HonestOutcomeGateHook:
     """on_run_complete: prevents claiming success when ``goal_verified`` is False."""
 
     name = "HonestOutcomeGateHook"
 
     def __call__(self, ctx: HookContext) -> None:
-        if ctx.goal_verified is False:
-            low = (ctx.summary or "").strip().lower()
-            if low.startswith(("done!", "done.", "completed!", "all set!", "succeeded")):
-                ctx.summary = "Could not verify completion of the requested action."
+        if ctx.goal_verified is False and _UNVERIFIED_CLAIM_PREFIX_RE.search(ctx.summary or ""):
+            ctx.summary = "Could not verify completion of the requested action."
 
 
 class CheckpointCaptureHook:
