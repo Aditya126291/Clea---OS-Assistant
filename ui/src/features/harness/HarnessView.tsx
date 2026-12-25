@@ -34,9 +34,20 @@ interface RightPanelResizeHandleProps {
 
 export function RightPanelResizeHandle({ width, onResize }: RightPanelResizeHandleProps) {
   const dragStartRef = useRef<{ startX: number; startWidth: number } | null>(null);
+  const cleanupDragRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      cleanupDragRef.current?.();
+      cleanupDragRef.current = null;
+      dragStartRef.current = null;
+    };
+  }, []);
 
   const handlePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
     e.preventDefault();
+    cleanupDragRef.current?.();
     dragStartRef.current = { startX: e.clientX, startWidth: width };
     const onMove = (moveEv: PointerEvent) => {
       if (!dragStartRef.current) return;
@@ -47,13 +58,19 @@ export function RightPanelResizeHandle({ width, onResize }: RightPanelResizeHand
       );
       onResize(clamped);
     };
-    const onUp = () => {
+    const cleanup = () => {
       dragStartRef.current = null;
       window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointerup", cleanup);
+      window.removeEventListener("pointercancel", cleanup);
+      window.removeEventListener("blur", cleanup);
+      cleanupDragRef.current = null;
     };
+    cleanupDragRef.current = cleanup;
     window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointerup", cleanup);
+    window.addEventListener("pointercancel", cleanup);
+    window.addEventListener("blur", cleanup);
   };
 
   const handleKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
@@ -63,6 +80,12 @@ export function RightPanelResizeHandle({ width, onResize }: RightPanelResizeHand
     } else if (e.key === "ArrowRight") {
       e.preventDefault();
       onResize(Math.max(MIN_INSPECTOR_WIDTH, width - 24));
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      onResize(MIN_INSPECTOR_WIDTH);
+    } else if (e.key === "End") {
+      e.preventDefault();
+      onResize(MAX_INSPECTOR_WIDTH);
     }
   };
 
@@ -76,7 +99,9 @@ export function RightPanelResizeHandle({ width, onResize }: RightPanelResizeHand
       aria-valuemax={MAX_INSPECTOR_WIDTH}
       aria-valuenow={width}
       data-testid="right-panel-resize-handle"
+      title="Drag or use arrow keys to resize inspector (double-click to reset)"
       onPointerDown={handlePointerDown}
+      onDoubleClick={() => onResize(DEFAULT_INSPECTOR_WIDTH)}
       onKeyDown={handleKeyDown}
       className="group relative w-1.5 shrink-0 cursor-col-resize bg-transparent transition-colors hover:bg-[var(--ring)]/30 focus-visible:bg-[var(--ring)]/50"
     >

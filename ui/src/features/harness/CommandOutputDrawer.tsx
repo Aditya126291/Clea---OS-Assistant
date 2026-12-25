@@ -3,7 +3,11 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
-import { useHarnessActiveRunId, useHarnessStore } from "@/protocol/harnessStore";
+import {
+  useHarnessActiveRunId,
+  useHarnessRunItemIds,
+  useHarnessStore,
+} from "@/protocol/harnessStore";
 
 export interface CommandOutputDrawerProps {
   open: boolean;
@@ -13,7 +17,11 @@ export interface CommandOutputDrawerProps {
 
 export function CommandOutputDrawer({ open, onToggle, focusedItemId }: CommandOutputDrawerProps) {
   const activeRunId = useHarnessActiveRunId();
+  const activeRunItemIds = useHarnessRunItemIds(activeRunId);
   const commandChunksByItem = useHarnessStore((s) => s.commandChunksByItem);
+  const focusedTimelineItem = useHarnessStore((s) =>
+    focusedItemId ? s.itemsById[focusedItemId] : undefined,
+  );
   const clearCommandOutput = useHarnessStore((s) => s.clearCommandOutput);
   const outputEndRef = useRef<HTMLDivElement>(null);
   const [manualSelection, setManualSelection] = useState<{
@@ -27,6 +35,10 @@ export function CommandOutputDrawer({ open, onToggle, focusedItemId }: CommandOu
     return Object.values(commandChunksByItem).filter((buf) => buf.runId === activeRunId);
   }, [activeRunId, commandChunksByItem]);
 
+  const focusedBelongsToActiveRun = Boolean(
+    focusedItemId && activeRunId && activeRunItemIds.includes(focusedItemId),
+  );
+
   const activeBuffer = useMemo(() => {
     if (
       manualSelection &&
@@ -39,8 +51,36 @@ export function CommandOutputDrawer({ open, onToggle, focusedItemId }: CommandOu
     if (focusedItemId && commandChunksByItem[focusedItemId]?.runId === activeRunId) {
       return commandChunksByItem[focusedItemId];
     }
+    // If user explicitly focused a completed command item that has a persisted tail, do not show an unrelated buffer.
+    if (focusedBelongsToActiveRun && focusedTimelineItem?.kind === "command") {
+      return undefined;
+    }
     return runBuffers.length > 0 ? runBuffers[runBuffers.length - 1] : undefined;
-  }, [manualSelection, focusedItemId, commandChunksByItem, activeRunId, runBuffers]);
+  }, [
+    manualSelection,
+    focusedItemId,
+    commandChunksByItem,
+    activeRunId,
+    focusedBelongsToActiveRun,
+    focusedTimelineItem?.kind,
+    runBuffers,
+  ]);
+
+  const persistedTail =
+    !activeBuffer &&
+    focusedBelongsToActiveRun &&
+    focusedTimelineItem?.kind === "command" &&
+    focusedTimelineItem.text
+      ? {
+          itemId: focusedTimelineItem.item_id,
+          text: focusedTimelineItem.text,
+          truncated: Boolean(
+            focusedTimelineItem.result &&
+            typeof focusedTimelineItem.result === "object" &&
+            (focusedTimelineItem.result as Record<string, unknown>).truncated,
+          ),
+        }
+      : null;
 
   const chunkCount = activeBuffer?.chunks.length ?? 0;
 
@@ -70,9 +110,9 @@ export function CommandOutputDrawer({ open, onToggle, focusedItemId }: CommandOu
           )}
           <Terminal className="h-3.5 w-3.5" aria-hidden="true" />
           <span>Command Output</span>
-          {activeBuffer && (
+          {(activeBuffer || persistedTail) && (
             <Badge variant="neutral" className="px-1.5 py-0 text-[10px] font-mono">
-              {activeBuffer.itemId}
+              {activeBuffer?.itemId ?? persistedTail?.itemId}
             </Badge>
           )}
           {chunkCount > 0 && (
@@ -80,7 +120,12 @@ export function CommandOutputDrawer({ open, onToggle, focusedItemId }: CommandOu
               {chunkCount} chunks
             </Badge>
           )}
-          {activeBuffer?.truncated && (
+          {persistedTail && (
+            <Badge variant="neutral" className="px-1.5 py-0 text-[10px]">
+              persisted tail
+            </Badge>
+          )}
+          {(activeBuffer?.truncated || persistedTail?.truncated) && (
             <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
               ring buffer trimmed
             </Badge>
@@ -142,9 +187,16 @@ export function CommandOutputDrawer({ open, onToggle, focusedItemId }: CommandOu
           className="h-44 overflow-y-auto border-t border-[var(--border)] bg-[var(--bg)] px-3 py-2 font-mono text-[11px] leading-relaxed"
         >
           {!activeBuffer || activeBuffer.chunks.length === 0 ? (
-            <div className="flex h-full items-center justify-center text-[var(--text-subtle)]">
-              No live command output for this run.
-            </div>
+            persistedTail ? (
+              <pre className="m-0 whitespace-pre-wrap break-words text-[var(--text)]">
+                {persistedTail.text}
+                <div ref={outputEndRef} />
+              </pre>
+            ) : (
+              <div className="flex h-full items-center justify-center text-[var(--text-subtle)]">
+                No live command output for this run.
+              </div>
+            )
           ) : (
             <pre className="m-0 whitespace-pre-wrap break-words">
               {activeBuffer.chunks.map((entry, idx) => (

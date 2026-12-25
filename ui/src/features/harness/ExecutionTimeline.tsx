@@ -42,28 +42,42 @@ export function ExecutionTimeline({
   const loadOlderHistory = useHarnessStore((s) => s.loadOlderHistory);
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
-  const prevScrollHeightRef = useRef<number | null>(null);
+  const prevScrollAnchorRef = useRef<{ runId: string; scrollHeight: number } | null>(null);
+  const wasLoadingHistoryRef = useRef(false);
 
   const handleLoadOlder = useCallback(() => {
     if (!activeRunId) return;
     const container = scrollContainerRef.current;
     if (container) {
-      prevScrollHeightRef.current = container.scrollHeight;
+      prevScrollAnchorRef.current = {
+        runId: activeRunId,
+        scrollHeight: container.scrollHeight,
+      };
     }
     void loadOlderHistory(activeRunId);
   }, [activeRunId, loadOlderHistory]);
 
   useLayoutEffect(() => {
     const container = scrollContainerRef.current;
-    const prevHeight = prevScrollHeightRef.current;
-    if (container && prevHeight !== null && historyStatus === "idle") {
-      const delta = container.scrollHeight - prevHeight;
+    const anchor = prevScrollAnchorRef.current;
+    if (historyStatus === "loading") {
+      wasLoadingHistoryRef.current = true;
+      return;
+    }
+    if (historyStatus === "error" || (anchor && anchor.runId !== activeRunId)) {
+      prevScrollAnchorRef.current = null;
+      wasLoadingHistoryRef.current = false;
+      return;
+    }
+    if (container && anchor && wasLoadingHistoryRef.current && historyStatus === "idle") {
+      const delta = container.scrollHeight - anchor.scrollHeight;
       if (delta > 0) {
         container.scrollTop += delta;
       }
-      prevScrollHeightRef.current = null;
+      prevScrollAnchorRef.current = null;
+      wasLoadingHistoryRef.current = false;
     }
-  }, [itemIds.length, historyStatus]);
+  }, [activeRunId, itemIds.length, historyStatus]);
 
   const handleScroll = useCallback(() => {
     if (!activeRunId || !hasOlder || historyStatus !== "idle") return;

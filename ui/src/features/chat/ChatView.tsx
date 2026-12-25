@@ -363,10 +363,12 @@ export function ChatView() {
       .find((m) => m.role === "user")
       ?.content?.trim();
     const goal = trimmedDraft || lastUserMessage || "";
-    useHarnessStore.getState().startNewRunDraft({
-      goal,
-      sourceChatSessionId: sessionId,
-    });
+    if (goal) {
+      useHarnessStore.getState().startNewRunDraft({
+        goal,
+        sourceChatSessionId: sessionId,
+      });
+    }
     setActiveView("harness");
   };
 

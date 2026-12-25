@@ -541,4 +541,192 @@ describe("useHarnessStore", () => {
     expect(useHarnessStore.getState().pendingApprovalsByRun["run-race"]).toHaveLength(0);
     expect(useHarnessStore.getState().runsById["run-race"]?.title).toBe("Inspect workspace");
   });
+
+  it("preserves live approvals, newer run status, streaming delta items, and same-run selectedItemId during openRun; keeps first_seq order in loadOlderHistory", async () => {
+    const sock = new DeferredSocket();
+    useCleaStore.getState().connect({
+      resolveConnection: async () => ({
+        ok: true,
+        info: { token: "tok", wsUrl: "ws://127.0.0.1:8765" },
+      }),
+      createWebSocket: () => sock,
+    });
+    await flushMicrotasks();
+    sock.open();
+    await flushMicrotasks();
+    sock.sent.length = 0;
+
+    // Seed active run with selectedItemId before a reconnect-triggered openRun
+    useHarnessStore.setState({
+      activeRunId: "run-sync",
+      selectedItemId: "item-10",
+      runsById: { "run-sync": makeRun({ run_id: "run-sync", status: "running", latest_seq: 10 }) },
+      runOrder: ["run-sync"],
+      lastSeqByRun: { "run-sync": 10 },
+    });
+
+    const openPromise = useHarnessStore.getState().openRun("run-sync");
+    await flushMicrotasks();
+    const snapReq = sock.sent.find((r) => r.method === "harness.run_snapshot");
+
+    // While snapshot (seq 10) is in flight:
+    // 1. Live streaming delta at seq 10 creates an active streaming item
+    // 2. Empty delta for unknown item must NOT create a ghost row
+    // 3. Live approval_requested arrives at seq 12
+    // 4. Live run_updated advances steps_taken=7 at seq 13
+    useHarnessStore.getState().applyHarnessEvent({
+      frame_type: "event",
+      event: "harness.item_delta",
+      data: {
+        run_id: "run-sync",
+        seq: 10,
+        item_id: "stream-live",
+        field: "text",
+        delta: "Streaming...",
+      },
+    });
+    useHarnessStore.getState().applyHarnessEvent({
+      frame_type: "event",
+      event: "harness.item_delta",
+      data: { run_id: "run-sync", seq: 10, item_id: "ghost-empty", field: "text", delta: "" },
+    });
+    useHarnessStore.getState().applyHarnessEvent({
+      frame_type: "event",
+      event: "harness.approval_requested",
+      data: {
+        run_id: "run-sync",
+        seq: 12,
+        approval_id: "appr-live-12",
+        item_id: "item-appr-12",
+        tool: "manage_file",
+        arguments: { path: "a.txt" },
+        risk_level: "reversible",
+        timeout_seconds: 120,
+      },
+    });
+    useHarnessStore.getState().applyHarnessEvent({
+      frame_type: "event",
+      event: "harness.run_updated",
+      data: {
+        run_id: "run-sync",
+        seq: 13,
+        status: "awaiting_approval",
+        steps_taken: 7,
+      },
+    });
+
+    // Older snapshot (snapshot_seq=10) resolves
+    sock.respond(snapReq!.id, {
+      ok: true,
+      run: makeRun({ run_id: "run-sync", status: "running", steps_taken: 4, latest_seq: 10 }),
+      items: [makeItem({ item_id: "item-10", seq: 10, text: "Step 10" })],
+      snapshot_seq: 10,
+      has_older: true,
+      next_before_seq: 10,
+      pending_approvals: [],
+    });
+    await openPromise;
+
+    const afterOpen = useHarnessStore.getState();
+    expect(afterOpen.selectedItemId).toBe("item-10");
+    expect(afterOpen.itemsById["ghost-empty"]).toBeUndefined();
+    expect(afterOpen.itemIdsByRun["run-sync"]).toEqual(["item-10", "stream-live"]);
+    expect(afterOpen.pendingApprovalsByRun["run-sync"].map((a) => a.approvalId)).toEqual([
+      "appr-live-12",
+    ]);
+    expect(afterOpen.runsById["run-sync"]?.steps_taken).toBe(7);
+    expect(afterOpen.runsById["run-sync"]?.status).toBe("awaiting_approval");
+
+    // loadOlderHistory prepends older items in backend first_seq order even when an older item
+    // (plan-1, created before seq 10) was updated later at seq 15
+    const olderPromise = useHarnessStore.getState().loadOlderHistory("run-sync");
+    await flushMicrotasks();
+    const pageReq = sock.sent.find((r) => r.method === "harness.run_history_page");
+    sock.respond(pageReq!.id, {
+      ok: true,
+      run_id: "run-sync",
+      items: [
+        makeItem({ item_id: "goal-1", seq: 1, kind: "user_goal" }),
+        makeItem({ item_id: "plan-1", seq: 15, kind: "plan", text: "Updated plan" }),
+      ],
+      has_older: false,
+      next_before_seq: null,
+    });
+    await olderPromise;
+
+    expect(useHarnessStore.getState().itemIdsByRun["run-sync"]).toEqual([
+      "goal-1",
+      "plan-1",
+      "item-10",
+      "stream-live",
+    ]);
+
+    // Unresolved approveRun resets status from submitting back to pending with actionError
+    const approvePromise = useHarnessStore
+      .getState()
+      .approveRun("run-sync", "appr-live-12", "allow", "once");
+    await flushMicrotasks();
+    expect(useHarnessStore.getState().pendingApprovalsByRun["run-sync"][0]?.status).toBe(
+      "submitting",
+    );
+    const approveReq = sock.sent.find((r) => r.method === "harness.run_approve");
+    sock.respond(approveReq!.id, {
+      ok: true,
+      run_id: "run-sync",
+      approval_id: "appr-live-12",
+      decision: "allow",
+      resolved: false,
+    });
+    const resolved = await approvePromise;
+    expect(resolved).toBe(false);
+    expect(useHarnessStore.getState().pendingApprovalsByRun["run-sync"][0]?.status).toBe("pending");
+    expect(useHarnessStore.getState().actionError).toContain("could not be resolved");
+  });
+
+  it("retries failed initial loadShellSnapshot automatically on reconnect", async () => {
+    const sockets: DeferredSocket[] = [];
+    useCleaStore.getState().connect({
+      resolveConnection: async () => ({
+        ok: true,
+        info: { token: "tok", wsUrl: "ws://127.0.0.1:8765" },
+      }),
+      createWebSocket: () => {
+        const s = new DeferredSocket();
+        sockets.push(s);
+        return s;
+      },
+    });
+    await flushMicrotasks();
+    const sock1 = sockets[0]!;
+    sock1.open();
+    await flushMicrotasks();
+    sock1.sent.length = 0;
+
+    // Initial shell load fails with error -> shellLoaded stays false, shellError set
+    const failLoad = useHarnessStore.getState().loadShellSnapshot();
+    await flushMicrotasks();
+    const firstShellReq = sock1.sent.find((r) => r.method === "harness.shell_snapshot");
+    sock1.respondError(firstShellReq!.id, "Temporary daemon startup error");
+    await failLoad;
+    expect(useHarnessStore.getState().shellLoaded).toBe(false);
+    expect(useHarnessStore.getState().shellError).toContain("startup error");
+
+    // Reconnect retries loadShellSnapshot automatically
+    useCleaStore.getState().retryNow();
+    await flushMicrotasks();
+    const sock2 = sockets[1]!;
+    sock2.open();
+    await flushMicrotasks();
+    const retryShellReq = sock2.sent.find((r) => r.method === "harness.shell_snapshot");
+    expect(retryShellReq).toBeDefined();
+    sock2.respond(retryShellReq!.id, {
+      ok: true,
+      global_seq: 3,
+      runs: [makeRun({ run_id: "run-recovered", latest_seq: 3 })],
+    });
+    await flushMicrotasks();
+    expect(useHarnessStore.getState().shellLoaded).toBe(true);
+    expect(useHarnessStore.getState().shellError).toBeNull();
+    expect(useHarnessStore.getState().runOrder).toEqual(["run-recovered"]);
+  });
 });

@@ -1,5 +1,11 @@
 import { Cloud, Cpu, FileDiff, Gauge, Globe, Monitor, Search, Sparkles, X } from "lucide-react";
-import { startTransition, useDeferredValue, useMemo, useState } from "react";
+import {
+  startTransition,
+  useDeferredValue,
+  useMemo,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
@@ -60,6 +66,10 @@ function extractRefsFromRun(
 
   const refs: SnapshotRefRow[] = [];
   const seen = new Set<string>();
+  let fallbackWindowTitle: string | null = null;
+  let fallbackTransport: string | null = null;
+  let fallbackElementCount: number | null = null;
+  let fallbackCapturedAt: string | null = null;
 
   if (snapshot && Array.isArray(snapshot.elements)) {
     for (const raw of snapshot.elements) {
@@ -77,7 +87,9 @@ function extractRefsFromRun(
     }
   }
 
-  for (const id of itemIds) {
+  // Scan newest -> oldest so refs from the latest snapshot supersede stale earlier refs.
+  for (let i = itemIds.length - 1; i >= 0; i -= 1) {
+    const id = itemIds[i];
     const item = itemsById[id];
     if (!item) continue;
     if (
@@ -87,40 +99,15 @@ function extractRefsFromRun(
     ) {
       continue;
     }
-    const argRef =
-      item.arguments && typeof item.arguments.ref === "string" ? item.arguments.ref : null;
-    if (argRef && !seen.has(argRef)) {
-      seen.add(argRef);
-      refs.push({
-        ref: argRef,
-        role: item.kind,
-        name:
-          (typeof item.arguments?.name === "string" && item.arguments.name) ||
-          (typeof item.arguments?.action === "string" && item.arguments.action) ||
-          item.tool ||
-          item.title ||
-          "",
-        source: item.tier || item.kind,
-      });
-    }
     if (item.result && typeof item.result === "object") {
       const res = item.result as Record<string, unknown>;
-      // Extract single ref returned by locate_visual_target (v#) or ui_act
-      const resRef = typeof res.ref === "string" ? res.ref : "";
-      if (resRef && !seen.has(resRef)) {
-        seen.add(resRef);
-        refs.push({
-          ref: resRef,
-          role: typeof res.role === "string" ? res.role : item.kind,
-          name:
-            (typeof res.matched_label === "string" && res.matched_label) ||
-            (typeof res.name === "string" && res.name) ||
-            (typeof res.target_description === "string" && res.target_description) ||
-            item.tool ||
-            item.title ||
-            "",
-          source: typeof res.transport === "string" ? res.transport : item.tier || item.kind,
-        });
+      if (item.tool === "ui_snapshot" && fallbackWindowTitle === null) {
+        if (typeof res.window_title === "string") fallbackWindowTitle = res.window_title;
+        if (typeof res.transport === "string") fallbackTransport = res.transport;
+        if (Array.isArray(res.elements)) fallbackElementCount = res.elements.length;
+        if (typeof item.updated_at === "string" && item.updated_at) {
+          fallbackCapturedAt = item.updated_at;
+        }
       }
       if (Array.isArray(res.elements)) {
         for (const raw of res.elements) {
@@ -138,16 +125,57 @@ function extractRefsFromRun(
           });
         }
       }
+      // Extract single ref returned by locate_visual_target (v#) or ui_act
+      const resRef = typeof res.ref === "string" ? res.ref : "";
+      if (resRef && !seen.has(resRef)) {
+        seen.add(resRef);
+        refs.push({
+          ref: resRef,
+          role: typeof res.role === "string" ? res.role : item.kind,
+          name:
+            (typeof res.matched_label === "string" && res.matched_label) ||
+            (typeof res.name === "string" && res.name) ||
+            (typeof res.target_description === "string" && res.target_description) ||
+            item.tool ||
+            item.title ||
+            "",
+          source: typeof res.transport === "string" ? res.transport : item.tier || item.kind,
+        });
+      }
+    }
+    const argRef =
+      item.arguments && typeof item.arguments.ref === "string" ? item.arguments.ref : null;
+    if (argRef && !seen.has(argRef)) {
+      seen.add(argRef);
+      refs.push({
+        ref: argRef,
+        role: item.kind,
+        name:
+          (typeof item.arguments?.name === "string" && item.arguments.name) ||
+          (typeof item.arguments?.action === "string" && item.arguments.action) ||
+          item.tool ||
+          item.title ||
+          "",
+        source: item.tier || item.kind,
+      });
     }
   }
 
   return {
     windowTitle:
-      snapshot && typeof snapshot.window_title === "string" ? snapshot.window_title : null,
-    transport: snapshot && typeof snapshot.transport === "string" ? snapshot.transport : null,
+      snapshot && typeof snapshot.window_title === "string"
+        ? snapshot.window_title
+        : fallbackWindowTitle,
+    transport:
+      snapshot && typeof snapshot.transport === "string" ? snapshot.transport : fallbackTransport,
     elementCount:
-      snapshot && typeof snapshot.element_count === "number" ? snapshot.element_count : refs.length,
-    capturedAt: snapshot && typeof snapshot.captured_at === "string" ? snapshot.captured_at : null,
+      snapshot && typeof snapshot.element_count === "number"
+        ? snapshot.element_count
+        : (fallbackElementCount ?? refs.length),
+    capturedAt:
+      snapshot && typeof snapshot.captured_at === "string"
+        ? snapshot.captured_at
+        : fallbackCapturedAt,
     refs,
   };
 }
@@ -169,6 +197,7 @@ function DiffTabContent({ runId }: { runId: string }) {
   const itemIds = useHarnessRunItemIds(runId);
   const rawItemsById = useHarnessStore((s) => s.itemsById);
   const itemsById = useDeferredValue(rawItemsById);
+  const selectedItemId = useHarnessStore((s) => s.selectedItemId);
   const artifacts = useHarnessArtifacts(runId);
   const [filterText, setFilterText] = useState("");
   const deferredFilter = useDeferredValue(filterText.trim().toLowerCase());
@@ -178,15 +207,21 @@ function DiffTabContent({ runId }: { runId: string }) {
     for (const id of itemIds) {
       const item = itemsById[id];
       if (!item || item.kind !== "file_diff") continue;
+      const args = item.arguments;
       const path =
-        (item.arguments && typeof item.arguments.path === "string" && item.arguments.path) ||
+        (args && typeof args.path === "string" && args.path) ||
+        (args && typeof args.file_path === "string" && args.file_path) ||
+        (args && typeof args.target_path === "string" && args.target_path) ||
         item.title ||
         "file_diff";
+      const resObj =
+        item.result && typeof item.result === "object"
+          ? (item.result as Record<string, unknown>)
+          : null;
       const diffText =
-        (item.result &&
-          typeof item.result === "object" &&
-          typeof (item.result as Record<string, unknown>).diff === "string" &&
-          String((item.result as Record<string, unknown>).diff)) ||
+        (resObj && typeof resObj.diff === "string" && resObj.diff) ||
+        (resObj && typeof resObj.patch === "string" && resObj.patch) ||
+        (resObj && typeof resObj.unified_diff === "string" && resObj.unified_diff) ||
         item.text ||
         JSON.stringify(item.arguments ?? {}, null, 2);
       entries.push({
@@ -243,7 +278,13 @@ function DiffTabContent({ runId }: { runId: string }) {
           {diffEntries.map((entry) => (
             <div
               key={entry.id}
-              className="overflow-hidden rounded-lg border border-[var(--border)] bg-[var(--bg)]"
+              data-selected={selectedItemId === entry.id ? "true" : undefined}
+              className={cn(
+                "overflow-hidden rounded-lg border bg-[var(--bg)]",
+                selectedItemId === entry.id
+                  ? "border-[var(--ring)] ring-1 ring-[var(--ring)]/30"
+                  : "border-[var(--border)]",
+              )}
             >
               <div className="flex items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-[11px]">
                 <span className="truncate font-mono font-medium text-[var(--text)]">
@@ -428,7 +469,8 @@ function ContextBudgetTabContent({ runId }: { runId: string }) {
           aria-label="Local 16K context utilization"
           aria-valuemin={0}
           aria-valuemax={localWindow}
-          aria-valuenow={inputTokens}
+          aria-valuenow={Math.min(inputTokens, localWindow)}
+          aria-valuetext={`${formatTokenCount(inputTokens)} of ${formatTokenCount(localWindow)} tokens (${windowPct}%)`}
           className="relative h-2 w-full overflow-hidden rounded-full border border-[var(--border)] bg-[var(--bg-subtle)]"
         >
           <div
@@ -535,6 +577,18 @@ export function InspectorPanel({ activeTab, onTabChange, width, onClose }: Inspe
     });
   };
 
+  const handleTabKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    const idx = TABS.findIndex((t) => t.id === activeTab);
+    if (idx === -1) return;
+    if (e.key === "ArrowRight") {
+      e.preventDefault();
+      handleSelectTab(TABS[(idx + 1) % TABS.length].id);
+    } else if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      handleSelectTab(TABS[(idx - 1 + TABS.length) % TABS.length].id);
+    }
+  };
+
   return (
     <aside
       aria-label="Run inspector"
@@ -543,7 +597,12 @@ export function InspectorPanel({ activeTab, onTabChange, width, onClose }: Inspe
       className="flex h-full shrink-0 flex-col border-l border-[var(--border)] bg-[var(--surface)]"
     >
       <div className="flex shrink-0 items-center justify-between gap-1 border-b border-[var(--border)] px-2 py-2">
-        <div role="tablist" aria-label="Inspector sections" className="flex items-center gap-1">
+        <div
+          role="tablist"
+          aria-label="Inspector sections"
+          onKeyDown={handleTabKeyDown}
+          className="flex items-center gap-1"
+        >
           {TABS.map((tab) => {
             const Icon = tab.icon;
             const selected = activeTab === tab.id;

@@ -161,6 +161,7 @@ export function HarnessComposer() {
   const activeRunId = useHarnessActiveRunId();
   const activeRun = useHarnessRun(activeRunId);
   const pendingApprovals = useHarnessPendingApprovals(activeRunId);
+  const runSnapshotLoading = useHarnessStore((s) => s.runSnapshotLoading);
   const draft = useHarnessStore((s) => s.draft);
   const creatingRun = useHarnessStore((s) => s.creatingRun);
   const modeUpdating = useHarnessStore((s) =>
@@ -176,12 +177,20 @@ export function HarnessComposer() {
   const approveRun = useHarnessStore((s) => s.approveRun);
   const startNewRunDraft = useHarnessStore((s) => s.startNewRunDraft);
 
-  const [steerInput, setSteerInput] = useState("");
+  const [steerDraftByRun, setSteerDraftByRun] = useState<Record<string, string>>({});
   const [showWorkspaceInput, setShowWorkspaceInput] = useState(false);
+
+  const steerInput = activeRunId ? (steerDraftByRun[activeRunId] ?? "") : "";
+  const setSteerInputForActiveRun = (value: string) => {
+    if (!activeRunId) return;
+    setSteerDraftByRun((prev) => ({ ...prev, [activeRunId]: value }));
+  };
 
   const isTerminal = activeRun ? isTerminalHarnessStatus(activeRun.status) : false;
   const isActiveRunSelected = Boolean(activeRunId && activeRun);
-  const modeControlsDisabled = (isActiveRunSelected && isTerminal) || modeUpdating;
+  const isLoadingSelectedRun = Boolean(activeRunId && !activeRun && runSnapshotLoading);
+  const modeControlsDisabled =
+    (isActiveRunSelected && isTerminal) || isLoadingSelectedRun || modeUpdating;
 
   const currentInteractionMode: HarnessInteractionMode =
     activeRun?.interaction_mode ?? draft.interactionMode;
@@ -223,10 +232,11 @@ export function HarnessComposer() {
 
   const handleSteerSubmit = async () => {
     if (!activeRunId || isTerminal || steerStatus?.pending || !steerInput.trim()) return;
+    const targetRunId = activeRunId;
     const text = steerInput.trim();
-    const ok = await steerRun(activeRunId, text);
+    const ok = await steerRun(targetRunId, text);
     if (ok) {
-      setSteerInput("");
+      setSteerDraftByRun((prev) => ({ ...prev, [targetRunId]: "" }));
     }
   };
 
@@ -366,6 +376,19 @@ export function HarnessComposer() {
               Run finished ({activeRun?.status}) — mode controls locked
             </span>
           )}
+
+          {isActiveRunSelected && activeRun?.status === "awaiting_plan" && activeRunId && (
+            <Button
+              size="sm"
+              variant="default"
+              disabled={modeUpdating}
+              onClick={() => void setRunMode(activeRunId, { interaction_mode: "execute" })}
+              className="h-7 gap-1 px-2.5 text-[11px]"
+            >
+              <Play className="h-3 w-3" aria-hidden="true" />
+              Start Execution
+            </Button>
+          )}
         </div>
 
         {!isActiveRunSelected && showWorkspaceInput && (
@@ -381,8 +404,12 @@ export function HarnessComposer() {
           </div>
         )}
 
-        {/* Input box: New Run vs Mid-Flight Steer vs Terminal Run footer */}
-        {isActiveRunSelected && isTerminal ? (
+        {/* Input box: Loading vs New Run vs Mid-Flight Steer vs Terminal Run footer */}
+        {isLoadingSelectedRun ? (
+          <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-xs text-[var(--text-subtle)]">
+            <span>Loading run state…</span>
+          </div>
+        ) : isActiveRunSelected && isTerminal ? (
           <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs">
             <span className="text-[var(--text-muted)]">
               Start a new run to execute another goal or re-run with updated settings.
@@ -425,7 +452,7 @@ export function HarnessComposer() {
               <textarea
                 rows={1}
                 value={steerInput}
-                onChange={(e) => setSteerInput(e.target.value)}
+                onChange={(e) => setSteerInputForActiveRun(e.target.value)}
                 onKeyDown={handleKeyDown}
                 placeholder={
                   activeRun?.status === "awaiting_plan"

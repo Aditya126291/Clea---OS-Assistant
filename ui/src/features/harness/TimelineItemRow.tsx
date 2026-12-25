@@ -137,6 +137,14 @@ function extractRefBadge(item: HarnessTimelineItem): string | null {
   if (item.arguments && typeof item.arguments.ref === "string" && item.arguments.ref) {
     return item.arguments.ref;
   }
+  if (
+    item.result &&
+    typeof item.result === "object" &&
+    typeof (item.result as Record<string, unknown>).ref === "string" &&
+    (item.result as Record<string, unknown>).ref
+  ) {
+    return String((item.result as Record<string, unknown>).ref);
+  }
   if (item.tier) return item.tier;
   return null;
 }
@@ -209,9 +217,9 @@ export const TimelineItemRow = memo(function TimelineItemRow({
             {label}
           </Badge>
         </button>
-        {expanded && item.text && (
+        {expanded && (item.text || (item.result !== undefined && item.result !== null)) && (
           <pre className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-words rounded border border-[var(--border)] bg-[var(--surface)] p-2 font-mono text-[11px] text-[var(--text-muted)]">
-            {item.text}
+            {item.text || formatJsonPreview(item.result)}
           </pre>
         )}
       </article>
@@ -234,7 +242,9 @@ export const TimelineItemRow = memo(function TimelineItemRow({
             <span className="font-semibold text-[var(--text)]">
               {item.title || "Proposed Execution Plan"}
             </span>
-            <Badge variant="neutral">Plan</Badge>
+            <Badge variant={canApprovePlan ? "warning" : "neutral"}>
+              {canApprovePlan ? "Awaiting approval" : "Plan"}
+            </Badge>
           </div>
           {canApprovePlan && onApprovePlan && (
             <Button

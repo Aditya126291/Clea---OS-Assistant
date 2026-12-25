@@ -9,7 +9,8 @@ import { ThemeProvider } from "@/lib/theme";
 import { flushCommandOutputQueue, useHarnessStore } from "@/protocol/harnessStore";
 import { useCleaStore } from "@/protocol/store";
 import type { HarnessRunSummary, HarnessTimelineItem } from "@/protocol/types";
-import { HarnessView } from "./HarnessView";
+import { HarnessComposer } from "./HarnessComposer";
+import { HarnessView, RightPanelResizeHandle } from "./HarnessView";
 import { RunsSidebar } from "./RunsSidebar";
 import { TimelineItemRow } from "./TimelineItemRow";
 
@@ -532,7 +533,128 @@ describe("HarnessView & Cockpit integration", () => {
     );
   });
 
-  it("proves render isolation: streaming harness.item_delta into item N does NOT re-render ChatView, RunsSidebar, or sibling TimelineItemRows", () => {
+  it("prefers newest snapshot refs in Inspector, displays v# badges & persisted command tails, isolates per-run steer drafts, and cleans up resize listeners on unmount", () => {
+    useHarnessStore.setState({
+      shellLoaded: true,
+      activeRunId: "run-1",
+      runsById: {
+        "run-1": makeRun({ run_id: "run-1", title: "Run One", status: "running" }),
+        "run-2": makeRun({ run_id: "run-2", title: "Run Two", status: "running" }),
+      },
+      runOrder: ["run-1", "run-2"],
+      itemsById: {
+        "it-snap-old": makeItem({
+          item_id: "it-snap-old",
+          kind: "uia_action",
+          seq: 1,
+          tool: "ui_snapshot",
+          title: "ui_snapshot",
+          result: {
+            window_title: "Old Login",
+            transport: "mv3_extension",
+            elements: [{ ref: "b1", role: "button", name: "Sign In" }],
+          },
+        }),
+        "it-snap-new": makeItem({
+          item_id: "it-snap-new",
+          kind: "uia_action",
+          seq: 2,
+          tool: "ui_snapshot",
+          title: "ui_snapshot",
+          result: {
+            window_title: "Current Dashboard",
+            transport: "mv3_extension",
+            elements: [{ ref: "b1", role: "button", name: "Publish Release" }],
+          },
+        }),
+        "it-vis": makeItem({
+          item_id: "it-vis",
+          kind: "visual_ground",
+          seq: 3,
+          title: "locate_visual_target",
+          result: { ref: "v3", matched_label: "Play button", role: "button" },
+        }),
+        "it-diff": makeItem({
+          item_id: "it-diff",
+          kind: "file_diff",
+          seq: 4,
+          title: "manage_file",
+          arguments: { path: "README.md" },
+          result: { diff: "+Updated docs" },
+        }),
+        "it-cmd-finished": makeItem({
+          item_id: "it-cmd-finished",
+          kind: "command",
+          seq: 5,
+          status: "completed",
+          title: "pytest -q",
+          text: "106 passed in 2.4s",
+          result: { exit_code: 0, truncated: false },
+        }),
+      },
+      itemIdsByRun: {
+        "run-1": ["it-snap-old", "it-snap-new", "it-vis", "it-diff", "it-cmd-finished"],
+        "run-2": [],
+      },
+    });
+
+    render(<HarnessView />);
+
+    // Visual ground row renders v3 ref badge directly from item.result.ref
+    expect(screen.getByTestId("timeline-item-it-vis")).toHaveTextContent("v3");
+
+    // Inspector Screen / Refs displays the LATEST snapshot's window_title & b1 ref (not stale Sign In)
+    const inspector = screen.getByTestId("harness-inspector-panel");
+    fireEvent.click(within(inspector).getByRole("tab", { name: /Screen \/ Refs/i }));
+    expect(within(inspector).getByText("Current Dashboard")).toBeInTheDocument();
+    expect(within(inspector).getByText("Publish Release")).toBeInTheDocument();
+    expect(within(inspector).queryByText("Sign In")).toBeNull();
+
+    // Clicking Diff button on file_diff row opens Diff tab and marks that entry selected
+    fireEvent.click(
+      within(screen.getByTestId("timeline-item-it-diff")).getByRole("button", { name: /^Diff$/i }),
+    );
+    expect(inspector.querySelector('[data-selected="true"]')).toHaveTextContent("README.md");
+
+    // Clicking Output on a completed command item shows its persisted tail
+    fireEvent.click(
+      within(screen.getByTestId("timeline-item-it-cmd-finished")).getByRole("button", {
+        name: /^Output$/i,
+      }),
+    );
+    expect(screen.getByTestId("harness-command-output-body")).toHaveTextContent(
+      "106 passed in 2.4s",
+    );
+
+    // Unsubmitted steer input stays isolated per run (does NOT leak from run-1 to run-2)
+    const steerBox = screen.getByLabelText("Steer active run") as HTMLTextAreaElement;
+    fireEvent.change(steerBox, { target: { value: "Only for run 1" } });
+    expect(steerBox.value).toBe("Only for run 1");
+
+    act(() => {
+      useHarnessStore.setState({ activeRunId: "run-2" });
+    });
+    expect((screen.getByLabelText("Steer active run") as HTMLTextAreaElement).value).toBe("");
+
+    act(() => {
+      useHarnessStore.setState({ activeRunId: "run-1" });
+    });
+    expect((screen.getByLabelText("Steer active run") as HTMLTextAreaElement).value).toBe(
+      "Only for run 1",
+    );
+
+    // RightPanelResizeHandle cleans up window pointer listeners on unmount mid-drag
+    const onResize = vi.fn();
+    const { unmount } = render(<RightPanelResizeHandle width={340} onResize={onResize} />);
+    const resizeHandles = screen.getAllByTestId("right-panel-resize-handle");
+    const standaloneHandle = resizeHandles[resizeHandles.length - 1]!;
+    fireEvent.pointerDown(standaloneHandle, { button: 0, clientX: 500 });
+    unmount();
+    window.dispatchEvent(new Event("pointermove"));
+    expect(onResize).not.toHaveBeenCalled();
+  });
+
+  it("proves render isolation: streaming harness.item_delta into item N does NOT re-render ChatView, RunsSidebar, HarnessComposer, or sibling TimelineItemRows", () => {
     useHarnessStore.setState({
       shellLoaded: true,
       activeRunId: "run-iso",
@@ -555,6 +677,7 @@ describe("HarnessView & Cockpit integration", () => {
     const renderCounts: Record<string, number> = {
       chat: 0,
       sidebar: 0,
+      composer: 0,
       "item-1": 0,
       "item-2": 0,
       "item-3": 0,
@@ -575,6 +698,9 @@ describe("HarnessView & Cockpit integration", () => {
           <Profiler id="sidebar" onRender={onRender}>
             <RunsSidebar onSelectRun={noop} onNewRun={noop} />
           </Profiler>
+          <Profiler id="composer" onRender={onRender}>
+            <HarnessComposer />
+          </Profiler>
           <Profiler id="item-1" onRender={onRender}>
             <TimelineItemRow itemId="item-1" />
           </Profiler>
@@ -591,6 +717,7 @@ describe("HarnessView & Cockpit integration", () => {
     const baseline = { ...renderCounts };
     expect(baseline.chat).toBeGreaterThanOrEqual(1);
     expect(baseline.sidebar).toBe(1);
+    expect(baseline.composer).toBe(1);
     expect(baseline["item-1"]).toBe(1);
     expect(baseline["item-2"]).toBe(1);
     expect(baseline["item-3"]).toBe(1);
@@ -618,9 +745,10 @@ describe("HarnessView & Cockpit integration", () => {
     );
     expect(renderCounts["item-2"]).toBeGreaterThan(baseline["item-2"]);
 
-    // Sibling rows, RunsSidebar, and ChatView experienced ZERO re-renders
+    // Sibling rows, HarnessComposer, RunsSidebar, and ChatView experienced ZERO re-renders
     expect(renderCounts["item-1"]).toBe(baseline["item-1"]);
     expect(renderCounts["item-3"]).toBe(baseline["item-3"]);
+    expect(renderCounts.composer).toBe(baseline.composer);
     expect(renderCounts.sidebar).toBe(baseline.sidebar);
     expect(renderCounts.chat).toBe(baseline.chat);
   });

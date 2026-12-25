@@ -35,6 +35,7 @@ export interface HarnessPendingApproval {
   timeoutSeconds: number;
   reason?: string;
   createdAt?: string;
+  seq?: number;
   status: "pending" | "submitting";
 }
 
@@ -151,7 +152,51 @@ const DEFAULT_DRAFT: HarnessDraftConfig = {
 
 let boundClient: CleaClient | null = null;
 let openRunEpoch = 0;
+let shellLoadEpoch = 0;
+let historyEpochByRun: Record<string, number> = {};
 let pendingShellLoadOnConnect = false;
+
+function bumpHistoryEpoch(runId: string): number {
+  const next = (historyEpochByRun[runId] ?? 0) + 1;
+  historyEpochByRun[runId] = next;
+  return next;
+}
+
+function mergeRunSummaryPreferNewer(
+  prevRun: HarnessRunSummary | undefined,
+  incoming: HarnessRunSummary,
+): HarnessRunSummary {
+  if (!prevRun) return incoming;
+  const prevSeq = prevRun.latest_seq ?? 0;
+  const incSeq = incoming.latest_seq ?? 0;
+  if (prevSeq > incSeq) {
+    // Keep newer live status/progress/tokens while backfilling metadata from snapshot
+    return {
+      ...incoming,
+      status: prevRun.status ?? incoming.status,
+      interaction_mode: prevRun.interaction_mode ?? incoming.interaction_mode,
+      permission_mode: prevRun.permission_mode ?? incoming.permission_mode,
+      model_route: prevRun.model_route ?? incoming.model_route,
+      provider_route: prevRun.provider_route ?? incoming.provider_route,
+      steps_taken: Math.max(prevRun.steps_taken ?? 0, incoming.steps_taken ?? 0),
+      max_steps: prevRun.max_steps ?? incoming.max_steps,
+      goal_verified:
+        prevRun.goal_verified !== undefined && prevRun.goal_verified !== null
+          ? prevRun.goal_verified
+          : incoming.goal_verified,
+      verification_scope: prevRun.verification_scope ?? incoming.verification_scope,
+      input_tokens: Math.max(prevRun.input_tokens ?? 0, incoming.input_tokens ?? 0),
+      output_tokens: Math.max(prevRun.output_tokens ?? 0, incoming.output_tokens ?? 0),
+      cloud_tokens: Math.max(prevRun.cloud_tokens ?? 0, incoming.cloud_tokens ?? 0),
+      latest_seq: prevSeq,
+      summary: prevRun.summary || incoming.summary,
+      error: prevRun.error !== undefined && prevRun.error !== null ? prevRun.error : incoming.error,
+      updated_at: prevRun.updated_at || incoming.updated_at,
+      finished_at: prevRun.finished_at ?? incoming.finished_at,
+    };
+  }
+  return incoming;
+}
 
 interface QueuedCommandOutput {
   runId: string;
@@ -399,19 +444,22 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
       pendingShellLoadOnConnect = true;
       return;
     }
+    const epoch = ++shellLoadEpoch;
     pendingShellLoadOnConnect = false;
     set({ shellLoading: true, shellError: null });
     try {
       const res = await client.request("harness.shell_snapshot", { limit });
+      if (epoch !== shellLoadEpoch) return;
       const runs = res.runs ?? [];
       set((state) => {
         const nextRunsById = { ...state.runsById };
         const nextLastSeq = { ...state.lastSeqByRun };
         const nextOrder: string[] = [];
         for (const run of runs) {
-          nextRunsById[run.run_id] = run;
+          const merged = mergeRunSummaryPreferNewer(state.runsById[run.run_id], run);
+          nextRunsById[run.run_id] = merged;
           nextOrder.push(run.run_id);
-          const seq = run.latest_seq ?? 0;
+          const seq = merged.latest_seq ?? 0;
           if (seq > (nextLastSeq[run.run_id] ?? 0)) {
             nextLastSeq[run.run_id] = seq;
           }
@@ -427,6 +475,7 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
         };
       });
     } catch (err) {
+      if (epoch !== shellLoadEpoch) return;
       set({
         shellLoading: false,
         shellError: err instanceof Error ? err.message : String(err),
@@ -436,12 +485,13 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
 
   openRun: async (runId, limit = DEFAULT_RUN_SNAPSHOT_LIMIT) => {
     const epoch = ++openRunEpoch;
-    set({
+    bumpHistoryEpoch(runId);
+    set((prev) => ({
       activeRunId: runId,
-      selectedItemId: null,
+      selectedItemId: prev.activeRunId === runId ? prev.selectedItemId : null,
       runSnapshotLoading: true,
       runSnapshotError: null,
-    });
+    }));
     const client = boundClient;
     if (!client?.isConnected) {
       set({ runSnapshotLoading: false });
@@ -454,13 +504,14 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
 
       const items = res.items ?? [];
       const pendingRaw = res.pending_approvals ?? [];
-      const pendingApprovals = pendingRaw
+      const snapshotPendingApprovals = pendingRaw
         .map((entry) => normalizePendingApproval(runId, entry as Record<string, unknown>))
         .filter((entry): entry is HarnessPendingApproval => entry !== null);
 
       set((state) => {
         const nextItemsById = { ...state.itemsById };
         const resSnapshotSeq = res.snapshot_seq ?? 0;
+        const snapshotIdSet = new Set<string>();
         const snapshotIds: string[] = [];
         for (const item of items) {
           const existing = state.itemsById[item.item_id];
@@ -469,32 +520,65 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
           } else {
             nextItemsById[item.item_id] = item;
           }
+          snapshotIdSet.add(item.item_id);
           snapshotIds.push(item.item_id);
         }
-        // Preserve any live in-flight items with seq > snapshot_seq that arrived while loading
+        // Preserve live in-flight items with seq > snapshot_seq or active streaming deltas at snapshot_seq
         for (const existingId of state.itemIdsByRun[runId] ?? EMPTY_STRING_ARRAY) {
+          if (snapshotIdSet.has(existingId)) continue;
           const existing = state.itemsById[existingId];
-          if (existing && (existing.seq ?? 0) > resSnapshotSeq) {
+          const isNewer = existing && (existing.seq ?? 0) > resSnapshotSeq;
+          const isActiveDeltaStream =
+            existing &&
+            (existing.status === "running" || existing.status === "streaming") &&
+            (existing.seq ?? 0) >= resSnapshotSeq;
+          if (isNewer || isActiveDeltaStream) {
             nextItemsById[existingId] = existing;
             snapshotIds.push(existingId);
           }
         }
         const orderedIds = sortItemIdsBySeq(snapshotIds, nextItemsById);
+        const mergedRun = mergeRunSummaryPreferNewer(state.runsById[runId], res.run);
+        const mergedIsTerminal = isTerminalHarnessStatus(mergedRun.status);
+
+        // Merge pending approvals: preserve submitting state and any live approvals newer than snapshot_seq
+        const existingApprovals = state.pendingApprovalsByRun[runId] ?? EMPTY_APPROVALS;
+        let mergedApprovals: HarnessPendingApproval[];
+        if (mergedIsTerminal) {
+          mergedApprovals = EMPTY_APPROVALS;
+        } else {
+          const existingById = new Map(existingApprovals.map((a) => [a.approvalId, a]));
+          const byId = new Map<string, HarnessPendingApproval>();
+          for (const snapAppr of snapshotPendingApprovals) {
+            const prevAppr = existingById.get(snapAppr.approvalId);
+            byId.set(
+              snapAppr.approvalId,
+              prevAppr?.status === "submitting" ? { ...snapAppr, status: "submitting" } : snapAppr,
+            );
+          }
+          for (const prevAppr of existingApprovals) {
+            if (!byId.has(prevAppr.approvalId) && (prevAppr.seq ?? 0) > resSnapshotSeq) {
+              byId.set(prevAppr.approvalId, prevAppr);
+            }
+          }
+          mergedApprovals = Array.from(byId.values());
+        }
+
         const snapshotSeq = Math.max(
           state.lastSeqByRun[runId] ?? 0,
           resSnapshotSeq,
-          res.run.latest_seq ?? 0,
+          mergedRun.latest_seq ?? 0,
         );
         const nextRunOrder = state.runOrder.includes(runId)
           ? state.runOrder
           : [runId, ...state.runOrder];
 
         return {
-          runsById: { ...state.runsById, [runId]: res.run },
+          runsById: { ...state.runsById, [runId]: mergedRun },
           runOrder: nextRunOrder,
           itemsById: nextItemsById,
           itemIdsByRun: { ...state.itemIdsByRun, [runId]: orderedIds },
-          pendingApprovalsByRun: { ...state.pendingApprovalsByRun, [runId]: pendingApprovals },
+          pendingApprovalsByRun: { ...state.pendingApprovalsByRun, [runId]: mergedApprovals },
           lastSeqByRun: { ...state.lastSeqByRun, [runId]: snapshotSeq },
           tokenBudgetByRun: res.token_budget
             ? { ...state.tokenBudgetByRun, [runId]: res.token_budget }
@@ -532,6 +616,8 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
     const beforeSeq = state.nextBeforeSeqByRun[runId];
     if (!hasOlder || beforeSeq === null || beforeSeq === undefined) return;
 
+    const pageEpoch = bumpHistoryEpoch(runId);
+
     set((prev) => ({
       historyStatusByRun: { ...prev.historyStatusByRun, [runId]: "loading" },
       historyErrorByRun: { ...prev.historyErrorByRun, [runId]: null },
@@ -543,16 +629,28 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
         before_seq: beforeSeq,
         limit,
       });
+      if (historyEpochByRun[runId] !== pageEpoch) return;
       const olderItems = res.items ?? [];
       set((prev) => {
         const nextItemsById = { ...prev.itemsById };
-        const olderIds: string[] = [];
-        for (const item of olderItems) {
-          nextItemsById[item.item_id] = item;
-          olderIds.push(item.item_id);
-        }
         const existingIds = prev.itemIdsByRun[runId] ?? [];
-        const mergedIds = sortItemIdsBySeq([...olderIds, ...existingIds], nextItemsById);
+        const existingIdSet = new Set(existingIds);
+        const prependedIds: string[] = [];
+        const seenOlder = new Set<string>();
+        for (const item of olderItems) {
+          const existing = prev.itemsById[item.item_id];
+          if (existing && (existing.seq ?? 0) > (item.seq ?? 0)) {
+            nextItemsById[item.item_id] = existing;
+          } else {
+            nextItemsById[item.item_id] = item;
+          }
+          // Keep backend first_seq page ordering: items returned by before_seq precede existing window items.
+          if (!existingIdSet.has(item.item_id) && !seenOlder.has(item.item_id)) {
+            seenOlder.add(item.item_id);
+            prependedIds.push(item.item_id);
+          }
+        }
+        const mergedIds = [...prependedIds, ...existingIds];
         return {
           itemsById: nextItemsById,
           itemIdsByRun: { ...prev.itemIdsByRun, [runId]: mergedIds },
@@ -566,6 +664,7 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
         };
       });
     } catch (err) {
+      if (historyEpochByRun[runId] !== pageEpoch) return;
       set((prev) => ({
         historyStatusByRun: { ...prev.historyStatusByRun, [runId]: "error" },
         historyErrorByRun: {
@@ -759,6 +858,16 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
             ),
           },
         }));
+      } else {
+        set((state) => ({
+          actionError: "Approval could not be resolved; it may have expired or already closed.",
+          pendingApprovalsByRun: {
+            ...state.pendingApprovalsByRun,
+            [runId]: (state.pendingApprovalsByRun[runId] ?? []).map((item) =>
+              item.approvalId === approvalId ? { ...item, status: "pending" as const } : item,
+            ),
+          },
+        }));
       }
       return Boolean(res.resolved);
     } catch (err) {
@@ -888,12 +997,18 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
         set((state) => {
           const prevItem = state.itemsById[itemId];
           const incomingSeq = d.seq ?? 0;
-          if (prevItem && !delta && incomingSeq <= (state.lastSeqByRun[runId] ?? 0)) {
-            return state;
+          const prevSeq = state.lastSeqByRun[runId] ?? 0;
+          if (!delta) {
+            if (incomingSeq <= prevSeq) {
+              return state;
+            }
+            return {
+              lastSeqByRun: { ...state.lastSeqByRun, [runId]: incomingSeq },
+            };
           }
           const baseItem: HarnessTimelineItem = prevItem ?? {
             item_id: itemId,
-            kind: "reasoning",
+            kind: field === "plan" ? "plan" : "reasoning",
             seq: incomingSeq,
             status: "running",
             title: "",
@@ -907,7 +1022,7 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
           const nextItemsById = { ...state.itemsById, [itemId]: nextItem };
           const prevIds = state.itemIdsByRun[runId] ?? EMPTY_STRING_ARRAY;
           const nextIds = insertItemIdInOrder(prevIds, itemId, nextItem.seq, nextItemsById);
-          const nextSeq = Math.max(state.lastSeqByRun[runId] ?? 0, d.seq ?? 0);
+          const nextSeq = Math.max(prevSeq, incomingSeq);
 
           const partial: Partial<HarnessStoreState> = {
             itemsById: nextItemsById,
@@ -915,7 +1030,7 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
           if (nextIds !== prevIds) {
             partial.itemIdsByRun = { ...state.itemIdsByRun, [runId]: nextIds };
           }
-          if (nextSeq !== state.lastSeqByRun[runId]) {
+          if (nextSeq !== prevSeq) {
             partial.lastSeqByRun = { ...state.lastSeqByRun, [runId]: nextSeq };
           }
           return partial;
@@ -1006,6 +1121,7 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
             riskLevel: d.risk_level ?? "reversible",
             timeoutSeconds: d.timeout_seconds ?? 120,
             reason: d.reason ?? undefined,
+            seq: d.seq,
             status: "pending",
           };
           const existsIdx = current.findIndex((a) => a.approvalId === d.approval_id);
@@ -1054,7 +1170,7 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
       state.runOrder.length > 0 ||
       Object.keys(state.lastSeqByRun).length > 0;
     if (!shouldResync) {
-      if (pendingShellLoadOnConnect) {
+      if (pendingShellLoadOnConnect || state.shellError !== null) {
         pendingShellLoadOnConnect = false;
         await get().loadShellSnapshot();
       }
@@ -1076,6 +1192,8 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
 
   reset: () => {
     openRunEpoch += 1;
+    shellLoadEpoch += 1;
+    historyEpochByRun = {};
     pendingShellLoadOnConnect = false;
     pendingCommandQueue = [];
     cancelScheduledCommandFlush();
