@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { CleaClient, type CleaClientOptions } from "./client";
+import { setHarnessClient, useHarnessStore } from "./harnessStore";
 import type {
   AppView,
   ApprovalDecision,
@@ -513,6 +514,7 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
         void get().loadConversations();
         void get().loadSettings();
         void get().syncVoiceStatus();
+        void useHarnessStore.getState().handleReconnect();
         clientOptions.onConnected?.();
       },
       onDisconnected: (reason, attempt) => {
@@ -523,11 +525,16 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
         clientOptions.onDisconnected?.(reason, attempt);
       },
       onEvent: (event) => {
-        get().applyEvent(event);
+        if (event.event?.startsWith("harness.")) {
+          useHarnessStore.getState().applyHarnessEvent(event);
+        } else {
+          get().applyEvent(event);
+        }
         clientOptions.onEvent?.(event);
       },
     });
     activeClient = client;
+    setHarnessClient(client);
     void client.connect();
   },
 
@@ -537,6 +544,7 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
       activeClient.dispose();
       activeClient = null;
     }
+    setHarnessClient(null);
     voiceOverlayAutoOpened = false;
     set({ connectionState: "idle", reconnectAttempt: 0 });
   },
@@ -1488,6 +1496,10 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
   },
 
   applyEvent: (event: CleaEvent) => {
+    if (event.event?.startsWith("harness.")) {
+      useHarnessStore.getState().applyHarnessEvent(event);
+      return;
+    }
     switch (event.event) {
       case "assistant_token": {
         const delta = event.data.text;
