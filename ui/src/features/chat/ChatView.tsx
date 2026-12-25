@@ -2,6 +2,7 @@ import {
   ArrowLeft,
   ArrowUp,
   ImageIcon,
+  Layers,
   MessageSquarePlus,
   RefreshCw,
   Sparkles,
@@ -20,6 +21,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ApprovalCard } from "@/features/approvals/ApprovalCard";
 import { cn } from "@/lib/utils";
+import { useHarnessStore } from "@/protocol/harnessStore";
 import { useCleaStore } from "@/protocol/store";
 import type { ApprovalDecision, ChatImageAttachment, ChatMessage } from "@/protocol/types";
 import { MarkdownContent } from "./MarkdownContent";
@@ -161,6 +163,7 @@ export function ChatView() {
   );
   const exitReadOnlyConversation = useCleaStore((s) => s.exitReadOnlyConversation);
   const newSession = useCleaStore((s) => s.newSession);
+  const setActiveView = useCleaStore((s) => s.setActiveView);
   const callOverlayOpen = useCleaStore((s) => s.callOverlayOpen);
 
   const [draft, setDraft] = useState("");
@@ -353,6 +356,20 @@ export function ChatView() {
     }
   };
 
+  const handlePromoteToHarness = () => {
+    const trimmedDraft = draft.trim();
+    const lastUserMessage = [...messages]
+      .reverse()
+      .find((m) => m.role === "user")
+      ?.content?.trim();
+    const goal = trimmedDraft || lastUserMessage || "";
+    useHarnessStore.getState().startNewRunDraft({
+      goal,
+      sourceChatSessionId: sessionId,
+    });
+    setActiveView("harness");
+  };
+
   if (selectedConversation) {
     return (
       <section aria-label="Saved conversation" className="flex h-full flex-col">
@@ -420,10 +437,21 @@ export function ChatView() {
             </span>
           )}
         </div>
-        <Button size="sm" variant="ghost" onClick={() => void newSession()}>
-          <MessageSquarePlus className="h-3.5 w-3.5" aria-hidden="true" />
-          New chat
-        </Button>
+        <div className="flex items-center gap-1.5">
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={handlePromoteToHarness}
+            title="Promote multi-step task to Harness Cockpit"
+          >
+            <Layers className="h-3.5 w-3.5" aria-hidden="true" />
+            {draft.trim() || messages.length > 0 ? "Promote to Harness" : "Open in Harness"}
+          </Button>
+          <Button size="sm" variant="ghost" onClick={() => void newSession()}>
+            <MessageSquarePlus className="h-3.5 w-3.5" aria-hidden="true" />
+            New chat
+          </Button>
+        </div>
       </header>
 
       <div className="flex-1 overflow-y-auto px-6 py-6">
