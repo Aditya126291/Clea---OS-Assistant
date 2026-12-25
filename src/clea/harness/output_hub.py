@@ -146,7 +146,9 @@ class CommandOutputHub:
                         newline_count if clipped_text.endswith("\n") else newline_count + 1
                     )
                 else:
-                    entry_lines = newline_count
+                    entry_lines = (
+                        max(0, newline_count - 1) if clipped_text.endswith("\n") else newline_count
+                    )
                 buf.last_ended_with_newline = clipped_text.endswith("\n")
                 buf.entries.append(
                     _OutputEntry(

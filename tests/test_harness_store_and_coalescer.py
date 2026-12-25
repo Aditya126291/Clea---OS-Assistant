@@ -432,6 +432,18 @@ class TestReviewRegressionFixes:
         assert stats["lines"] == 1
         assert stats["truncated"] is False
 
+        # Chunk ending in '\n' after a non-newline chunk closes the current line.
+        hub3 = CommandOutputHub()
+        hub3.append_sync("r3", "cmd", "stdout", "hello")
+        hub3.append_sync("r3", "cmd", "stdout", "\n")
+        assert hub3.get_stats("r3", "cmd")["lines"] == 1
+        hub3.append_sync("r3", "cmd", "stdout", "world")
+        hub3.append_sync("r3", "cmd", "stdout", "\n")
+        assert hub3.get_stats("r3", "cmd")["lines"] == 2
+        hub3.append_sync("r3", "cmd", "stdout", "c")
+        hub3.append_sync("r3", "cmd", "stdout", "d\ne\n")
+        assert hub3.get_stats("r3", "cmd")["lines"] == 4
+
     def test_delta_coalescer_post_close_and_reschedule_during_flush(self) -> None:
         emitted: list[tuple[str, str, str, str]] = []
         started_flush = asyncio.Event()

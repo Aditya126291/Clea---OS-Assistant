@@ -164,7 +164,7 @@ async def _handle_run_approve(daemon: Any, conn: Any, req: Any) -> None:
             run_id=req.params.run_id,
             approval_id=req.params.approval_id,
             decision=req.params.decision,
-            scope=req.params.scope,
+            scope=out.get("scope", req.params.scope),
             resolved=True,
         ),
     )

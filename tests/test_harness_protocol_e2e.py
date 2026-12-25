@@ -1185,3 +1185,176 @@ def test_harness_once_grant_bound_to_args_and_never_leaks(tmp_path: Path) -> Non
             await daemon.stop()
 
     asyncio.run(_run())
+
+
+def test_harness_local_only_fail_closed_session_workspace_scope_and_delta_redaction(
+    tmp_path: Path,
+) -> None:
+    from unittest.mock import patch
+
+    from clea.harness.engine import HarnessEngine
+
+    calls_log: list[tuple[str, dict[str, Any]]] = []
+    ws_dir = tmp_path / "workspace"
+    ws_dir.mkdir()
+    outside_file = str(tmp_path / "outside.txt")
+    safe_file = str(ws_dir / "safe.txt")
+    registry = _build_test_registry(tmp_path, calls_log)
+
+    class _FakeCloud(LLMProvider):
+        provider_name = "gemini"
+        compact_tool_schemas = False
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        @property
+        def model_name(self) -> str:
+            return "mock-gemini"
+
+        async def stream_turn(
+            self,
+            *,
+            messages: list[Message],
+            tools: list[ToolDefinition],
+            system_prompt: str,
+        ) -> AsyncIterator[StreamChunk]:
+            self.calls += 1
+            yield StreamChunk(type="text_delta", text="CLOUD_LEAK")
+            yield StreamChunk(type="done")
+
+    async def _run() -> None:
+        store = HarnessEventStore(db_path=tmp_path / "harness.db")
+        cloud = _FakeCloud()
+        events: list[Any] = []
+
+        async def _on_event(frame: Any) -> None:
+            events.append(frame)
+
+        engine = HarnessEngine(
+            store=store,
+            registry=registry,
+            local_provider=None,
+            cloud_provider=cloud,
+            on_event=_on_event,
+        )
+        try:
+            # 1) local_only with local_provider=None MUST fail closed without calling
+            #    build_planner_provider() or cloud Gemini.
+            with patch("clea.core.task_planner.build_planner_provider", return_value=cloud) as m:
+                r1 = await engine.create_run(
+                    HarnessRunCreateParams(goal="Offline local run", model_route="local_only")
+                )
+                for _ in range(50):
+                    row = store.get_run(r1.run_id)
+                    if row and row["status"] in ("succeeded", "failed", "cancelled"):
+                        break
+                    await asyncio.sleep(0.02)
+                assert m.call_count == 0
+                assert cloud.calls == 0
+                row = store.get_run(r1.run_id)
+                assert row is not None
+                assert row["status"] == "failed"
+                assert row["goal_verified"] is False
+                assert "local provider" in str(row["error"]).lower()
+
+            # 2) Switching cloud -> local_only when local_provider=None must NOT keep
+            #    the old cloud provider attached to active.planner._provider.
+            r2 = await engine.create_run(
+                HarnessRunCreateParams(goal="Switch route", model_route="cloud"),
+                start_immediately=False,
+            )
+            await engine.set_mode(r2.run_id, model_route="local_only")
+            active2 = engine._runs[r2.run_id]
+            assert active2.provider_route == "local"
+            with patch("clea.core.task_planner.build_planner_provider", return_value=cloud) as m2:
+                await engine._execute_run(active2)
+                assert m2.call_count == 0
+                assert cloud.calls == 0
+            row2 = store.get_run(r2.run_id)
+            assert row2 is not None
+            assert row2["status"] == "failed"
+
+            # 3) session_workspace on destructive / outside-workspace call MUST downgrade
+            #    to 'once' and MUST NOT whitelist the tool for workspace writes.
+            r3 = await engine.create_run(
+                HarnessRunCreateParams(
+                    goal="Scope check",
+                    workspace_path=str(ws_dir),
+                    permission_mode="supervised",
+                    model_route="cloud",
+                ),
+                start_immediately=False,
+            )
+            req_task = asyncio.create_task(
+                engine.request_approval(
+                    r3.run_id,
+                    tool="manage_file",
+                    arguments={"action": "delete_permanent", "path": safe_file},
+                    risk_level="destructive",
+                    effective_effect="destructive",
+                    inside_workspace=True,
+                )
+            )
+            await asyncio.sleep(0.02)
+            active3 = engine._runs[r3.run_id]
+            aid = next(iter(active3.pending_approvals))
+            res = await engine.resolve_approval(r3.run_id, aid, "allow", scope="session_workspace")
+            assert res["scope"] == "once"
+            assert "manage_file" not in active3.approved_workspace_tools
+            assert await req_task == "allow"
+
+            # Also test outside-workspace write downgrades to 'once'
+            req_task2 = asyncio.create_task(
+                engine.request_approval(
+                    r3.run_id,
+                    tool="manage_file",
+                    arguments={"action": "write", "path": outside_file, "content": "x"},
+                    risk_level="reversible",
+                    effective_effect="workspace_write",
+                    inside_workspace=False,
+                )
+            )
+            await asyncio.sleep(0.02)
+            aid2 = next(iter(active3.pending_approvals))
+            # While resolving, run_snapshot must hide resolving approvals
+            active3.pending_approvals[aid2].resolving = True
+            snap_during = engine.run_snapshot(r3.run_id)
+            assert snap_during is not None
+            assert snap_during.pending_approvals == []
+            active3.pending_approvals[aid2].resolving = False
+            res2 = await engine.resolve_approval(
+                r3.run_id, aid2, "allow", scope="session_workspace"
+            )
+            assert res2["scope"] == "once"
+            assert "manage_file" not in active3.approved_workspace_tools
+            assert await req_task2 == "allow"
+
+            # 4) DeltaCoalescer emission redacts secrets split across pushed fragments
+            engine.push_delta(r3.run_id, "d1", "text", "api_key=sk-")
+            engine.push_delta(r3.run_id, "d1", "text", "1234567890123456789012345")
+            await engine.delta_coalescer.flush_all()
+            deltas = [
+                e.data.delta for e in events if getattr(e, "event", None) == "harness.item_delta"
+            ]
+            assert deltas
+            assert all("1234567890123456789012345" not in d for d in deltas)
+            assert any("[REDACTED]" in d for d in deltas)
+
+            # 5) Promoting awaiting_plan -> execute preserves prior steps_taken
+            r4 = await engine.create_run(
+                HarnessRunCreateParams(
+                    goal="Preserve steps",
+                    interaction_mode="plan",
+                    model_route="cloud",
+                ),
+                start_immediately=False,
+            )
+            store.update_run(r4.run_id, status="awaiting_plan", steps_taken=3)
+            promoted = await engine.set_mode(r4.run_id, interaction_mode="execute")
+            assert promoted is not None
+            assert engine._runs[r4.run_id].steps_taken >= 3
+        finally:
+            await engine.close()
+
+    asyncio.run(_run())

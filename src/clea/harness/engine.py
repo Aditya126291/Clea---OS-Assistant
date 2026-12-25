@@ -78,6 +78,7 @@ from clea.tools.registry import (
     ToolDefinition,
     ToolRegistry,
     _sanitize_audit_arguments,
+    _sanitize_audit_string,
     _sanitize_audit_value,
 )
 
@@ -196,6 +197,31 @@ class _MeteredProvider(LLMProvider):
             yield chunk
 
 
+class _FailClosedProvider(LLMProvider):
+    """Prevents ``TaskPlanner`` from falling back to ``build_planner_provider()``."""
+
+    provider_name = "unavailable"
+    compact_tool_schemas = False
+
+    def __init__(self, reason: str) -> None:
+        self._reason = reason
+
+    @property
+    def model_name(self) -> str:
+        return "unavailable"
+
+    async def stream_turn(
+        self,
+        *,
+        messages: list[Message],
+        tools: list[ToolDefinition],
+        system_prompt: str,
+    ) -> AsyncIterator[StreamChunk]:
+        raise RuntimeError(self._reason)
+        if False:  # pragma: no cover
+            yield StreamChunk(type="done")
+
+
 @dataclass
 class _PendingApproval:
     approval_id: str
@@ -206,6 +232,8 @@ class _PendingApproval:
     timeout_seconds: float
     reason: str
     future: asyncio.Future[ApprovalDecision]
+    effective_effect: ToolEffect = "os_mutate"
+    inside_workspace: bool | None = None
     created_at: str = field(default_factory=_utc_now_iso)
     resolving: bool = False
 
@@ -304,6 +332,7 @@ class HarnessEngine:
     async def _emit_delta_event(self, run_id: str, item_id: str, field: str, delta: str) -> None:
         run_row = self.store.get_run(run_id)
         seq = int(run_row["latest_seq"]) if run_row is not None else 0
+        safe_delta = _sanitize_audit_string(delta)
         await self._emit(
             HarnessItemDeltaEvent(
                 data=HarnessItemDeltaData(
@@ -311,7 +340,7 @@ class HarnessEngine:
                     seq=seq,
                     item_id=item_id,
                     field=field,
-                    delta=delta,
+                    delta=safe_delta,
                 )
             )
         )
@@ -498,7 +527,7 @@ class HarnessEngine:
                     "created_at": p.created_at,
                 }
                 for p in active.pending_approvals.values()
-                if not p.future.done()
+                if not p.resolving and not p.future.done()
             ]
             if active is not None
             else []
@@ -647,6 +676,8 @@ class HarnessEngine:
                 risk_level=risk,
                 timeout_seconds=self._approval_timeout,
                 reason=decision.reason,
+                effective_effect=decision.effective_effect,
+                inside_workspace=decision.inside_workspace,
             )
             if verdict != "allow":
                 ctx.block(
@@ -748,9 +779,17 @@ class HarnessEngine:
         run_id: str,
         provider: LLMProvider | None,
         provider_route: str,
-    ) -> LLMProvider | None:
+        *,
+        model_route: HarnessModelRoute = "auto",
+    ) -> LLMProvider:
         if provider is None:
-            return None
+            if model_route == "local_only":
+                return _FailClosedProvider(
+                    "Local-only mode requested, but no local provider is available."
+                )
+            return _FailClosedProvider(
+                f"No LLM provider is available for route '{provider_route}'."
+            )
 
         async def _on_usage(usage: TokenUsage) -> None:
             await self._record_usage(run_id, provider_route, usage)
@@ -763,6 +802,7 @@ class HarnessEngine:
         run_id: str,
         provider: LLMProvider | None,
         provider_route: str,
+        model_route: HarnessModelRoute = "auto",
         interaction_mode: InteractionMode,
         permission_mode: RuntimePermissionMode,
         workspace_root: Path | None,
@@ -813,7 +853,12 @@ class HarnessEngine:
                 return True
             return False
 
-        metered_provider = self._wrap_metered_provider(run_id, provider, provider_route)
+        metered_provider = self._wrap_metered_provider(
+            run_id,
+            provider,
+            provider_route,
+            model_route=model_route,
+        )
         return TaskPlanner(
             registry=self._registry,
             mcp_host=self._mcp_host,
@@ -867,6 +912,7 @@ class HarnessEngine:
             run_id=rid,
             provider=provider,
             provider_route=provider_route,
+            model_route=params.model_route,
             interaction_mode=imode,
             permission_mode=pmode,
             workspace_root=ws_root,
@@ -1157,6 +1203,7 @@ class HarnessEngine:
                     run_id=run_id,
                     provider=provider,
                     provider_route=provider_route,
+                    model_route=eff_route,
                     interaction_mode=imode,
                     permission_mode=eff_pmode,
                     workspace_root=ws_root,
@@ -1193,9 +1240,12 @@ class HarnessEngine:
             if active is not None:
                 active.model_route = model_route
                 active.provider_route = provider_route
-                metered = self._wrap_metered_provider(run_id, provider, provider_route)
-                if metered is not None:
-                    active.planner._provider = metered
+                active.planner._provider = self._wrap_metered_provider(
+                    run_id,
+                    provider,
+                    provider_route,
+                    model_route=model_route,
+                )
 
         if promote_to_execute and active is not None:
             updates["status"] = "running"
@@ -1221,13 +1271,14 @@ class HarnessEngine:
                 run_id=run_id,
                 provider=provider,
                 provider_route=provider_route,
+                model_route=active.model_route,
                 interaction_mode=active.interaction_mode,
                 permission_mode=active.permission_mode,
                 workspace_root=active.workspace_root,
                 max_steps=active.max_steps,
                 hook_pipeline=self._build_run_hook_pipeline(active),
             )
-            active.steps_taken = 0
+            active.steps_taken = max(active.steps_taken, int(run_raw.get("steps_taken") or 0))
             active.cancel_requested = False
             active.task = asyncio.create_task(
                 self._execute_run(active),
@@ -1247,6 +1298,8 @@ class HarnessEngine:
         risk_level: RiskTier,
         timeout_seconds: float | None = None,
         reason: str = "",
+        effective_effect: ToolEffect = "os_mutate",
+        inside_workspace: bool | None = None,
     ) -> ApprovalDecision:
         """Pause *run_id* on a run-scoped approval future until resolved or timed out."""
         active = self._runs.get(run_id)
@@ -1267,6 +1320,8 @@ class HarnessEngine:
             timeout_seconds=timeout,
             reason=reason,
             future=fut,
+            effective_effect=effective_effect,
+            inside_workspace=inside_workspace,
         )
         active.pending_approvals[approval_id] = pending
 
@@ -1433,15 +1488,22 @@ class HarnessEngine:
                 "error": f"Unknown or already resolved approval '{approval_id}'.",
             }
         pending.resolving = True
-        if decision == "allow" and scope == "session_workspace":
+        effective_scope: HarnessApprovalScope = "once"
+        if (
+            decision == "allow"
+            and scope == "session_workspace"
+            and pending.effective_effect == "workspace_write"
+            and pending.inside_workspace is True
+        ):
             active.approved_workspace_tools.add(pending.tool)
+            effective_scope = "session_workspace"
         # Emit approval_resolved BEFORE waking the waiting task so downstream tool
         # items and terminal run_updated events never overtake approval_resolved.
         await self._emit_approval_resolved(
             active,
             pending,
             decision=decision,
-            scope=scope,
+            scope=effective_scope,
             reason="user",
         )
         if not pending.future.done():
@@ -1451,7 +1513,7 @@ class HarnessEngine:
             "run_id": run_id,
             "approval_id": approval_id,
             "decision": decision,
-            "scope": scope,
+            "scope": effective_scope,
             "resolved": True,
         }
 
