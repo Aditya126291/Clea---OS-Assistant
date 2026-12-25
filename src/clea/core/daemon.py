@@ -101,6 +101,13 @@ from clea.core.protocol import (
 )
 from clea.core.sessions import Session, SessionManager
 from clea.core.task_planner import TaskPlanner
+from clea.harness import (
+    HARNESS_READONLY_METHODS,
+    HarnessEngine,
+    HarnessEventStore,
+    LiveEventQueueCoalescer,
+    dispatch_harness_request,
+)
 from clea.mcp.host import McpClientHost
 from clea.memory.consolidation import ConsolidationManager
 from clea.memory.database import is_synthetic_episodic_session, normalize_fact_category
@@ -242,6 +249,7 @@ _CONCURRENT_READONLY_METHODS = frozenset(
         "workspace.git_inspect",
         "os.read_clipboard",
     }
+    | HARNESS_READONLY_METHODS
 )
 
 ServerFrameOut = Any  # any ResponseFrame or event model; all are pydantic models
@@ -370,6 +378,8 @@ class CleaDaemon:
         task_planner: TaskPlanner | None = None,
         planner_provider: LLMProvider | None = None,
         consolidation_provider: LLMProvider | None = None,
+        harness_store: HarnessEventStore | None = None,
+        harness_engine: HarnessEngine | None = None,
     ) -> None:
         self.host = _validate_localhost(host)
         self.port = port
@@ -544,6 +554,22 @@ class CleaDaemon:
         )
         if getattr(self.agent, "task_planner", None) is None:
             self.agent.task_planner = self.task_planner
+        self._harness_event_coalescer = LiveEventQueueCoalescer()
+        self._harness_flush_task: asyncio.Task[None] | None = None
+        self.harness_store: HarnessEventStore = harness_store or HarnessEventStore(
+            db_path=data_base_dir / "harness.db"
+        )
+        self.harness_engine: HarnessEngine = harness_engine or HarnessEngine(
+            store=self.harness_store,
+            registry=self.agent.registry,
+            mcp_host=self.mcp_host,
+            local_provider=resolved_planner_provider,
+            cloud_provider=self.agent.provider,
+            audit_logger=self.agent.registry._audit,
+            on_event=self._emit_harness_event,
+            on_cancel_inflight=self._cancel_inflight_from_planner,
+            approval_timeout=self.approval_timeout,
+        )
 
     async def _run_memory_io(self, func: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
         """Run blocking memory/storage I/O on the store's managed thread pool."""
@@ -664,6 +690,15 @@ class CleaDaemon:
             except Exception as exc:
                 logger.warning("Failed pruning diagnostic logs on daemon startup: %s", exc)
             self._reconcile_orphaned_tasks()
+            try:
+                reconciled_runs = self.harness_engine.reconcile_startup()
+                if reconciled_runs:
+                    logger.info(
+                        "Reconciled %d orphaned harness run(s) on startup.",
+                        len(reconciled_runs),
+                    )
+            except Exception as exc:
+                logger.warning("Failed reconciling orphaned harness runs on startup: %s", exc)
             with contextlib.suppress(Exception):
                 self.clipboard_service.poll_sequence()
             with contextlib.suppress(Exception):
@@ -735,6 +770,8 @@ class CleaDaemon:
             with contextlib.suppress(Exception):
                 await asyncio.to_thread(self._shutdown_bg_persist_executor)
             with contextlib.suppress(Exception):
+                await self.harness_engine.close()
+            with contextlib.suppress(Exception):
                 await asyncio.to_thread(self.agent.memory.close)
             auth.remove_token(self.token_file, self.token)
             self._instance_lock.release()
@@ -769,6 +806,14 @@ class CleaDaemon:
         self._stopping = True
         with contextlib.suppress(Exception):
             await self.task_planner.cancel_all(reason="daemon_shutdown")
+        with contextlib.suppress(Exception):
+            await self.harness_engine.close()
+        if self._harness_flush_task is not None and not self._harness_flush_task.done():
+            self._harness_flush_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._harness_flush_task
+        self._harness_flush_task = None
+        self._harness_event_coalescer.drain()
         with contextlib.suppress(Exception):
             await self.mcp_host.stop()
         with contextlib.suppress(Exception):
@@ -1781,6 +1826,34 @@ class CleaDaemon:
         """Broadcast compact TaskPlanner progress notifications to connected UI surfaces."""
         with contextlib.suppress(Exception):
             await self._broadcast(TaskProgressEvent(data=progress))
+
+    async def _flush_harness_events(self) -> None:
+        try:
+            await asyncio.sleep(0)
+            while True:
+                frames = self._harness_event_coalescer.drain()
+                if not frames:
+                    break
+                for frame in frames:
+                    with contextlib.suppress(Exception):
+                        await self._broadcast(frame)
+        finally:
+            self._harness_flush_task = None
+
+    async def _emit_harness_event(self, frame: ServerFrameOut) -> None:
+        """Queue and coalesce outbound ``harness.*`` events before broadcasting to WS clients."""
+        if not self._connections:
+            return
+        self._harness_event_coalescer.push(frame)
+        if self._harness_flush_task is None or self._harness_flush_task.done():
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+            self._harness_flush_task = loop.create_task(
+                self._flush_harness_events(),
+                name="harness-event-flush",
+            )
 
     async def _cancel_inflight_from_planner(self, reason: str) -> None:
         """Abort any active OS input actions when TaskPlanner cancels a task."""
@@ -2929,6 +3002,8 @@ class CleaDaemon:
             await self._handle_task_cancel(conn, req)
         elif method == "mcp.list_servers":
             await self._handle_mcp_list_servers(conn, req)
+        elif method.startswith("harness."):
+            await dispatch_harness_request(self, conn, req)
 
     async def _perform_conversation_delete(
         self,
@@ -6184,6 +6259,8 @@ def build_daemon(
     task_planner: TaskPlanner | None = None,
     planner_provider: LLMProvider | None = None,
     consolidation_provider: LLMProvider | None = None,
+    harness_store: HarnessEventStore | None = None,
+    harness_engine: HarnessEngine | None = None,
 ) -> CleaDaemon:
     """Assemble a CleaDaemon wired with default memory, tools, and Gemini provider."""
     resolved_memory = memory or MemoryStore()
@@ -6283,6 +6360,8 @@ def build_daemon(
         task_planner=task_planner,
         planner_provider=resolved_planner_provider,
         consolidation_provider=resolved_consolidation_provider,
+        harness_store=harness_store,
+        harness_engine=harness_engine,
     )
 
 
