@@ -1899,18 +1899,29 @@ class CleaDaemon:
     async def _handle_task_run(self, conn: _Connection, req: Any) -> None:
         ws = conn.ws
         p = req.params
+        is_voice_originated = bool(p.call_id) or bool(getattr(conn, "is_voice", False))
         try:
-            result = await self.task_planner.run_task(
-                p.goal,
-                task_id=p.task_id,
-                max_steps=p.max_steps,
-            )
+            if is_voice_originated:
+                result = await self.harness_engine.run_task_as_harness(
+                    goal=p.goal,
+                    task_id=p.task_id,
+                    max_steps=p.max_steps,
+                    provider_override=getattr(self.task_planner, "_provider", None),
+                    on_progress=self._emit_task_progress,
+                )
+            else:
+                result = await self.task_planner.run_task(
+                    p.goal,
+                    task_id=p.task_id,
+                    max_steps=p.max_steps,
+                )
         except Exception as exc:
             self._audit_log(
                 "task_run",
                 task_id=p.task_id or "unknown",
                 status="error",
                 goal_verified=False,
+                voice_harness=is_voice_originated,
                 error=f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__,
             )
             raise
@@ -1923,13 +1934,23 @@ class CleaDaemon:
             steps_taken=result.steps_taken,
             used_tiers=result.used_tiers,
             abort_reason=result.abort_reason,
+            voice_harness=is_voice_originated,
         )
         await self._respond(ws, req, result)
 
     async def _handle_task_steer(self, conn: _Connection, req: Any) -> None:
         ws = conn.ws
         p = req.params
-        out = await self.task_planner.steer(p.task_id, p.instruction)
+        if p.task_id in self.harness_engine.active_run_ids():
+            out = await self.harness_engine.steer_run(p.task_id, p.instruction)
+            out = {
+                "ok": bool(out.get("ok", False)),
+                "task_id": p.task_id,
+                "accepted": bool(out.get("accepted", False)),
+                "message": str(out.get("message") or ""),
+            }
+        else:
+            out = await self.task_planner.steer(p.task_id, p.instruction)
         self._audit_log(
             "task_steer",
             task_id=p.task_id,
@@ -1941,7 +1962,16 @@ class CleaDaemon:
     async def _handle_task_cancel(self, conn: _Connection, req: Any) -> None:
         ws = conn.ws
         p = req.params
-        out = await self.task_planner.cancel(p.task_id, reason=p.reason)
+        if p.task_id in self.harness_engine.active_run_ids():
+            out = await self.harness_engine.cancel_run(p.task_id, reason=p.reason)
+            out = {
+                "ok": bool(out.get("ok", False)),
+                "task_id": p.task_id,
+                "cancelled": bool(out.get("cancelled", False)),
+                "message": str(out.get("message") or ""),
+            }
+        else:
+            out = await self.task_planner.cancel(p.task_id, reason=p.reason)
         self._audit_log(
             "task_cancel",
             task_id=p.task_id,
