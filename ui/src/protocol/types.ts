@@ -643,7 +643,7 @@ export interface MethodResultMap {
 export type ConnectionState =
   "idle" | "connecting" | "connected" | "reconnecting" | "daemon_offline" | "auth_error";
 
-export type AppView = "chat" | "activity" | "memory" | "settings" | "voice";
+export type AppView = UiView;
 
 export interface ToolCallItem {
   callId: string;

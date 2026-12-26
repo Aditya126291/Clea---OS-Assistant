@@ -1,0 +1,235 @@
+import { AlertCircle, ArrowUp, Cpu, Layers, Loader2, RefreshCw, Shield } from "lucide-react";
+import { useCallback, useLayoutEffect, useRef } from "react";
+import { Button } from "@/components/ui/button";
+import {
+  useHarnessActiveRunId,
+  useHarnessRunItemIds,
+  useHarnessStore,
+} from "@/protocol/harnessStore";
+import { TimelineItemRow } from "./TimelineItemRow";
+
+export interface ExecutionTimelineProps {
+  onSelectItem: (itemId: string) => void;
+  onApprovePlan: () => void;
+  onOpenCommandOutput: (itemId: string) => void;
+  onInspectDiff: (itemId: string) => void;
+}
+
+export function ExecutionTimeline({
+  onSelectItem,
+  onApprovePlan,
+  onOpenCommandOutput,
+  onInspectDiff,
+}: ExecutionTimelineProps) {
+  const activeRunId = useHarnessActiveRunId();
+  const itemIds = useHarnessRunItemIds(activeRunId);
+  const selectedItemId = useHarnessStore((s) => s.selectedItemId);
+  const runStatus = useHarnessStore((s) =>
+    activeRunId ? s.runsById[activeRunId]?.status : undefined,
+  );
+  const runSnapshotLoading = useHarnessStore((s) => s.runSnapshotLoading);
+  const runSnapshotError = useHarnessStore((s) => s.runSnapshotError);
+  const hasOlder = useHarnessStore((s) =>
+    activeRunId ? Boolean(s.hasOlderByRun[activeRunId]) : false,
+  );
+  const historyStatus = useHarnessStore((s) =>
+    activeRunId ? (s.historyStatusByRun[activeRunId] ?? "idle") : "idle",
+  );
+  const historyError = useHarnessStore((s) =>
+    activeRunId ? (s.historyErrorByRun[activeRunId] ?? null) : null,
+  );
+  const openRun = useHarnessStore((s) => s.openRun);
+  const loadOlderHistory = useHarnessStore((s) => s.loadOlderHistory);
+
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const prevScrollAnchorRef = useRef<{ runId: string; scrollHeight: number } | null>(null);
+  const wasLoadingHistoryRef = useRef(false);
+
+  const handleLoadOlder = useCallback(() => {
+    if (!activeRunId) return;
+    const container = scrollContainerRef.current;
+    if (container) {
+      prevScrollAnchorRef.current = {
+        runId: activeRunId,
+        scrollHeight: container.scrollHeight,
+      };
+    }
+    void loadOlderHistory(activeRunId);
+  }, [activeRunId, loadOlderHistory]);
+
+  useLayoutEffect(() => {
+    const container = scrollContainerRef.current;
+    const anchor = prevScrollAnchorRef.current;
+    if (historyStatus === "loading") {
+      wasLoadingHistoryRef.current = true;
+      return;
+    }
+    if (historyStatus === "error" || (anchor && anchor.runId !== activeRunId)) {
+      prevScrollAnchorRef.current = null;
+      wasLoadingHistoryRef.current = false;
+      return;
+    }
+    if (container && anchor && wasLoadingHistoryRef.current && historyStatus === "idle") {
+      const delta = container.scrollHeight - anchor.scrollHeight;
+      if (delta > 0) {
+        container.scrollTop += delta;
+      }
+      prevScrollAnchorRef.current = null;
+      wasLoadingHistoryRef.current = false;
+    }
+  }, [activeRunId, itemIds.length, historyStatus]);
+
+  const handleScroll = useCallback(() => {
+    if (!activeRunId || !hasOlder || historyStatus !== "idle") return;
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    if (container.scrollTop <= 48) {
+      handleLoadOlder();
+    }
+  }, [activeRunId, hasOlder, historyStatus, handleLoadOlder]);
+
+  if (!activeRunId) {
+    return (
+      <div
+        data-testid="harness-empty-state"
+        className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-6 py-12 text-center"
+      >
+        <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-2xl border border-[var(--border-strong)] bg-[var(--surface)] shadow-xs">
+          <Layers className="h-5 w-5 text-[var(--text-muted)]" aria-hidden="true" />
+        </div>
+        <h2 className="text-base font-semibold tracking-tight text-[var(--text)]">
+          Clea Execution Cockpit
+        </h2>
+        <p className="mt-1.5 max-w-md text-xs leading-relaxed text-[var(--text-subtle)]">
+          Run structured multi-step desktop, browser, and workspace tasks with live DOM/UIA
+          inspection, 4-tier permission policies, and local-first qwen3.5:4b planning.
+        </p>
+        <div className="mt-5 grid max-w-lg grid-cols-1 gap-2 sm:grid-cols-2 text-left">
+          <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3">
+            <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--text)]">
+              <Cpu className="h-3.5 w-3.5 text-[var(--ring)]" aria-hidden="true" />
+              <span>Local-First Budget</span>
+            </div>
+            <p className="mt-1 text-[11px] text-[var(--text-subtle)]">
+              Tracks live qwen3.5:4b 16K context utilization with deterministic cloud fallback.
+            </p>
+          </div>
+          <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3">
+            <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--text)]">
+              <Shield className="h-3.5 w-3.5 text-[var(--success)]" aria-hidden="true" />
+              <span>Verification-First</span>
+            </div>
+            <p className="mt-1 text-[11px] text-[var(--text-subtle)]">
+              Inspect every b#/e#/o#/v# step, approve mutations inline, or steer mid-flight.
+            </p>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (runSnapshotLoading && itemIds.length === 0) {
+    return (
+      <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-6 py-12 text-xs text-[var(--text-subtle)]">
+        <Loader2 className="h-5 w-5 animate-spin text-[var(--text-muted)]" aria-hidden="true" />
+        <span>Loading run timeline…</span>
+      </div>
+    );
+  }
+
+  if (runSnapshotError && itemIds.length === 0) {
+    return (
+      <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-6 py-12 text-center">
+        <div
+          role="alert"
+          className="flex items-center gap-2 rounded-lg border border-red-500/35 bg-red-500/10 px-4 py-2.5 text-xs text-[var(--danger)]"
+        >
+          <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
+          <span>{runSnapshotError}</span>
+        </div>
+        <Button size="sm" variant="outline" onClick={() => void openRun(activeRunId)}>
+          <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+          Retry
+        </Button>
+      </div>
+    );
+  }
+
+  const canApprovePlan = runStatus === "awaiting_plan";
+
+  return (
+    <div
+      ref={scrollContainerRef}
+      onScroll={handleScroll}
+      aria-label="Execution timeline"
+      data-testid="harness-execution-timeline"
+      className="min-h-0 flex-1 overflow-y-auto px-5 py-4"
+    >
+      <div className="mx-auto max-w-3xl space-y-2.5">
+        {(hasOlder || historyStatus === "error") && (
+          <div
+            data-testid="harness-history-pagination"
+            data-history-status={historyStatus}
+            className="flex flex-col items-center gap-2 pb-2"
+          >
+            {historyStatus === "error" ? (
+              <div
+                role="alert"
+                className="flex items-center gap-2 rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-1.5 text-xs text-[var(--danger)]"
+              >
+                <span>{historyError || "Failed to load earlier steps."}</span>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={handleLoadOlder}
+                  className="h-6 px-2 text-[11px]"
+                >
+                  Retry
+                </Button>
+              </div>
+            ) : (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={historyStatus === "loading"}
+                onClick={handleLoadOlder}
+                className="h-7 gap-1.5 text-xs"
+              >
+                {historyStatus === "loading" ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                    Loading earlier steps…
+                  </>
+                ) : (
+                  <>
+                    <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
+                    Load earlier steps
+                  </>
+                )}
+              </Button>
+            )}
+          </div>
+        )}
+
+        {itemIds.length === 0 ? (
+          <div className="rounded-lg border border-dashed border-[var(--border)] px-4 py-8 text-center text-xs text-[var(--text-subtle)]">
+            Waiting for timeline events…
+          </div>
+        ) : (
+          itemIds.map((itemId) => (
+            <TimelineItemRow
+              key={itemId}
+              itemId={itemId}
+              isSelected={selectedItemId === itemId}
+              canApprovePlan={canApprovePlan}
+              onSelectItem={onSelectItem}
+              onApprovePlan={onApprovePlan}
+              onOpenCommandOutput={onOpenCommandOutput}
+              onInspectDiff={onInspectDiff}
+            />
+          ))
+        )}
+      </div>
+    </div>
+  );
+}

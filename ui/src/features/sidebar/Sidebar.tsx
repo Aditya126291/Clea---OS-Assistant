@@ -5,6 +5,7 @@ import {
   Command,
   Download,
   Edit2,
+  Layers,
   MessageSquare,
   MessageSquarePlus,
   Monitor,
@@ -29,6 +30,7 @@ import type { AppView, ConversationSummary } from "@/protocol/types";
 
 const NAV_ITEMS: { id: AppView; label: string; icon: typeof MessageSquare }[] = [
   { id: "chat", label: "Chat", icon: MessageSquare },
+  { id: "harness", label: "Harness", icon: Layers },
   { id: "activity", label: "Activity", icon: Activity },
   { id: "memory", label: "Memory", icon: BookOpen },
   { id: "settings", label: "Settings", icon: Settings },

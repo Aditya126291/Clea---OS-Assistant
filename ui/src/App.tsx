@@ -4,6 +4,7 @@ import { ActivityView } from "@/features/activity/ActivityView";
 import { ChatView } from "@/features/chat/ChatView";
 import { CommandPalette } from "@/features/command-palette/CommandPalette";
 import { DaemonOfflineScreen } from "@/features/connection/DaemonOfflineScreen";
+import { HarnessView } from "@/features/harness/HarnessView";
 import { MemoryView } from "@/features/memory/MemoryView";
 import { QuickAskWindow } from "@/features/quick-ask/QuickAskWindow";
 import { SettingsView } from "@/features/settings/SettingsView";
@@ -105,6 +106,7 @@ function CleaShell() {
         )}
         <div className="min-h-0 flex-1 overflow-hidden">
           {activeView === "chat" && <ChatView />}
+          {activeView === "harness" && <HarnessView />}
           {activeView === "activity" && <ActivityView />}
           {activeView === "memory" && <MemoryView />}
           {activeView === "settings" && <SettingsView />}

@@ -5,6 +5,7 @@ import {
   BookOpen,
   Download,
   Edit2,
+  Layers,
   MessageSquare,
   MessageSquarePlus,
   Pin,
@@ -154,6 +155,13 @@ export function CommandPalette() {
               >
                 <MessageSquare className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
                 Go to Chat
+              </Command.Item>
+              <Command.Item
+                onSelect={() => runAndClose(() => setActiveView("harness"))}
+                className="flex cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-2 text-sm text-[var(--text)] aria-selected:bg-[var(--bg-subtle)]"
+              >
+                <Layers className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
+                Open Harness Cockpit
               </Command.Item>
               <Command.Item
                 onSelect={() => runAndClose(() => setActiveView("activity"))}
