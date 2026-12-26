@@ -113,7 +113,11 @@ export interface CleaStoreState {
   clearError: () => void;
 
   newSession: (options?: { preserveView?: boolean }) => Promise<void>;
-  sendMessage: (text: string, image?: ChatImageAttachment) => Promise<void>;
+  sendMessage: (
+    text: string,
+    image?: ChatImageAttachment,
+    options?: { preserveView?: boolean },
+  ) => Promise<void>;
   respondApproval: (approvalId: string, decision: ApprovalDecision) => Promise<void>;
 
   loadConversations: (options?: { trailing?: boolean }) => Promise<void>;
@@ -797,7 +801,11 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
     }
   },
 
-  sendMessage: async (rawText: string, image?: ChatImageAttachment) => {
+  sendMessage: async (
+    rawText: string,
+    image?: ChatImageAttachment,
+    options?: { preserveView?: boolean },
+  ) => {
     const text = rawText.trim();
     if ((!text && !image) || get().sending || !activeClient?.isConnected) return;
 
@@ -845,7 +853,7 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
 
     set((state) => ({
       selectedConversation: null,
-      activeView: "chat",
+      activeView: options?.preserveView ? state.activeView : "chat",
       sending: true,
       lastError: null,
       messages: [...state.messages, userMsg, assistantMsg],
