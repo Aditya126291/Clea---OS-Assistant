@@ -174,6 +174,7 @@ def test_all_required_event_types_exist_and_roundtrip() -> None:
         "harness.command_output",
         "harness.approval_requested",
         "harness.approval_resolved",
+        "harness.checkpoint_captured",
     }
     assert set(EVENT_NAMES) == required
 
@@ -304,6 +305,11 @@ def test_every_method_has_a_result_model() -> None:
             (
                 "harness.run_approve",
                 {"run_id": "r1", "approval_id": "a1", "decision": "allow"},
+            ),
+            ("harness.checkpoint_diff", {"run_id": "r1"}),
+            (
+                "harness.checkpoint_rollback",
+                {"run_id": "r1", "checkpoint_id": "ckpt-1", "confirm": False},
             ),
         ]
     }

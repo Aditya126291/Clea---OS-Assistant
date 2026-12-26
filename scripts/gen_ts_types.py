@@ -77,6 +77,11 @@ from clea.core.protocol import (  # noqa: E402
     HarnessApprovalResolvedData,
     HarnessApprovalResolvedEvent,
     HarnessApprovalScope,
+    HarnessCheckpointCapturedData,
+    HarnessCheckpointCapturedEvent,
+    HarnessCheckpointDiffRequest,
+    HarnessCheckpointItem,
+    HarnessCheckpointRollbackRequest,
     HarnessCommandOutputData,
     HarnessCommandOutputEvent,
     HarnessCommandStream,
@@ -343,6 +348,9 @@ def build_json_schema() -> dict[str, Any]:
         harness_run_cancel_request: HarnessRunCancelRequest
         harness_run_set_mode_request: HarnessRunSetModeRequest
         harness_run_approve_request: HarnessRunApproveRequest
+        harness_checkpoint_diff_request: HarnessCheckpointDiffRequest
+        harness_checkpoint_rollback_request: HarnessCheckpointRollbackRequest
+        harness_checkpoint_item: HarnessCheckpointItem
         harness_token_budget: HarnessTokenBudget
         harness_run_summary: HarnessRunSummary
         harness_timeline_item: HarnessTimelineItem
@@ -390,6 +398,8 @@ def build_json_schema() -> dict[str, Any]:
         harness_approval_requested_data: HarnessApprovalRequestedData
         harness_approval_resolved_event: HarnessApprovalResolvedEvent
         harness_approval_resolved_data: HarnessApprovalResolvedData
+        harness_checkpoint_captured_event: HarnessCheckpointCapturedEvent
+        harness_checkpoint_captured_data: HarnessCheckpointCapturedData
         conversation_updated_data: ConversationUpdatedData
         conversation_deleted_data: ConversationDeletedData
         ui_navigate_data: UiNavigateData

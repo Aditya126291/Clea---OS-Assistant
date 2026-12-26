@@ -6,6 +6,8 @@ from typing import Any
 
 from clea.core.protocol import (
     METHOD_RESULTS,
+    HarnessCheckpointDiffResult,
+    HarnessCheckpointRollbackResult,
     HarnessRunApproveResult,
     HarnessRunCancelResult,
     HarnessRunCreateResult,
@@ -18,6 +20,7 @@ HARNESS_READONLY_METHODS: frozenset[str] = frozenset(
         "harness.shell_snapshot",
         "harness.run_snapshot",
         "harness.run_history_page",
+        "harness.checkpoint_diff",
     }
 )
 
@@ -28,6 +31,7 @@ HARNESS_METHODS: frozenset[str] = HARNESS_READONLY_METHODS | frozenset(
         "harness.run_cancel",
         "harness.run_set_mode",
         "harness.run_approve",
+        "harness.checkpoint_rollback",
     }
 )
 
@@ -170,6 +174,46 @@ async def _handle_run_approve(daemon: Any, conn: Any, req: Any) -> None:
     )
 
 
+async def _handle_checkpoint_diff(daemon: Any, conn: Any, req: Any) -> None:
+    result = await daemon.harness_engine.get_checkpoint_diff(
+        req.params.run_id,
+        checkpoint_id=req.params.checkpoint_id,
+        max_lines=req.params.max_lines,
+    )
+    if not result.ok:
+        await daemon._respond(
+            conn.ws,
+            req,
+            error=result.error or "Failed to load checkpoint diff.",
+        )
+        return
+    result_model = METHOD_RESULTS.get("harness.checkpoint_diff", HarnessCheckpointDiffResult)
+    await daemon._respond(conn.ws, req, result_model.model_validate(result.model_dump()))
+
+
+async def _handle_checkpoint_rollback(daemon: Any, conn: Any, req: Any) -> None:
+    result = await daemon.harness_engine.rollback_checkpoint(
+        req.params.run_id,
+        req.params.checkpoint_id,
+        confirm=req.params.confirm,
+        expected_current_ref=req.params.expected_current_ref,
+    )
+    daemon._audit_log(
+        "harness_checkpoint_rollback",
+        run_id=req.params.run_id,
+        checkpoint_id=req.params.checkpoint_id,
+        confirm=bool(req.params.confirm),
+        ok=bool(result.ok),
+        rolled_back=bool(result.rolled_back),
+        file_count=len(result.restored_files),
+    )
+    result_model = METHOD_RESULTS.get(
+        "harness.checkpoint_rollback",
+        HarnessCheckpointRollbackResult,
+    )
+    await daemon._respond(conn.ws, req, result_model.model_validate(result.model_dump()))
+
+
 _HANDLERS = {
     "harness.shell_snapshot": _handle_shell_snapshot,
     "harness.run_snapshot": _handle_run_snapshot,
@@ -179,6 +223,8 @@ _HANDLERS = {
     "harness.run_cancel": _handle_run_cancel,
     "harness.run_set_mode": _handle_run_set_mode,
     "harness.run_approve": _handle_run_approve,
+    "harness.checkpoint_diff": _handle_checkpoint_diff,
+    "harness.checkpoint_rollback": _handle_checkpoint_rollback,
 }
 
 

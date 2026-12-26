@@ -4,6 +4,9 @@ import type {
   ApprovalDecision,
   CleaEvent,
   HarnessApprovalScope,
+  HarnessCheckpointDiffResult,
+  HarnessCheckpointItem,
+  HarnessCheckpointRollbackResult,
   HarnessCommandOutputData,
   HarnessCommandStream,
   HarnessInteractionMode,
@@ -90,6 +93,13 @@ export interface HarnessStoreState {
 
   tokenBudgetByRun: Record<string, HarnessTokenBudget>;
   artifactsByRun: Record<string, Record<string, unknown>>;
+  checkpointsByRun: Record<string, HarnessCheckpointItem[]>;
+  checkpointDiffByRun: Record<string, HarnessCheckpointDiffResult | null>;
+  checkpointDiffLoadingByRun: Record<string, boolean>;
+  checkpointDiffLoadingIdByRun: Record<string, string | null>;
+  checkpointDiffErrorByRun: Record<string, string | null>;
+  checkpointRollbackPendingByRun: Record<string, boolean>;
+  checkpointRollbackErrorByRun: Record<string, string | null>;
   hasOlderByRun: Record<string, boolean>;
   nextBeforeSeqByRun: Record<string, number | null>;
   historyStatusByRun: Record<string, HarnessHistoryLoadState>;
@@ -122,6 +132,17 @@ export interface HarnessStoreState {
     decision: ApprovalDecision,
     scope?: HarnessApprovalScope,
   ) => Promise<boolean>;
+  loadCheckpointDiff: (
+    runId: string,
+    checkpointId?: string,
+    maxLines?: number,
+  ) => Promise<HarnessCheckpointDiffResult | null>;
+  rollbackCheckpoint: (
+    runId: string,
+    checkpointId: string,
+    confirm: boolean,
+    expectedCurrentRef?: string,
+  ) => Promise<HarnessCheckpointRollbackResult | null>;
 
   startNewRunDraft: (prefill?: {
     goal?: string;
@@ -140,6 +161,7 @@ export interface HarnessStoreState {
 
 const EMPTY_STRING_ARRAY: string[] = [];
 const EMPTY_APPROVALS: HarnessPendingApproval[] = [];
+const EMPTY_CHECKPOINTS: HarnessCheckpointItem[] = [];
 
 const DEFAULT_DRAFT: HarnessDraftConfig = {
   goal: "",
@@ -152,6 +174,8 @@ const DEFAULT_DRAFT: HarnessDraftConfig = {
 
 let boundClient: CleaClient | null = null;
 let openRunEpoch = 0;
+let checkpointDiffEpoch = 0;
+const checkpointDiffEpochByRun: Record<string, number> = {};
 let shellLoadEpoch = 0;
 let historyEpochByRun: Record<string, number> = {};
 let pendingShellLoadOnConnect = false;
@@ -421,6 +445,13 @@ function makeInitialState() {
 
     tokenBudgetByRun: {} as Record<string, HarnessTokenBudget>,
     artifactsByRun: {} as Record<string, Record<string, unknown>>,
+    checkpointsByRun: {} as Record<string, HarnessCheckpointItem[]>,
+    checkpointDiffByRun: {} as Record<string, HarnessCheckpointDiffResult | null>,
+    checkpointDiffLoadingByRun: {} as Record<string, boolean>,
+    checkpointDiffLoadingIdByRun: {} as Record<string, string | null>,
+    checkpointDiffErrorByRun: {} as Record<string, string | null>,
+    checkpointRollbackPendingByRun: {} as Record<string, boolean>,
+    checkpointRollbackErrorByRun: {} as Record<string, string | null>,
     hasOlderByRun: {} as Record<string, boolean>,
     nextBeforeSeqByRun: {} as Record<string, number | null>,
     historyStatusByRun: {} as Record<string, HarnessHistoryLoadState>,
@@ -586,6 +617,10 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
           artifactsByRun: {
             ...state.artifactsByRun,
             [runId]: (res.artifacts as Record<string, unknown> | undefined) ?? {},
+          },
+          checkpointsByRun: {
+            ...state.checkpointsByRun,
+            [runId]: res.checkpoints ?? EMPTY_CHECKPOINTS,
           },
           hasOlderByRun: { ...state.hasOlderByRun, [runId]: Boolean(res.has_older) },
           nextBeforeSeqByRun: {
@@ -884,6 +919,98 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
     }
   },
 
+  loadCheckpointDiff: async (runId, checkpointId, maxLines = 4000) => {
+    const client = boundClient;
+    if (!client?.isConnected) return null;
+    const reqEpoch = ++checkpointDiffEpoch;
+    checkpointDiffEpochByRun[runId] = reqEpoch;
+    set((state) => ({
+      checkpointDiffLoadingByRun: { ...state.checkpointDiffLoadingByRun, [runId]: true },
+      checkpointDiffLoadingIdByRun: {
+        ...state.checkpointDiffLoadingIdByRun,
+        [runId]: checkpointId ?? null,
+      },
+      checkpointDiffErrorByRun: { ...state.checkpointDiffErrorByRun, [runId]: null },
+    }));
+    try {
+      const res = await client.request("harness.checkpoint_diff", {
+        run_id: runId,
+        checkpoint_id: checkpointId ?? null,
+        max_lines: maxLines,
+      });
+      if (checkpointDiffEpochByRun[runId] !== reqEpoch) {
+        return null;
+      }
+      set((state) => ({
+        checkpointDiffByRun: { ...state.checkpointDiffByRun, [runId]: res },
+        checkpointDiffLoadingByRun: { ...state.checkpointDiffLoadingByRun, [runId]: false },
+        checkpointDiffLoadingIdByRun: { ...state.checkpointDiffLoadingIdByRun, [runId]: null },
+        checkpointDiffErrorByRun: { ...state.checkpointDiffErrorByRun, [runId]: null },
+      }));
+      return res;
+    } catch (err) {
+      if (checkpointDiffEpochByRun[runId] !== reqEpoch) {
+        return null;
+      }
+      set((state) => ({
+        checkpointDiffLoadingByRun: { ...state.checkpointDiffLoadingByRun, [runId]: false },
+        checkpointDiffLoadingIdByRun: { ...state.checkpointDiffLoadingIdByRun, [runId]: null },
+        checkpointDiffErrorByRun: {
+          ...state.checkpointDiffErrorByRun,
+          [runId]: err instanceof Error ? err.message : String(err),
+        },
+      }));
+      return null;
+    }
+  },
+
+  rollbackCheckpoint: async (runId, checkpointId, confirm, expectedCurrentRef) => {
+    const client = boundClient;
+    if (!client?.isConnected) return null;
+    set((state) => ({
+      checkpointRollbackPendingByRun: {
+        ...state.checkpointRollbackPendingByRun,
+        [runId]: true,
+      },
+      checkpointRollbackErrorByRun: { ...state.checkpointRollbackErrorByRun, [runId]: null },
+    }));
+    try {
+      const res = await client.request("harness.checkpoint_rollback", {
+        run_id: runId,
+        checkpoint_id: checkpointId,
+        confirm,
+        expected_current_ref: expectedCurrentRef ?? null,
+      });
+      set((state) => ({
+        checkpointRollbackPendingByRun: {
+          ...state.checkpointRollbackPendingByRun,
+          [runId]: false,
+        },
+        checkpointRollbackErrorByRun: {
+          ...state.checkpointRollbackErrorByRun,
+          [runId]: res.ok ? null : res.error || res.message || "Rollback failed.",
+        },
+        checkpointDiffByRun:
+          res.ok && res.rolled_back
+            ? { ...state.checkpointDiffByRun, [runId]: null }
+            : state.checkpointDiffByRun,
+      }));
+      return res;
+    } catch (err) {
+      set((state) => ({
+        checkpointRollbackPendingByRun: {
+          ...state.checkpointRollbackPendingByRun,
+          [runId]: false,
+        },
+        checkpointRollbackErrorByRun: {
+          ...state.checkpointRollbackErrorByRun,
+          [runId]: err instanceof Error ? err.message : String(err),
+        },
+      }));
+      return null;
+    }
+  },
+
   startNewRunDraft: (prefill) => {
     openRunEpoch += 1;
     set((state) => ({
@@ -1157,6 +1284,27 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
         break;
       }
 
+      case "harness.checkpoint_captured": {
+        const d = event.data;
+        const runId = d.run_id;
+        const ckpt = d.checkpoint;
+        set((state) => {
+          const current = state.checkpointsByRun[runId] ?? EMPTY_CHECKPOINTS;
+          const deduped = current.filter((c) => c.checkpoint_id !== ckpt.checkpoint_id);
+          const nextCheckpoints = [ckpt, ...deduped].sort((a, b) => {
+            const turnDiff = (b.turn_index ?? 0) - (a.turn_index ?? 0);
+            if (turnDiff !== 0) return turnDiff;
+            return (b.created_at ?? "").localeCompare(a.created_at ?? "");
+          });
+          const nextSeq = Math.max(state.lastSeqByRun[runId] ?? 0, d.seq ?? 0);
+          return {
+            checkpointsByRun: { ...state.checkpointsByRun, [runId]: nextCheckpoints },
+            lastSeqByRun: { ...state.lastSeqByRun, [runId]: nextSeq },
+          };
+        });
+        break;
+      }
+
       default:
         break;
     }
@@ -1244,4 +1392,14 @@ export function useHarnessArtifacts(runId: string | null): Record<string, unknow
 
 export function useHarnessLastSeq(runId: string | null): number {
   return useHarnessStore((s) => (runId ? (s.lastSeqByRun[runId] ?? 0) : 0));
+}
+
+export function useHarnessCheckpoints(runId: string | null): HarnessCheckpointItem[] {
+  return useHarnessStore((s) =>
+    runId ? (s.checkpointsByRun[runId] ?? EMPTY_CHECKPOINTS) : EMPTY_CHECKPOINTS,
+  );
+}
+
+export function useHarnessCheckpointDiff(runId: string | null): HarnessCheckpointDiffResult | null {
+  return useHarnessStore((s) => (runId ? (s.checkpointDiffByRun[runId] ?? null) : null));
 }

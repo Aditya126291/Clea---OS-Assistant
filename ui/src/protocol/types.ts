@@ -225,6 +225,12 @@ import type {
   HarnessRunSetModeResult,
   HarnessRunApproveParams,
   HarnessRunApproveResult,
+  HarnessCheckpointItem,
+  HarnessCheckpointDiffParams,
+  HarnessCheckpointDiffResult,
+  HarnessCheckpointRollbackParams,
+  HarnessCheckpointRollbackResult,
+  HarnessCheckpointCapturedData,
   HarnessRunUpdatedData,
   HarnessItemDeltaData,
   HarnessItemUpdatedData,
@@ -460,6 +466,12 @@ export type {
   HarnessRunSetModeResult,
   HarnessRunApproveParams,
   HarnessRunApproveResult,
+  HarnessCheckpointItem,
+  HarnessCheckpointDiffParams,
+  HarnessCheckpointDiffResult,
+  HarnessCheckpointRollbackParams,
+  HarnessCheckpointRollbackResult,
+  HarnessCheckpointCapturedData,
   HarnessRunUpdatedData,
   HarnessItemDeltaData,
   HarnessItemUpdatedData,
@@ -553,6 +565,8 @@ export interface MethodParamsMap {
   "harness.run_cancel": HarnessRunCancelParams;
   "harness.run_set_mode": HarnessRunSetModeParams;
   "harness.run_approve": HarnessRunApproveParams;
+  "harness.checkpoint_diff": HarnessCheckpointDiffParams;
+  "harness.checkpoint_rollback": HarnessCheckpointRollbackParams;
 }
 
 export interface MethodResultMap {
@@ -638,6 +652,8 @@ export interface MethodResultMap {
   "harness.run_cancel": HarnessRunCancelResult;
   "harness.run_set_mode": HarnessRunSetModeResult;
   "harness.run_approve": HarnessRunApproveResult;
+  "harness.checkpoint_diff": HarnessCheckpointDiffResult;
+  "harness.checkpoint_rollback": HarnessCheckpointRollbackResult;
 }
 
 export type ConnectionState =

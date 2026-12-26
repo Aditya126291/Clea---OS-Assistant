@@ -41,6 +41,11 @@ from clea.core.protocol import (
     HarnessApprovalResolvedData,
     HarnessApprovalResolvedEvent,
     HarnessApprovalScope,
+    HarnessCheckpointCapturedData,
+    HarnessCheckpointCapturedEvent,
+    HarnessCheckpointDiffResult,
+    HarnessCheckpointItem,
+    HarnessCheckpointRollbackResult,
     HarnessCommandOutputData,
     HarnessCommandOutputEvent,
     HarnessInteractionMode,
@@ -63,11 +68,13 @@ from clea.core.protocol import (
     HarnessTokenBudget,
     RiskTier,
     TaskProgressData,
+    TaskRunResult,
     VerificationScope,
     new_id,
 )
 from clea.core.router import ModelRouter
 from clea.core.task_planner import TaskPlanner
+from clea.harness.checkpoints import CheckpointService
 from clea.harness.coalescer import DEFAULT_DELTA_FLUSH_INTERVAL_S, DeltaCoalescer
 from clea.harness.output_hub import CommandOutputHub, OutputStream
 from clea.harness.store import HarnessEventStore
@@ -261,6 +268,10 @@ class _ActiveRun:
     cancel_reason: str = "user_cancelled"
     steps_taken: int = 0
     last_verification_scope: VerificationScope = "dispatch_only"
+    baseline_ref: str | None = None
+    turn_index: int = 0
+    checkpoint_captured_this_turn: bool = False
+    external_on_progress: Callable[[TaskProgressData], Awaitable[None] | None] | None = None
 
 
 class HarnessEngine:
@@ -276,6 +287,7 @@ class HarnessEngine:
         cloud_provider: LLMProvider | None = None,
         policy_engine: RuntimePolicyEngine | None = None,
         model_router: ModelRouter | None = None,
+        checkpoint_service: CheckpointService | None = None,
         audit_logger: AuditLogger | None = None,
         on_event: EventCallback | None = None,
         on_cancel_inflight: CancelInflightCallback | None = None,
@@ -292,6 +304,7 @@ class HarnessEngine:
             default_permission_mode=RuntimePermissionMode.SUPERVISED,
         )
         self.model_router = model_router or ModelRouter.from_env()
+        self.checkpoint_service = checkpoint_service or CheckpointService(store=self.store)
         self._audit = audit_logger
         self._on_event = on_event
         self._on_cancel_inflight = on_cancel_inflight
@@ -537,6 +550,7 @@ class HarnessEngine:
             if active is not None
             else dict(self._artifacts_by_run.get(run_id, {}))
         )
+        raw_checkpoints = self.store.list_checkpoints(run_id)
         return HarnessRunSnapshotResult(
             ok=True,
             run=_dict_to_run_summary(run_raw),
@@ -547,6 +561,7 @@ class HarnessEngine:
             token_budget=self._token_budget_for_run(run_raw),
             artifacts=artifacts,
             pending_approvals=pending,
+            checkpoints=[HarnessCheckpointItem.model_validate(c) for c in raw_checkpoints],
         )
 
     def run_history_page(
@@ -624,6 +639,114 @@ class HarnessEngine:
         if model_route != "local_only" and self._cloud_provider is not None:
             return (self._cloud_provider, "cloud")
         return (None, "local")
+
+    async def _capture_workspace_checkpoint(
+        self,
+        active: _ActiveRun,
+    ) -> HarnessCheckpointItem | None:
+        """Capture an opt-in git checkpoint for a mutating workspace turn."""
+        if (
+            active.workspace_root is None
+            or active.interaction_mode is InteractionMode.PLAN
+            or active.checkpoint_captured_this_turn
+        ):
+            return None
+        from_ref = active.baseline_ref if active.turn_index == 0 else None
+        raw = await asyncio.to_thread(
+            self.checkpoint_service.capture_turn_checkpoint,
+            active.run_id,
+            active.workspace_root,
+            turn_index=active.turn_index + 1,
+            from_ref=from_ref,
+        )
+        active.checkpoint_captured_this_turn = True
+        if raw is None:
+            return None
+        active.turn_index = max(active.turn_index + 1, int(raw["turn_index"]))
+        ckpt = HarnessCheckpointItem.model_validate(raw)
+        active.artifacts["latest_checkpoint"] = ckpt.model_dump(mode="json")
+        active.artifacts["latest_diff_stat"] = ckpt.diff_stat
+        self._artifacts_by_run[active.run_id] = dict(active.artifacts)
+        files_label = ", ".join(ckpt.changed_files[:4])
+        if len(ckpt.changed_files) > 4:
+            files_label += f" (+{len(ckpt.changed_files) - 4} more)"
+        await self._persist_and_emit_item(
+            active.run_id,
+            HarnessTimelineItem(
+                item_id=ckpt.checkpoint_id,
+                kind="checkpoint",
+                status="completed",
+                title=f"Checkpoint t{ckpt.turn_index}",
+                text=ckpt.diff_stat or files_label or f"{ckpt.from_ref}..{ckpt.to_ref}",
+                result=ckpt.model_dump(mode="json"),
+            ),
+        )
+        ev = self.store.append_event(
+            active.run_id,
+            "checkpoint_captured",
+            {"checkpoint": ckpt.model_dump(mode="json")},
+            item_id=ckpt.checkpoint_id,
+        )
+        await self._emit(
+            HarnessCheckpointCapturedEvent(
+                data=HarnessCheckpointCapturedData(
+                    run_id=active.run_id,
+                    seq=int(ev["seq"]),
+                    checkpoint=ckpt,
+                )
+            )
+        )
+        return ckpt
+
+    async def get_checkpoint_diff(
+        self,
+        run_id: str,
+        *,
+        checkpoint_id: str | None = None,
+        max_lines: int = 4000,
+    ) -> HarnessCheckpointDiffResult:
+        """Compute a bounded unified diff for a run checkpoint."""
+        payload = await asyncio.to_thread(
+            self.checkpoint_service.get_diff,
+            run_id,
+            checkpoint_id,
+            max_lines=max_lines,
+        )
+        return HarnessCheckpointDiffResult.model_validate(payload.to_dict())
+
+    async def rollback_checkpoint(
+        self,
+        run_id: str,
+        checkpoint_id: str,
+        *,
+        confirm: bool = False,
+        expected_current_ref: str | None = None,
+    ) -> HarnessCheckpointRollbackResult:
+        """Perform validated destructive checkpoint rollback when ``confirm=True``."""
+        payload = await asyncio.to_thread(
+            self.checkpoint_service.rollback,
+            run_id,
+            checkpoint_id,
+            confirm=confirm,
+            expected_current_ref=expected_current_ref,
+        )
+        result = HarnessCheckpointRollbackResult.model_validate(payload.to_dict())
+        if result.ok and result.rolled_back:
+            await self._persist_and_emit_item(
+                run_id,
+                HarnessTimelineItem(
+                    item_id=f"rollback-{new_id()[:8]}",
+                    kind="checkpoint",
+                    status="completed",
+                    title=f"Rolled back to {result.from_ref}",
+                    text=result.message,
+                    result=result.model_dump(mode="json"),
+                ),
+            )
+            artifacts = dict(self._artifacts_by_run.get(run_id, {}))
+            artifacts["last_rollback"] = result.model_dump(mode="json")
+            self._artifacts_by_run[run_id] = artifacts
+        return result
 
     def _build_run_hook_pipeline(self, active: _ActiveRun) -> HookPipeline:
         pipe = HookPipeline()
@@ -765,6 +888,10 @@ class HarnessEngine:
             if updated is not None:
                 await self._emit_run_updated(updated)
 
+        async def _checkpoint_capture_hook(ctx: HookContext) -> None:
+            del ctx
+            await self._capture_workspace_checkpoint(active)
+
         pipe.add("before_tool_call", _policy_plan_and_approval, name="HarnessPolicyApprovalHook")
         pipe.add("after_tool_call", VerificationHonestyHook())
         pipe.add("after_tool_call", EscalationHintHook())
@@ -772,6 +899,7 @@ class HarnessEngine:
         pipe.add("after_tool_call", _trajectory_emit, name="HarnessTrajectoryEmitHook")
         pipe.add("on_compaction", SnapshotSupersedeHook())
         pipe.add("on_run_complete", HonestOutcomeGateHook())
+        pipe.add("on_run_complete", _checkpoint_capture_hook, name="HarnessCheckpointCaptureHook")
         return pipe
 
     def _wrap_metered_provider(
@@ -818,6 +946,13 @@ class HarnessEngine:
             )
             if updated is not None:
                 await self._emit_run_updated(updated)
+            active = active_ref[0] if active_ref else self._runs.get(run_id)
+            ext_cb = active.external_on_progress if active is not None else None
+            if ext_cb is not None:
+                with contextlib.suppress(Exception):
+                    res = ext_cb(progress)
+                    if inspect.isawaitable(res):
+                        await res
 
         def _confirm_for_run(defn: Any, args: dict[str, Any]) -> bool:
             active = active_ref[0] if active_ref else self._runs.get(run_id)
@@ -891,6 +1026,19 @@ class HarnessEngine:
         )
         imode = InteractionMode(params.interaction_mode)
         pmode = RuntimePermissionMode(params.permission_mode)
+        branch_name: str | None = None
+        baseline_ref: str | None = None
+        if ws_root is not None:
+            branch_name = await asyncio.to_thread(
+                self.checkpoint_service.get_current_branch,
+                ws_root,
+            )
+            if imode is InteractionMode.EXECUTE:
+                baseline_ref = await asyncio.to_thread(
+                    self.checkpoint_service.capture_baseline,
+                    rid,
+                    ws_root,
+                )
 
         run_raw = self.store.create_run(
             run_id=rid,
@@ -902,6 +1050,7 @@ class HarnessEngine:
             model_route=params.model_route,
             provider_route=provider_route,
             workspace_path=str(ws_root) if ws_root is not None else None,
+            branch_name=branch_name,
             source_chat_session_id=params.source_chat_session_id,
             max_steps=params.max_steps,
         )
@@ -929,6 +1078,7 @@ class HarnessEngine:
             workspace_root=ws_root,
             planner=planner,
             provider_route=provider_route,
+            baseline_ref=baseline_ref,
         )
         active.planner.hook_pipeline = self._build_run_hook_pipeline(active)
         self._runs[rid] = active
@@ -954,9 +1104,226 @@ class HarnessEngine:
         latest = self.store.get_run(rid)
         return _dict_to_run_summary(latest or run_raw)
 
+    async def run_task_as_harness(
+        self,
+        *,
+        goal: str,
+        task_id: str | None = None,
+        max_steps: int = 12,
+        title: str | None = None,
+        permission_mode: RuntimePermissionMode = RuntimePermissionMode.AUTO_SAFE,
+        model_route: HarnessModelRoute = "auto",
+        workspace_path: str | Path | None = None,
+        provider_override: LLMProvider | None = None,
+        on_progress: Callable[[TaskProgressData], Awaitable[None] | None] | None = None,
+    ) -> TaskRunResult:
+        """Execute a voice-originated ``task.run`` as a live durable ``HarnessRun``.
+
+        Streams timeline items, steering, cancellations, and destructive approvals
+        into ``HarnessView`` while returning the standard ``TaskRunResult``.
+        """
+        rid = (task_id or "").strip() or new_id()
+        safe_goal = goal.strip()
+        if provider_override is not None:
+            provider = provider_override
+            provider_route = (
+                "cloud" if getattr(provider_override, "provider_name", "") == "gemini" else "local"
+            )
+        else:
+            provider, provider_route = self._select_provider_for_route(rid, model_route)
+
+        ws_root = Path(workspace_path).expanduser().resolve() if workspace_path else None
+        branch_name: str | None = None
+        baseline_ref: str | None = None
+        if ws_root is not None:
+            branch_name = await asyncio.to_thread(
+                self.checkpoint_service.get_current_branch,
+                ws_root,
+            )
+            baseline_ref = await asyncio.to_thread(
+                self.checkpoint_service.capture_baseline,
+                rid,
+                ws_root,
+            )
+
+        run_title = (title or f"Voice: {safe_goal[:64]}").strip()
+        run_raw = self.store.create_run(
+            run_id=rid,
+            goal=safe_goal,
+            title=run_title,
+            status="running",
+            interaction_mode=InteractionMode.EXECUTE.value,
+            permission_mode=permission_mode.value,
+            model_route=model_route,
+            provider_route=provider_route,
+            workspace_path=str(ws_root) if ws_root is not None else None,
+            branch_name=branch_name,
+            max_steps=max_steps,
+        )
+        dummy_pipe = HookPipeline()
+        planner = self._make_planner_for_run(
+            run_id=rid,
+            provider=provider,
+            provider_route=provider_route,
+            model_route=model_route,
+            interaction_mode=InteractionMode.EXECUTE,
+            permission_mode=permission_mode,
+            workspace_root=ws_root,
+            max_steps=max_steps,
+            hook_pipeline=dummy_pipe,
+        )
+        active = _ActiveRun(
+            run_id=rid,
+            goal=safe_goal,
+            max_steps=max_steps,
+            interaction_mode=InteractionMode.EXECUTE,
+            permission_mode=permission_mode,
+            model_route=model_route,
+            workspace_root=ws_root,
+            planner=planner,
+            provider_route=provider_route,
+            baseline_ref=baseline_ref,
+            external_on_progress=on_progress,
+            task=None,
+        )
+        active.planner.hook_pipeline = self._build_run_hook_pipeline(active)
+        self._runs[rid] = active
+
+        await self._persist_and_emit_item(
+            rid,
+            HarnessTimelineItem(
+                item_id=f"goal-{rid[:8]}",
+                kind="user_goal",
+                status="completed",
+                title="Voice Goal",
+                text=safe_goal,
+            ),
+        )
+        await self._persist_and_emit_run_updated(rid, self.store.get_run(rid) or run_raw)
+
+        if active.cancel_requested:
+            await self.delta_coalescer.flush_run(rid)
+            await self._finalize_cancelled(active, active.cancel_reason)
+            return TaskRunResult(
+                ok=False,
+                task_id=rid,
+                status="cancelled",
+                goal_verified=False,
+                verification_scope=active.last_verification_scope,
+                summary=f"Task cancelled ({active.cancel_reason}).",
+                steps_taken=active.steps_taken,
+                abort_reason=active.cancel_reason,
+            )
+
+        started = time.perf_counter()
+        cancel_finalized = False
+        inner_task = asyncio.create_task(
+            active.planner.run_task(
+                active.goal,
+                task_id=rid,
+                max_steps=active.max_steps,
+            ),
+            name=f"harness-voice-run-{rid[:8]}",
+        )
+        active.task = inner_task
+        try:
+            try:
+                result = await inner_task
+            except asyncio.CancelledError:
+                await self.delta_coalescer.flush_run(rid)
+                if not cancel_finalized:
+                    cancel_finalized = True
+                    await self._finalize_cancelled(active, active.cancel_reason)
+                if active.cancel_requested:
+                    return TaskRunResult(
+                        ok=False,
+                        task_id=rid,
+                        status="cancelled",
+                        goal_verified=False,
+                        verification_scope=active.last_verification_scope,
+                        summary=f"Task cancelled ({active.cancel_reason}).",
+                        steps_taken=active.steps_taken,
+                        abort_reason=active.cancel_reason,
+                    )
+                raise
+
+            await self.delta_coalescer.flush_run(rid)
+
+            if active.cancel_requested or result.status == "cancelled":
+                if not cancel_finalized:
+                    cancel_finalized = True
+                    await self._finalize_cancelled(active, active.cancel_reason)
+                return result
+
+            await self._capture_workspace_checkpoint(active)
+
+            now = _utc_now_iso()
+            final_status: HarnessRunStatus = (
+                "succeeded" if result.status == "succeeded" else "failed"
+            )
+            summary_text = result.summary or (
+                "Completed task." if result.goal_verified else "Could not verify task completion."
+            )
+            duration_ms = int((time.perf_counter() - started) * 1000.0)
+            await self._persist_and_emit_item(
+                rid,
+                HarnessTimelineItem(
+                    item_id=f"summary-{new_id()[:8]}",
+                    kind="summary",
+                    status="completed" if result.goal_verified else "failed",
+                    title="Verification summary",
+                    text=summary_text,
+                    goal_verified=result.goal_verified,
+                    verification_scope=result.verification_scope,
+                    duration_ms=duration_ms,
+                ),
+            )
+            updated = self.store.update_run(
+                rid,
+                status=final_status,
+                steps_taken=max(active.steps_taken, result.steps_taken),
+                goal_verified=result.goal_verified,
+                verification_scope=result.verification_scope,
+                summary=summary_text,
+                error=result.error,
+                finished_at=now,
+            )
+            if updated is not None:
+                await self._persist_and_emit_run_updated(rid, updated)
+            self._runs.pop(rid, None)
+            return result
+        except asyncio.CancelledError:
+            if not inner_task.done():
+                inner_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await inner_task
+            await self.delta_coalescer.flush_run(rid)
+            if not cancel_finalized:
+                cancel_finalized = True
+                await self._finalize_cancelled(active, active.cancel_reason)
+            raise
+        except Exception as exc:
+            await self.delta_coalescer.flush_run(rid)
+            err_msg = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+            logger.exception("Voice Harness run %s failed: %s", rid, err_msg)
+            now = _utc_now_iso()
+            updated = self.store.update_run(
+                rid,
+                status="failed",
+                goal_verified=False,
+                summary=f"Run failed: {err_msg}",
+                error=err_msg,
+                finished_at=now,
+            )
+            if updated is not None:
+                await self._persist_and_emit_run_updated(rid, updated)
+            self._runs.pop(rid, None)
+            raise
+
     async def _execute_run(self, active: _ActiveRun) -> None:
         rid = active.run_id
         started = time.perf_counter()
+        active.checkpoint_captured_this_turn = False
         try:
             result = await active.planner.run_task(
                 active.goal,
@@ -994,6 +1361,9 @@ class HarnessEngine:
                         extra={"proposed_step_count": len(active.proposed_plan)},
                     )
                 return
+
+            # Ensure checkpoint capture runs even when TaskPlanner exits via max_steps/error.
+            await self._capture_workspace_checkpoint(active)
 
             final_status = "succeeded" if result.status == "succeeded" else "failed"
             summary_text = result.summary or (
@@ -1265,6 +1635,12 @@ class HarnessEngine:
         latest = self.store.get_run(run_id) or updated
 
         if promote_to_execute and active is not None and not active.cancel_requested:
+            if active.workspace_root is not None and active.baseline_ref is None:
+                active.baseline_ref = await asyncio.to_thread(
+                    self.checkpoint_service.capture_baseline,
+                    active.run_id,
+                    active.workspace_root,
+                )
             provider, provider_route = self._select_provider_for_route(run_id, active.model_route)
             active.provider_route = provider_route
             active.planner = self._make_planner_for_run(
