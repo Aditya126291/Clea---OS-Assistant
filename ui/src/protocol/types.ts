@@ -202,10 +202,14 @@ import type {
   HarnessInteractionMode,
   HarnessPermissionMode,
   HarnessModelRoute,
+  HarnessAdapterId,
   HarnessRunStatus,
   HarnessApprovalScope,
   HarnessCommandStream,
   HarnessItemKind,
+  HarnessAttachment,
+  HarnessProject,
+  HarnessAdapterInfo,
   HarnessTokenBudget,
   HarnessRunSummary,
   HarnessTimelineItem,
@@ -230,6 +234,12 @@ import type {
   HarnessCheckpointDiffResult,
   HarnessCheckpointRollbackParams,
   HarnessCheckpointRollbackResult,
+  HarnessProjectsListResult,
+  HarnessProjectAddParams,
+  HarnessProjectAddResult,
+  HarnessProjectRemoveParams,
+  HarnessProjectRemoveResult,
+  HarnessAdaptersListResult,
   HarnessCheckpointCapturedData,
   HarnessRunUpdatedData,
   HarnessItemDeltaData,
@@ -443,10 +453,14 @@ export type {
   HarnessInteractionMode,
   HarnessPermissionMode,
   HarnessModelRoute,
+  HarnessAdapterId,
   HarnessRunStatus,
   HarnessApprovalScope,
   HarnessCommandStream,
   HarnessItemKind,
+  HarnessAttachment,
+  HarnessProject,
+  HarnessAdapterInfo,
   HarnessTokenBudget,
   HarnessRunSummary,
   HarnessTimelineItem,
@@ -471,6 +485,12 @@ export type {
   HarnessCheckpointDiffResult,
   HarnessCheckpointRollbackParams,
   HarnessCheckpointRollbackResult,
+  HarnessProjectsListResult,
+  HarnessProjectAddParams,
+  HarnessProjectAddResult,
+  HarnessProjectRemoveParams,
+  HarnessProjectRemoveResult,
+  HarnessAdaptersListResult,
   HarnessCheckpointCapturedData,
   HarnessRunUpdatedData,
   HarnessItemDeltaData,
@@ -567,6 +587,10 @@ export interface MethodParamsMap {
   "harness.run_approve": HarnessRunApproveParams;
   "harness.checkpoint_diff": HarnessCheckpointDiffParams;
   "harness.checkpoint_rollback": HarnessCheckpointRollbackParams;
+  "harness.projects_list": Record<string, never>;
+  "harness.project_add": HarnessProjectAddParams;
+  "harness.project_remove": HarnessProjectRemoveParams;
+  "harness.adapters_list": Record<string, never>;
 }
 
 export interface MethodResultMap {
@@ -654,6 +678,10 @@ export interface MethodResultMap {
   "harness.run_approve": HarnessRunApproveResult;
   "harness.checkpoint_diff": HarnessCheckpointDiffResult;
   "harness.checkpoint_rollback": HarnessCheckpointRollbackResult;
+  "harness.projects_list": HarnessProjectsListResult;
+  "harness.project_add": HarnessProjectAddResult;
+  "harness.project_remove": HarnessProjectRemoveResult;
+  "harness.adapters_list": HarnessAdaptersListResult;
 }
 
 export type ConnectionState =
@@ -703,6 +731,14 @@ export interface StartDaemonResult {
   error?: string;
 }
 
+export interface PickedDesktopFile {
+  name: string;
+  path: string;
+  mimeType: string;
+  sizeBytes: number;
+  contentPreview?: string;
+}
+
 export interface CleaDesktopBridge {
   isElectron: true;
   getConnection: () => Promise<CleaConnectionInfo | null>;
@@ -710,6 +746,8 @@ export interface CleaDesktopBridge {
   setAutoLaunch?: (enabled: boolean) => Promise<boolean>;
   startDaemon?: () => Promise<StartDaemonResult>;
   saveFile?: (defaultPath: string, content: string) => Promise<boolean>;
+  pickFolder?: () => Promise<string | null>;
+  pickFiles?: () => Promise<PickedDesktopFile[]>;
   onQuickAskFocus?: (cb: () => void) => () => void;
   closeQuickAsk?: () => void;
 }

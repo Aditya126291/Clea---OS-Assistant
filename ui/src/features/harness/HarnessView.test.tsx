@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
-import { Profiler } from "react";
+import { Profiler, useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "@/App";
 import { ChatView } from "@/features/chat/ChatView";
@@ -9,8 +9,11 @@ import { ThemeProvider } from "@/lib/theme";
 import { flushCommandOutputQueue, useHarnessStore } from "@/protocol/harnessStore";
 import { useCleaStore } from "@/protocol/store";
 import type { HarnessRunSummary, HarnessTimelineItem } from "@/protocol/types";
+import { CommandOutputDrawer } from "./CommandOutputDrawer";
+import { ExecutionTimeline } from "./ExecutionTimeline";
 import { HarnessComposer } from "./HarnessComposer";
-import { HarnessView, RightPanelResizeHandle } from "./HarnessView";
+import { RightPanelResizeHandle } from "./HarnessView";
+import { InspectorPanel, type InspectorTab } from "./InspectorPanel";
 import { RunsSidebar } from "./RunsSidebar";
 import { TimelineItemRow } from "./TimelineItemRow";
 
@@ -48,6 +51,73 @@ function makeItem(overrides: Partial<HarnessTimelineItem> = {}): HarnessTimeline
     text: "Found 4 files",
     ...overrides,
   };
+}
+
+/** Composes the reusable cockpit primitives to preserve full PR4 coverage alongside HarnessAppShell. */
+function CockpitPrimitivesHarness() {
+  const activeRunId = useHarnessStore((s) => s.activeRunId);
+  const openRun = useHarnessStore((s) => s.openRun);
+  const setRunMode = useHarnessStore((s) => s.setRunMode);
+  const startNewRunDraft = useHarnessStore((s) => s.startNewRunDraft);
+  const selectItem = useHarnessStore((s) => s.selectItem);
+
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>("context");
+  const [inspectorWidth, setInspectorWidth] = useState(340);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [focusedCommandItemId, setFocusedCommandItemId] = useState<string | null>(null);
+
+  return (
+    <div className="flex h-full w-full">
+      <RunsSidebar
+        onSelectRun={(id) => {
+          setFocusedCommandItemId(null);
+          void openRun(id);
+        }}
+        onNewRun={() => {
+          setFocusedCommandItemId(null);
+          startNewRunDraft();
+        }}
+      />
+      <div className="flex min-w-0 flex-1 flex-col">
+        <button type="button" onClick={() => setDrawerOpen((v) => !v)}>
+          Output
+        </button>
+        <ExecutionTimeline
+          onSelectItem={(id) => selectItem(id)}
+          onApprovePlan={() => {
+            if (activeRunId) void setRunMode(activeRunId, { interaction_mode: "execute" });
+          }}
+          onOpenCommandOutput={(itemId) => {
+            setFocusedCommandItemId(itemId);
+            setDrawerOpen(true);
+          }}
+          onInspectDiff={(itemId) => {
+            selectItem(itemId);
+            setInspectorTab("diff");
+          }}
+        />
+        <CommandOutputDrawer
+          open={drawerOpen}
+          onToggle={() => setDrawerOpen((v) => !v)}
+          focusedItemId={focusedCommandItemId}
+        />
+        <HarnessComposer />
+      </div>
+      <RightPanelResizeHandle
+        width={inspectorWidth}
+        onResize={setInspectorWidth}
+        minWidth={260}
+        maxWidth={560}
+        defaultWidth={340}
+      />
+      <InspectorPanel
+        activeTab={inspectorTab}
+        onTabChange={setInspectorTab}
+        width={inspectorWidth}
+        onClose={() => {}}
+      />
+    </div>
+  );
 }
 
 describe("HarnessView & Cockpit integration", () => {
@@ -92,16 +162,21 @@ describe("HarnessView & Cockpit integration", () => {
     // ChatView has zero cockpit chrome
     expect(screen.getByLabelText("Chat")).toBeInTheDocument();
     expect(screen.queryByTestId("harness-view")).toBeNull();
-    expect(screen.queryByTestId("harness-runs-sidebar")).toBeNull();
+    expect(screen.queryByTestId("harness-app-shell")).toBeNull();
     expect(screen.queryByTestId("harness-inspector-panel")).toBeNull();
 
-    // Unobtrusive "Promote to Harness" pre-fills goal and switches to HarnessView
+    // Unobtrusive "Promote to Harness" pre-fills goal and switches to HarnessAppShell
     fireEvent.click(screen.getByRole("button", { name: /Promote to Harness/i }));
     expect(useCleaStore.getState().activeView).toBe("harness");
     expect(useHarnessStore.getState().draft.goal).toBe("Open browser and test checkout flow");
     expect(useHarnessStore.getState().draft.sourceChatSessionId).toBe("sess-chat-1");
+    expect(screen.getByTestId("harness-app-shell")).toBeInTheDocument();
     expect(screen.getByTestId("harness-view")).toBeInTheDocument();
+    expect(screen.getByTestId("harness-promoted-draft-bar")).toHaveTextContent(
+      "Open browser and test checkout flow",
+    );
     expect(screen.queryByLabelText("Chat")).toBeNull();
+    expect(screen.queryByLabelText("Sidebar")).toBeNull();
   });
 
   it("navigates to Harness Cockpit via Sidebar and Ctrl+K CommandPalette", () => {
@@ -211,7 +286,7 @@ describe("HarnessView & Cockpit integration", () => {
       loadOlderHistory: loadOlderSpy,
     });
 
-    render(<HarnessView />);
+    render(<CockpitPrimitivesHarness />);
 
     // Sidebar displays active & recent runs with branch badge, steps, and verification icon
     const sidebar = screen.getByTestId("harness-runs-sidebar");
@@ -260,7 +335,7 @@ describe("HarnessView & Cockpit integration", () => {
       });
       flushCommandOutputQueue();
     });
-    fireEvent.click(screen.getByRole("button", { name: /^Output$/i }));
+    fireEvent.click(screen.getAllByRole("button", { name: /^Output$/i })[0]!);
     expect(screen.getByTestId("harness-command-output-body")).toHaveTextContent("PASS 12 tests");
   });
 
@@ -287,7 +362,7 @@ describe("HarnessView & Cockpit integration", () => {
       setRunMode: setRunModeSpy,
     });
 
-    render(<HarnessView />);
+    render(<HarnessComposer />);
 
     const planBtn = screen.getByRole("button", { name: /^Plan$/i });
     const permSelect = screen.getByLabelText("Permission mode");
@@ -353,7 +428,7 @@ describe("HarnessView & Cockpit integration", () => {
       steerRun: steerSpy,
     });
 
-    render(<HarnessView />);
+    render(<HarnessComposer />);
 
     const banner = screen.getByTestId("harness-approval-banner-appr-dest");
     expect(within(banner).getByText("destructive")).toBeInTheDocument();
@@ -457,7 +532,7 @@ describe("HarnessView & Cockpit integration", () => {
       loadOlderHistory: loadOlderSpy,
     });
 
-    render(<HarnessView />);
+    render(<CockpitPrimitivesHarness />);
 
     expect(screen.getByText("Cursor fetch failed")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /^Retry$/i }));
@@ -514,7 +589,7 @@ describe("HarnessView & Cockpit integration", () => {
       flushCommandOutputQueue();
     });
 
-    render(<HarnessView />);
+    render(<CockpitPrimitivesHarness />);
 
     const inspector = screen.getByTestId("harness-inspector-panel");
     fireEvent.click(within(inspector).getByRole("tab", { name: /Screen \/ Refs/i }));
@@ -522,7 +597,7 @@ describe("HarnessView & Cockpit integration", () => {
     expect(within(inspector).getByText("Play button")).toBeInTheDocument();
 
     // Open command output for run-1, then switch activeRunId to run-2 -> run-1 output must NOT leak
-    fireEvent.click(screen.getByRole("button", { name: /^Output$/i }));
+    fireEvent.click(screen.getAllByRole("button", { name: /^Output$/i })[0]!);
     expect(screen.getByTestId("harness-command-output-body")).toHaveTextContent("run-1 output");
 
     act(() => {
@@ -598,7 +673,7 @@ describe("HarnessView & Cockpit integration", () => {
       },
     });
 
-    render(<HarnessView />);
+    render(<CockpitPrimitivesHarness />);
 
     // Visual ground row renders v3 ref badge directly from item.result.ref
     expect(screen.getByTestId("timeline-item-it-vis")).toHaveTextContent("v3");

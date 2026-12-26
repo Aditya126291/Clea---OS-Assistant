@@ -3,7 +3,10 @@ import type { CleaClient } from "./client";
 import type {
   ApprovalDecision,
   CleaEvent,
+  HarnessAdapterId,
+  HarnessAdapterInfo,
   HarnessApprovalScope,
+  HarnessAttachment,
   HarnessCheckpointDiffResult,
   HarnessCheckpointItem,
   HarnessCheckpointRollbackResult,
@@ -12,13 +15,21 @@ import type {
   HarnessInteractionMode,
   HarnessModelRoute,
   HarnessPermissionMode,
+  HarnessProject,
   HarnessRunCreateParams,
+  HarnessRunSnapshotResult,
   HarnessRunStatus,
+  HarnessRunSteerParams,
   HarnessRunSummary,
   HarnessTimelineItem,
   HarnessTokenBudget,
   RiskTier,
 } from "./types";
+
+export type HarnessNavSection =
+  "workspace" | "projects" | "agents" | "workflows" | "tools" | "settings";
+
+export type HarnessGridFilter = "all" | "active" | "idle" | "completed";
 
 export const DEFAULT_SHELL_LIMIT = 50;
 export const DEFAULT_RUN_SNAPSHOT_LIMIT = 80;
@@ -58,6 +69,9 @@ export interface HarnessCommandBuffer {
 export interface HarnessDraftConfig {
   goal: string;
   workspacePath: string;
+  adapter: HarnessAdapterId;
+  attachments: HarnessAttachment[];
+  maxSteps: number;
   interactionMode: HarnessInteractionMode;
   permissionMode: HarnessPermissionMode;
   modelRoute: HarnessModelRoute;
@@ -73,6 +87,16 @@ export interface HarnessSteerState {
 export interface HarnessStoreState {
   runsById: Record<string, HarnessRunSummary>;
   runOrder: string[];
+  projects: HarnessProject[];
+  adapters: HarnessAdapterInfo[];
+  projectsLoading: boolean;
+  adaptersLoading: boolean;
+  activeProjectPath: string | null;
+  selectedNav: HarnessNavSection;
+  gridFilter: HarnessGridFilter;
+  focusedRunId: string | null;
+  searchQuery: string;
+
   globalSeq: number;
   shellLoaded: boolean;
   shellLoading: boolean;
@@ -87,6 +111,7 @@ export interface HarnessStoreState {
   itemIdsByRun: Record<string, string[]>;
   pendingApprovalsByRun: Record<string, HarnessPendingApproval[]>;
   commandChunksByItem: Record<string, HarnessCommandBuffer>;
+  latestCommandItemIdByRun: Record<string, string>;
   lastSeqByRun: Record<string, number>;
   resyncAfterSeqByRun: Record<string, number>;
   reconnectResyncCount: number;
@@ -113,10 +138,25 @@ export interface HarnessStoreState {
   draft: HarnessDraftConfig;
 
   loadShellSnapshot: (limit?: number) => Promise<void>;
+  loadProjects: () => Promise<void>;
+  loadAdapters: () => Promise<void>;
+  addProject: (path: string, name?: string) => Promise<HarnessProject | null>;
+  removeProject: (projectId: string) => Promise<boolean>;
+  setActiveProject: (path: string | null) => void;
+  setSelectedNav: (nav: HarnessNavSection) => void;
+  setGridFilter: (filter: HarnessGridFilter) => void;
+  setFocusedRunId: (runId: string | null) => void;
+  setSearchQuery: (query: string) => void;
+
   openRun: (runId: string, limit?: number) => Promise<void>;
+  ensureRunSnapshot: (runId: string, limit?: number) => Promise<void>;
   loadOlderHistory: (runId: string, limit?: number) => Promise<void>;
   createRun: (params?: Partial<HarnessRunCreateParams>) => Promise<HarnessRunSummary | null>;
-  steerRun: (runId: string, instruction: string) => Promise<boolean>;
+  steerRun: (
+    runId: string,
+    instruction: string,
+    attachments?: HarnessAttachment[],
+  ) => Promise<boolean>;
   cancelRun: (runId: string, reason?: string) => Promise<boolean>;
   setRunMode: (
     runId: string,
@@ -147,6 +187,7 @@ export interface HarnessStoreState {
   startNewRunDraft: (prefill?: {
     goal?: string;
     workspacePath?: string;
+    adapter?: HarnessAdapterId;
     sourceChatSessionId?: string | null;
   }) => void;
   setDraft: (patch: Partial<HarnessDraftConfig>) => void;
@@ -162,10 +203,14 @@ export interface HarnessStoreState {
 const EMPTY_STRING_ARRAY: string[] = [];
 const EMPTY_APPROVALS: HarnessPendingApproval[] = [];
 const EMPTY_CHECKPOINTS: HarnessCheckpointItem[] = [];
+const EMPTY_ATTACHMENTS: HarnessAttachment[] = [];
 
 const DEFAULT_DRAFT: HarnessDraftConfig = {
   goal: "",
   workspacePath: "",
+  adapter: "clea_local",
+  attachments: EMPTY_ATTACHMENTS,
+  maxSteps: 12,
   interactionMode: "execute",
   permissionMode: "supervised",
   modelRoute: "auto",
@@ -177,8 +222,11 @@ let openRunEpoch = 0;
 let checkpointDiffEpoch = 0;
 const checkpointDiffEpochByRun: Record<string, number> = {};
 let shellLoadEpoch = 0;
+let snapshotGeneration = 0;
 let historyEpochByRun: Record<string, number> = {};
 let pendingShellLoadOnConnect = false;
+const inflightSnapshotRuns = new Set<string>();
+const hydratedSnapshotRuns = new Set<string>();
 
 function bumpHistoryEpoch(runId: string): number {
   const next = (historyEpochByRun[runId] ?? 0) + 1;
@@ -197,6 +245,9 @@ function mergeRunSummaryPreferNewer(
     // Keep newer live status/progress/tokens while backfilling metadata from snapshot
     return {
       ...incoming,
+      adapter: prevRun.adapter ?? incoming.adapter,
+      cli_session_id: prevRun.cli_session_id ?? incoming.cli_session_id,
+      attachments: prevRun.attachments ?? incoming.attachments,
       status: prevRun.status ?? incoming.status,
       interaction_mode: prevRun.interaction_mode ?? incoming.interaction_mode,
       permission_mode: prevRun.permission_mode ?? incoming.permission_mode,
@@ -246,6 +297,18 @@ export function isTerminalHarnessStatus(
   status: HarnessRunStatus | string | null | undefined,
 ): boolean {
   return status === "succeeded" || status === "failed" || status === "cancelled";
+}
+
+export function isExternalCliAdapter(
+  adapter: HarnessAdapterId | string | null | undefined,
+): boolean {
+  return Boolean(adapter && adapter !== "clea_local");
+}
+
+export function canSteerHarnessRun(run: HarnessRunSummary | null | undefined): boolean {
+  if (!run) return false;
+  if (isExternalCliAdapter(run.adapter)) return true;
+  return !isTerminalHarnessStatus(run.status);
 }
 
 function isRiskTier(value: unknown): value is RiskTier {
@@ -397,10 +460,21 @@ export function flushCommandOutputQueue(): void {
 
   useHarnessStore.setState((state) => {
     const nextBuffers = { ...state.commandChunksByItem };
+    let nextLatest = state.latestCommandItemIdByRun;
+    let latestChanged = false;
     for (const entry of batch) {
       nextBuffers[entry.itemId] = appendToCommandBuffer(nextBuffers[entry.itemId], entry);
+      if (nextLatest[entry.runId] !== entry.itemId) {
+        if (!latestChanged) {
+          nextLatest = { ...nextLatest };
+          latestChanged = true;
+        }
+        nextLatest[entry.runId] = entry.itemId;
+      }
     }
-    return { commandChunksByItem: nextBuffers };
+    return latestChanged
+      ? { commandChunksByItem: nextBuffers, latestCommandItemIdByRun: nextLatest }
+      : { commandChunksByItem: nextBuffers };
   });
 }
 
@@ -421,10 +495,121 @@ function scheduleCommandOutputFlush(): void {
   }
 }
 
+function mergeRunSnapshotIntoState(
+  state: HarnessStoreState,
+  runId: string,
+  res: HarnessRunSnapshotResult,
+): Partial<HarnessStoreState> {
+  const items = res.items ?? [];
+  const pendingRaw = res.pending_approvals ?? [];
+  const snapshotPendingApprovals = pendingRaw
+    .map((entry) => normalizePendingApproval(runId, entry as Record<string, unknown>))
+    .filter((entry): entry is HarnessPendingApproval => entry !== null);
+
+  const nextItemsById = { ...state.itemsById };
+  const resSnapshotSeq = res.snapshot_seq ?? 0;
+  const snapshotIdSet = new Set<string>();
+  const snapshotIds: string[] = [];
+  for (const item of items) {
+    const existing = state.itemsById[item.item_id];
+    if (existing && (existing.seq ?? 0) > (item.seq ?? 0)) {
+      nextItemsById[item.item_id] = existing;
+    } else {
+      nextItemsById[item.item_id] = item;
+    }
+    snapshotIdSet.add(item.item_id);
+    snapshotIds.push(item.item_id);
+  }
+  // Preserve live in-flight items with seq > snapshot_seq or active streaming deltas at snapshot_seq
+  for (const existingId of state.itemIdsByRun[runId] ?? EMPTY_STRING_ARRAY) {
+    if (snapshotIdSet.has(existingId)) continue;
+    const existing = state.itemsById[existingId];
+    const isNewer = existing && (existing.seq ?? 0) > resSnapshotSeq;
+    const isActiveDeltaStream =
+      existing &&
+      (existing.status === "running" || existing.status === "streaming") &&
+      (existing.seq ?? 0) >= resSnapshotSeq;
+    if (isNewer || isActiveDeltaStream) {
+      nextItemsById[existingId] = existing;
+      snapshotIds.push(existingId);
+    }
+  }
+  const orderedIds = sortItemIdsBySeq(snapshotIds, nextItemsById);
+  const mergedRun = mergeRunSummaryPreferNewer(state.runsById[runId], res.run);
+  const mergedIsTerminal = isTerminalHarnessStatus(mergedRun.status);
+
+  // Merge pending approvals: preserve submitting state and any live approvals newer than snapshot_seq
+  const existingApprovals = state.pendingApprovalsByRun[runId] ?? EMPTY_APPROVALS;
+  let mergedApprovals: HarnessPendingApproval[];
+  if (mergedIsTerminal) {
+    mergedApprovals = EMPTY_APPROVALS;
+  } else {
+    const existingById = new Map(existingApprovals.map((a) => [a.approvalId, a]));
+    const byId = new Map<string, HarnessPendingApproval>();
+    for (const snapAppr of snapshotPendingApprovals) {
+      const prevAppr = existingById.get(snapAppr.approvalId);
+      byId.set(
+        snapAppr.approvalId,
+        prevAppr?.status === "submitting" ? { ...snapAppr, status: "submitting" } : snapAppr,
+      );
+    }
+    for (const prevAppr of existingApprovals) {
+      if (!byId.has(prevAppr.approvalId) && (prevAppr.seq ?? 0) > resSnapshotSeq) {
+        byId.set(prevAppr.approvalId, prevAppr);
+      }
+    }
+    mergedApprovals = Array.from(byId.values());
+  }
+
+  const snapshotSeq = Math.max(
+    state.lastSeqByRun[runId] ?? 0,
+    resSnapshotSeq,
+    mergedRun.latest_seq ?? 0,
+  );
+  const nextRunOrder = state.runOrder.includes(runId) ? state.runOrder : [runId, ...state.runOrder];
+
+  return {
+    runsById: { ...state.runsById, [runId]: mergedRun },
+    runOrder: nextRunOrder,
+    itemsById: nextItemsById,
+    itemIdsByRun: { ...state.itemIdsByRun, [runId]: orderedIds },
+    pendingApprovalsByRun: { ...state.pendingApprovalsByRun, [runId]: mergedApprovals },
+    lastSeqByRun: { ...state.lastSeqByRun, [runId]: snapshotSeq },
+    tokenBudgetByRun: res.token_budget
+      ? { ...state.tokenBudgetByRun, [runId]: res.token_budget }
+      : state.tokenBudgetByRun,
+    artifactsByRun: {
+      ...state.artifactsByRun,
+      [runId]: (res.artifacts as Record<string, unknown> | undefined) ?? {},
+    },
+    checkpointsByRun: {
+      ...state.checkpointsByRun,
+      [runId]: res.checkpoints ?? EMPTY_CHECKPOINTS,
+    },
+    hasOlderByRun: { ...state.hasOlderByRun, [runId]: Boolean(res.has_older) },
+    nextBeforeSeqByRun: {
+      ...state.nextBeforeSeqByRun,
+      [runId]: res.next_before_seq ?? null,
+    },
+    historyStatusByRun: { ...state.historyStatusByRun, [runId]: "idle" },
+    historyErrorByRun: { ...state.historyErrorByRun, [runId]: null },
+  };
+}
+
 function makeInitialState() {
   return {
     runsById: {} as Record<string, HarnessRunSummary>,
     runOrder: [] as string[],
+    projects: [] as HarnessProject[],
+    adapters: [] as HarnessAdapterInfo[],
+    projectsLoading: false,
+    adaptersLoading: false,
+    activeProjectPath: null as string | null,
+    selectedNav: "workspace" as HarnessNavSection,
+    gridFilter: "all" as HarnessGridFilter,
+    focusedRunId: null as string | null,
+    searchQuery: "",
+
     globalSeq: 0,
     shellLoaded: false,
     shellLoading: false,
@@ -439,6 +624,7 @@ function makeInitialState() {
     itemIdsByRun: {} as Record<string, string[]>,
     pendingApprovalsByRun: {} as Record<string, HarnessPendingApproval[]>,
     commandChunksByItem: {} as Record<string, HarnessCommandBuffer>,
+    latestCommandItemIdByRun: {} as Record<string, string>,
     lastSeqByRun: {} as Record<string, number>,
     resyncAfterSeqByRun: {} as Record<string, number>,
     reconnectResyncCount: 0,
@@ -495,9 +681,23 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
             nextLastSeq[run.run_id] = seq;
           }
         }
+        const nextProjects = res.projects !== undefined ? res.projects : state.projects;
+        const nextAdapters = res.adapters !== undefined ? res.adapters : state.adapters;
+        let nextActiveProjectPath = state.activeProjectPath;
+        if (!state.shellLoaded && nextActiveProjectPath === null && nextProjects.length > 0) {
+          nextActiveProjectPath = nextProjects[0].path;
+        }
+        const nextDraft =
+          nextActiveProjectPath && !state.draft.workspacePath.trim()
+            ? { ...state.draft, workspacePath: nextActiveProjectPath }
+            : state.draft;
         return {
           runsById: nextRunsById,
           runOrder: nextOrder,
+          projects: nextProjects,
+          adapters: nextAdapters,
+          activeProjectPath: nextActiveProjectPath,
+          draft: nextDraft,
           globalSeq: res.global_seq ?? state.globalSeq,
           lastSeqByRun: nextLastSeq,
           shellLoaded: true,
@@ -514,8 +714,129 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
     }
   },
 
+  loadProjects: async () => {
+    const client = boundClient;
+    if (!client?.isConnected) return;
+    set({ projectsLoading: true });
+    try {
+      const res = await client.request("harness.projects_list", {});
+      const projects = res.projects ?? [];
+      set((state) => ({
+        projects,
+        projectsLoading: false,
+        activeProjectPath: state.activeProjectPath ?? projects[0]?.path ?? null,
+      }));
+    } catch (err) {
+      set({
+        projectsLoading: false,
+        actionError: err instanceof Error ? err.message : String(err),
+      });
+    }
+  },
+
+  loadAdapters: async () => {
+    const client = boundClient;
+    if (!client?.isConnected) return;
+    set({ adaptersLoading: true });
+    try {
+      const res = await client.request("harness.adapters_list", {});
+      set({ adapters: res.adapters ?? [], adaptersLoading: false });
+    } catch (err) {
+      set({
+        adaptersLoading: false,
+        actionError: err instanceof Error ? err.message : String(err),
+      });
+    }
+  },
+
+  addProject: async (rawPath, rawName) => {
+    const client = boundClient;
+    const path = rawPath.trim();
+    if (!path) return null;
+    if (!client?.isConnected) {
+      set({ actionError: "Not connected to Clea daemon." });
+      return null;
+    }
+    set({ actionError: null });
+    try {
+      const trimmedName = rawName?.trim();
+      const res = await client.request("harness.project_add", {
+        path,
+        ...(trimmedName ? { name: trimmedName } : {}),
+      });
+      const project = res.project;
+      set((state) => {
+        const rest = state.projects.filter(
+          (p) => p.project_id !== project.project_id && p.path !== project.path,
+        );
+        return {
+          projects: [project, ...rest],
+          activeProjectPath: project.path,
+          draft: { ...state.draft, workspacePath: project.path },
+        };
+      });
+      return project;
+    } catch (err) {
+      set({ actionError: err instanceof Error ? err.message : String(err) });
+      return null;
+    }
+  },
+
+  removeProject: async (projectId) => {
+    const client = boundClient;
+    if (!client?.isConnected) {
+      set({ actionError: "Not connected to Clea daemon." });
+      return false;
+    }
+    set({ actionError: null });
+    try {
+      const res = await client.request("harness.project_remove", { project_id: projectId });
+      if (res.removed) {
+        set((state) => {
+          const removed = state.projects.find((p) => p.project_id === projectId);
+          const nextProjects = state.projects.filter((p) => p.project_id !== projectId);
+          const wasActive = removed && state.activeProjectPath === removed.path;
+          const nextActive = wasActive ? (nextProjects[0]?.path ?? null) : state.activeProjectPath;
+          return {
+            projects: nextProjects,
+            activeProjectPath: nextActive,
+            draft: wasActive ? { ...state.draft, workspacePath: nextActive ?? "" } : state.draft,
+          };
+        });
+      }
+      return Boolean(res.removed);
+    } catch (err) {
+      set({ actionError: err instanceof Error ? err.message : String(err) });
+      return false;
+    }
+  },
+
+  setActiveProject: (path) => {
+    set((state) => ({
+      activeProjectPath: path,
+      draft: { ...state.draft, workspacePath: path ?? "" },
+    }));
+  },
+
+  setSelectedNav: (nav) => set({ selectedNav: nav }),
+
+  setGridFilter: (filter) => set({ gridFilter: filter }),
+
+  setFocusedRunId: (runId) => {
+    set((state) => ({
+      focusedRunId: runId,
+      activeRunId: runId ?? state.activeRunId,
+    }));
+    if (runId) {
+      void get().ensureRunSnapshot(runId);
+    }
+  },
+
+  setSearchQuery: (query) => set({ searchQuery: query }),
+
   openRun: async (runId, limit = DEFAULT_RUN_SNAPSHOT_LIMIT) => {
     const epoch = ++openRunEpoch;
+    const gen = snapshotGeneration;
     bumpHistoryEpoch(runId);
     set((prev) => ({
       activeRunId: runId,
@@ -531,114 +852,37 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
 
     try {
       const res = await client.request("harness.run_snapshot", { run_id: runId, limit });
-      if (epoch !== openRunEpoch) return;
-
-      const items = res.items ?? [];
-      const pendingRaw = res.pending_approvals ?? [];
-      const snapshotPendingApprovals = pendingRaw
-        .map((entry) => normalizePendingApproval(runId, entry as Record<string, unknown>))
-        .filter((entry): entry is HarnessPendingApproval => entry !== null);
-
-      set((state) => {
-        const nextItemsById = { ...state.itemsById };
-        const resSnapshotSeq = res.snapshot_seq ?? 0;
-        const snapshotIdSet = new Set<string>();
-        const snapshotIds: string[] = [];
-        for (const item of items) {
-          const existing = state.itemsById[item.item_id];
-          if (existing && (existing.seq ?? 0) > (item.seq ?? 0)) {
-            nextItemsById[item.item_id] = existing;
-          } else {
-            nextItemsById[item.item_id] = item;
-          }
-          snapshotIdSet.add(item.item_id);
-          snapshotIds.push(item.item_id);
-        }
-        // Preserve live in-flight items with seq > snapshot_seq or active streaming deltas at snapshot_seq
-        for (const existingId of state.itemIdsByRun[runId] ?? EMPTY_STRING_ARRAY) {
-          if (snapshotIdSet.has(existingId)) continue;
-          const existing = state.itemsById[existingId];
-          const isNewer = existing && (existing.seq ?? 0) > resSnapshotSeq;
-          const isActiveDeltaStream =
-            existing &&
-            (existing.status === "running" || existing.status === "streaming") &&
-            (existing.seq ?? 0) >= resSnapshotSeq;
-          if (isNewer || isActiveDeltaStream) {
-            nextItemsById[existingId] = existing;
-            snapshotIds.push(existingId);
-          }
-        }
-        const orderedIds = sortItemIdsBySeq(snapshotIds, nextItemsById);
-        const mergedRun = mergeRunSummaryPreferNewer(state.runsById[runId], res.run);
-        const mergedIsTerminal = isTerminalHarnessStatus(mergedRun.status);
-
-        // Merge pending approvals: preserve submitting state and any live approvals newer than snapshot_seq
-        const existingApprovals = state.pendingApprovalsByRun[runId] ?? EMPTY_APPROVALS;
-        let mergedApprovals: HarnessPendingApproval[];
-        if (mergedIsTerminal) {
-          mergedApprovals = EMPTY_APPROVALS;
-        } else {
-          const existingById = new Map(existingApprovals.map((a) => [a.approvalId, a]));
-          const byId = new Map<string, HarnessPendingApproval>();
-          for (const snapAppr of snapshotPendingApprovals) {
-            const prevAppr = existingById.get(snapAppr.approvalId);
-            byId.set(
-              snapAppr.approvalId,
-              prevAppr?.status === "submitting" ? { ...snapAppr, status: "submitting" } : snapAppr,
-            );
-          }
-          for (const prevAppr of existingApprovals) {
-            if (!byId.has(prevAppr.approvalId) && (prevAppr.seq ?? 0) > resSnapshotSeq) {
-              byId.set(prevAppr.approvalId, prevAppr);
-            }
-          }
-          mergedApprovals = Array.from(byId.values());
-        }
-
-        const snapshotSeq = Math.max(
-          state.lastSeqByRun[runId] ?? 0,
-          resSnapshotSeq,
-          mergedRun.latest_seq ?? 0,
-        );
-        const nextRunOrder = state.runOrder.includes(runId)
-          ? state.runOrder
-          : [runId, ...state.runOrder];
-
-        return {
-          runsById: { ...state.runsById, [runId]: mergedRun },
-          runOrder: nextRunOrder,
-          itemsById: nextItemsById,
-          itemIdsByRun: { ...state.itemIdsByRun, [runId]: orderedIds },
-          pendingApprovalsByRun: { ...state.pendingApprovalsByRun, [runId]: mergedApprovals },
-          lastSeqByRun: { ...state.lastSeqByRun, [runId]: snapshotSeq },
-          tokenBudgetByRun: res.token_budget
-            ? { ...state.tokenBudgetByRun, [runId]: res.token_budget }
-            : state.tokenBudgetByRun,
-          artifactsByRun: {
-            ...state.artifactsByRun,
-            [runId]: (res.artifacts as Record<string, unknown> | undefined) ?? {},
-          },
-          checkpointsByRun: {
-            ...state.checkpointsByRun,
-            [runId]: res.checkpoints ?? EMPTY_CHECKPOINTS,
-          },
-          hasOlderByRun: { ...state.hasOlderByRun, [runId]: Boolean(res.has_older) },
-          nextBeforeSeqByRun: {
-            ...state.nextBeforeSeqByRun,
-            [runId]: res.next_before_seq ?? null,
-          },
-          historyStatusByRun: { ...state.historyStatusByRun, [runId]: "idle" },
-          historyErrorByRun: { ...state.historyErrorByRun, [runId]: null },
-          runSnapshotLoading: false,
-          runSnapshotError: null,
-        };
-      });
+      if (epoch !== openRunEpoch || gen !== snapshotGeneration) return;
+      hydratedSnapshotRuns.add(runId);
+      set((state) => ({
+        ...mergeRunSnapshotIntoState(state, runId, res),
+        runSnapshotLoading: false,
+        runSnapshotError: null,
+      }));
     } catch (err) {
-      if (epoch !== openRunEpoch) return;
+      if (epoch !== openRunEpoch || gen !== snapshotGeneration) return;
       set({
         runSnapshotLoading: false,
         runSnapshotError: err instanceof Error ? err.message : String(err),
       });
+    }
+  },
+
+  ensureRunSnapshot: async (runId, limit = DEFAULT_RUN_SNAPSHOT_LIMIT) => {
+    const client = boundClient;
+    if (!client?.isConnected) return;
+    if (hydratedSnapshotRuns.has(runId) || inflightSnapshotRuns.has(runId)) return;
+    const gen = snapshotGeneration;
+    inflightSnapshotRuns.add(runId);
+    try {
+      const res = await client.request("harness.run_snapshot", { run_id: runId, limit });
+      if (gen !== snapshotGeneration) return;
+      hydratedSnapshotRuns.add(runId);
+      set((state) => mergeRunSnapshotIntoState(state, runId, res));
+    } catch {
+      // Non-fatal background card hydration error; user can still click Inspect or focus.
+    } finally {
+      inflightSnapshotRuns.delete(runId);
     }
   },
 
@@ -723,12 +967,25 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
     const workspaceRaw =
       overrideParams?.workspace_path !== undefined
         ? overrideParams.workspace_path
-        : draft.workspacePath.trim() || null;
+        : draft.workspacePath.trim() || get().activeProjectPath || null;
+
+    const resolvedAdapter = overrideParams?.adapter ?? draft.adapter;
+    const resolvedAttachments = overrideParams?.attachments ?? draft.attachments;
+    const resolvedMaxSteps =
+      overrideParams?.max_steps !== undefined
+        ? overrideParams.max_steps
+        : draft.maxSteps !== 12
+          ? draft.maxSteps
+          : undefined;
 
     const payload: HarnessRunCreateParams = {
       goal,
       title: overrideParams?.title,
       workspace_path: workspaceRaw,
+      adapter: resolvedAdapter,
+      ...(resolvedAttachments && resolvedAttachments.length > 0
+        ? { attachments: resolvedAttachments }
+        : {}),
       interaction_mode: overrideParams?.interaction_mode ?? draft.interactionMode,
       permission_mode: overrideParams?.permission_mode ?? draft.permissionMode,
       model_route: overrideParams?.model_route ?? draft.modelRoute,
@@ -736,7 +993,7 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
         overrideParams?.source_chat_session_id !== undefined
           ? overrideParams.source_chat_session_id
           : draft.sourceChatSessionId,
-      max_steps: overrideParams?.max_steps,
+      max_steps: resolvedMaxSteps,
       run_id: overrideParams?.run_id,
     };
 
@@ -757,7 +1014,12 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
           },
           shellLoaded: true,
           creatingRun: false,
-          draft: { ...state.draft, goal: "", sourceChatSessionId: null },
+          draft: {
+            ...state.draft,
+            goal: "",
+            attachments: EMPTY_ATTACHMENTS,
+            sourceChatSessionId: null,
+          },
         };
       });
       void get().openRun(run.run_id);
@@ -771,12 +1033,12 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
     }
   },
 
-  steerRun: async (runId, rawInstruction) => {
+  steerRun: async (runId, rawInstruction, attachments) => {
     const client = boundClient;
     const instruction = rawInstruction.trim();
     if (!client?.isConnected || !instruction) return false;
     const run = get().runsById[runId];
-    if (isTerminalHarnessStatus(run?.status)) return false;
+    if (run && !canSteerHarnessRun(run)) return false;
 
     set((state) => ({
       steerStatusByRun: {
@@ -787,10 +1049,11 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
     }));
 
     try {
-      const res = await client.request("harness.run_steer", {
-        run_id: runId,
-        instruction,
-      });
+      const params: HarnessRunSteerParams =
+        attachments && attachments.length > 0
+          ? { run_id: runId, instruction, attachments }
+          : { run_id: runId, instruction };
+      const res = await client.request("harness.run_steer", params);
       const accepted = Boolean(res.accepted);
       set((state) => ({
         steerStatusByRun: {
@@ -1024,6 +1287,7 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
         goal: prefill?.goal !== undefined ? prefill.goal : state.draft.goal,
         workspacePath:
           prefill?.workspacePath !== undefined ? prefill.workspacePath : state.draft.workspacePath,
+        adapter: prefill?.adapter !== undefined ? prefill.adapter : state.draft.adapter,
         sourceChatSessionId:
           prefill?.sourceChatSessionId !== undefined
             ? prefill.sourceChatSessionId
@@ -1043,9 +1307,20 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
   clearCommandOutput: (itemId) => {
     pendingCommandQueue = pendingCommandQueue.filter((q) => q.itemId !== itemId);
     set((state) => {
-      if (!state.commandChunksByItem[itemId]) return state;
+      const existing = state.commandChunksByItem[itemId];
+      if (!existing) return state;
       const next = { ...state.commandChunksByItem };
       delete next[itemId];
+      if (state.latestCommandItemIdByRun[existing.runId] === itemId) {
+        const nextLatest = { ...state.latestCommandItemIdByRun };
+        const fallback = Object.values(next).find((buf) => buf.runId === existing.runId);
+        if (fallback) {
+          nextLatest[existing.runId] = fallback.itemId;
+        } else {
+          delete nextLatest[existing.runId];
+        }
+        return { commandChunksByItem: next, latestCommandItemIdByRun: nextLatest };
+      }
       return { commandChunksByItem: next };
     });
   },
@@ -1065,6 +1340,10 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
             run_id: runId,
             title: prevRun?.title || d.summary || runId,
             status: nextStatus,
+            adapter: d.adapter ?? prevRun?.adapter ?? "clea_local",
+            cli_session_id:
+              d.cli_session_id !== undefined ? d.cli_session_id : (prevRun?.cli_session_id ?? null),
+            attachments: prevRun?.attachments ?? EMPTY_ATTACHMENTS,
             interaction_mode: d.interaction_mode ?? prevRun?.interaction_mode ?? "execute",
             permission_mode: d.permission_mode ?? prevRun?.permission_mode ?? "supervised",
             model_route: d.model_route ?? prevRun?.model_route ?? "auto",
@@ -1326,23 +1605,28 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
     }
 
     const cursors: Record<string, number> = { ...state.lastSeqByRun };
+    hydratedSnapshotRuns.clear();
+    inflightSnapshotRuns.clear();
     set((prev) => ({
       resyncAfterSeqByRun: cursors,
       reconnectResyncCount: prev.reconnectResyncCount + 1,
     }));
 
     await get().loadShellSnapshot();
-    const activeRunId = get().activeRunId;
-    if (activeRunId) {
-      await get().openRun(activeRunId);
+    const targetRunId = get().focusedRunId ?? get().activeRunId;
+    if (targetRunId) {
+      await get().openRun(targetRunId);
     }
   },
 
   reset: () => {
     openRunEpoch += 1;
     shellLoadEpoch += 1;
+    snapshotGeneration += 1;
     historyEpochByRun = {};
     pendingShellLoadOnConnect = false;
+    inflightSnapshotRuns.clear();
+    hydratedSnapshotRuns.clear();
     pendingCommandQueue = [];
     cancelScheduledCommandFlush();
     set(makeInitialState());
@@ -1350,6 +1634,38 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
 }));
 
 // Atomic selector hooks
+export function useHarnessProjects(): HarnessProject[] {
+  return useHarnessStore((s) => s.projects);
+}
+
+export function useHarnessAdapters(): HarnessAdapterInfo[] {
+  return useHarnessStore((s) => s.adapters);
+}
+
+export function useHarnessActiveProjectPath(): string | null {
+  return useHarnessStore((s) => s.activeProjectPath);
+}
+
+export function useHarnessSelectedNav(): HarnessNavSection {
+  return useHarnessStore((s) => s.selectedNav);
+}
+
+export function useHarnessGridFilter(): HarnessGridFilter {
+  return useHarnessStore((s) => s.gridFilter);
+}
+
+export function useHarnessFocusedRunId(): string | null {
+  return useHarnessStore((s) => s.focusedRunId);
+}
+
+export function useHarnessSearchQuery(): string {
+  return useHarnessStore((s) => s.searchQuery);
+}
+
+export function useHarnessLatestCommandItemId(runId: string | null): string | null {
+  return useHarnessStore((s) => (runId ? (s.latestCommandItemIdByRun[runId] ?? null) : null));
+}
+
 export function useHarnessRun(runId: string | null): HarnessRunSummary | undefined {
   return useHarnessStore((s) => (runId ? s.runsById[runId] : undefined));
 }

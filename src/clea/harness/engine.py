@@ -36,11 +36,14 @@ from clea.core.policy import (
 from clea.core.protocol import (
     ApprovalDecision,
     ApprovalReason,
+    HarnessAdapterId,
+    HarnessAdapterInfo,
     HarnessApprovalRequestedData,
     HarnessApprovalRequestedEvent,
     HarnessApprovalResolvedData,
     HarnessApprovalResolvedEvent,
     HarnessApprovalScope,
+    HarnessAttachment,
     HarnessCheckpointCapturedData,
     HarnessCheckpointCapturedEvent,
     HarnessCheckpointDiffResult,
@@ -56,6 +59,7 @@ from clea.core.protocol import (
     HarnessItemUpdatedEvent,
     HarnessModelRoute,
     HarnessPermissionMode,
+    HarnessProject,
     HarnessRunCreateParams,
     HarnessRunHistoryPageResult,
     HarnessRunSnapshotResult,
@@ -75,6 +79,19 @@ from clea.core.protocol import (
 from clea.core.router import ModelRouter
 from clea.core.task_planner import TaskPlanner
 from clea.harness.checkpoints import CheckpointService
+from clea.harness.cli_runner import (
+    CliRunCallbacks,
+    CliToolEvent,
+    CliUsage,
+    ExternalCliAdapterId,
+    SpawnProcessFn,
+    WhichFn,
+    discover_cli_adapters,
+    format_prompt_with_attachments,
+    get_adapter_descriptor,
+    is_external_cli_adapter,
+    run_cli_adapter,
+)
 from clea.harness.coalescer import DEFAULT_DELTA_FLUSH_INTERVAL_S, DeltaCoalescer
 from clea.harness.output_hub import CommandOutputHub, OutputStream
 from clea.harness.store import HarnessEventStore
@@ -254,15 +271,20 @@ class _ActiveRun:
     permission_mode: RuntimePermissionMode
     model_route: HarnessModelRoute
     workspace_root: Path | None
-    planner: TaskPlanner
+    planner: TaskPlanner | None = None
+    adapter: HarnessAdapterId = "clea_local"
+    cli_session_id: str | None = None
+    attachments: list[dict[str, Any]] = field(default_factory=list)
     provider_route: str = "local"
     task: asyncio.Task[None] | None = None
+    cancel_event: asyncio.Event | None = None
     pending_approvals: dict[str, _PendingApproval] = field(default_factory=dict)
     approved_once_grants: dict[tuple[str, str], int] = field(default_factory=dict)
     approved_workspace_tools: set[str] = field(default_factory=set)
     proposed_plan: list[dict[str, Any]] = field(default_factory=list)
     artifacts: dict[str, Any] = field(default_factory=dict)
     queued_steering: list[str] = field(default_factory=list)
+    queued_cli_turns: list[tuple[str, list[dict[str, Any]]]] = field(default_factory=list)
     plan_item_id: str | None = None
     cancel_requested: bool = False
     cancel_reason: str = "user_cancelled"
@@ -272,6 +294,20 @@ class _ActiveRun:
     turn_index: int = 0
     checkpoint_captured_this_turn: bool = False
     external_on_progress: Callable[[TaskProgressData], Awaitable[None] | None] | None = None
+
+
+def _normalize_attachments_list(
+    attachments: list[HarnessAttachment] | list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    if not attachments:
+        return []
+    out: list[dict[str, Any]] = []
+    for item in attachments:
+        if hasattr(item, "model_dump"):
+            out.append(item.model_dump(mode="json"))
+        elif isinstance(item, dict):
+            out.append(dict(item))
+    return out
 
 
 class HarnessEngine:
@@ -293,6 +329,9 @@ class HarnessEngine:
         on_cancel_inflight: CancelInflightCallback | None = None,
         approval_timeout: float = DEFAULT_APPROVAL_TIMEOUT_S,
         delta_flush_interval_s: float = DEFAULT_DELTA_FLUSH_INTERVAL_S,
+        cli_spawn_process: SpawnProcessFn | None = None,
+        cli_which: WhichFn | None = None,
+        cli_platform: str | None = None,
     ) -> None:
         self.store = store
         self._registry = registry
@@ -309,6 +348,9 @@ class HarnessEngine:
         self._on_event = on_event
         self._on_cancel_inflight = on_cancel_inflight
         self._approval_timeout = max(0.05, float(approval_timeout))
+        self._cli_spawn_process = cli_spawn_process
+        self._cli_which = cli_which
+        self._cli_platform = cli_platform
         self._runs: dict[str, _ActiveRun] = {}
         self._artifacts_by_run: dict[str, dict[str, Any]] = {}
         self.output_hub = CommandOutputHub(on_chunk=self._emit_command_output_event)
@@ -374,6 +416,8 @@ class HarnessEngine:
             run_id=str(run_dict["run_id"]),
             seq=int(run_dict.get("latest_seq") or 0) if seq is None else int(seq),
             status=run_dict["status"],
+            adapter=run_dict.get("adapter") or "clea_local",
+            cli_session_id=run_dict.get("cli_session_id"),
             interaction_mode=run_dict["interaction_mode"],
             permission_mode=run_dict["permission_mode"],
             model_route=run_dict["model_route"],
@@ -508,13 +552,41 @@ class HarnessEngine:
         """Transition orphaned ``running`` / ``awaiting_approval`` runs to ``failed``."""
         return self.store.reconcile_orphaned_running(reason=reason)
 
+    def list_projects(self) -> list[HarnessProject]:
+        """Return saved Harness project workspaces ordered by recency."""
+        return [HarnessProject.model_validate(p) for p in self.store.list_projects()]
+
+    def add_project(self, path: str, *, name: str | None = None) -> HarnessProject:
+        """Validate an existing local directory and persist it as a Harness project."""
+        cleaned = (path or "").strip()
+        if not cleaned:
+            raise ValueError("Project path must not be empty.")
+        resolved = Path(cleaned).expanduser().resolve()
+        if not resolved.exists():
+            raise ValueError(f"Project directory does not exist: {resolved}")
+        if not resolved.is_dir():
+            raise ValueError(f"Project path is not a directory: {resolved}")
+        row = self.store.upsert_project(str(resolved), name=name)
+        return HarnessProject.model_validate(row)
+
+    def remove_project(self, project_id: str) -> bool:
+        """Delete a saved Harness project by ``project_id``."""
+        return self.store.remove_project(project_id)
+
+    def list_adapters(self) -> list[HarnessAdapterInfo]:
+        """Discover installed external CLI adapters plus built-in ``clea_local``."""
+        raw = discover_cli_adapters(which=self._cli_which, platform=self._cli_platform)
+        return [HarnessAdapterInfo.model_validate(item) for item in raw]
+
     def shell_snapshot(self, *, limit: int = 50) -> HarnessShellSnapshotResult:
-        """Return lightweight sidebar snapshot of Harness runs and ``global_seq``."""
+        """Return lightweight sidebar snapshot of Harness runs, projects, and adapters."""
         raw_runs, global_seq = self.store.list_runs(limit=limit)
         return HarnessShellSnapshotResult(
             ok=True,
             global_seq=global_seq,
             runs=[_dict_to_run_summary(r) for r in raw_runs],
+            projects=self.list_projects(),
+            adapters=self.list_adapters(),
         )
 
     def run_snapshot(self, run_id: str, *, limit: int = 80) -> HarnessRunSnapshotResult | None:
@@ -1020,12 +1092,20 @@ class HarnessEngine:
     ) -> HarnessRunSummary:
         """Create a persisted Harness run, emit initial goal item, and spawn execution."""
         rid = (params.run_id or "").strip() or new_id()
-        provider, provider_route = self._select_provider_for_route(rid, params.model_route)
+        adapter: HarnessAdapterId = params.adapter
+        is_external = is_external_cli_adapter(adapter)
+        attachments_dicts = _normalize_attachments_list(params.attachments)
         ws_root = (
             Path(params.workspace_path).expanduser().resolve() if params.workspace_path else None
         )
         imode = InteractionMode(params.interaction_mode)
         pmode = RuntimePermissionMode(params.permission_mode)
+        if is_external:
+            provider: LLMProvider | None = None
+            provider_route = f"cli:{adapter}"
+        else:
+            provider, provider_route = self._select_provider_for_route(rid, params.model_route)
+
         branch_name: str | None = None
         baseline_ref: str | None = None
         if ws_root is not None:
@@ -1045,6 +1125,8 @@ class HarnessEngine:
             goal=params.goal,
             title=params.title,
             status="running" if start_immediately else "queued",
+            adapter=adapter,
+            attachments=attachments_dicts,
             interaction_mode=imode.value,
             permission_mode=pmode.value,
             model_route=params.model_route,
@@ -1055,34 +1137,60 @@ class HarnessEngine:
             max_steps=params.max_steps,
         )
 
-        # Dummy placeholder replaced immediately with active pipeline
-        dummy_pipe = HookPipeline()
-        planner = self._make_planner_for_run(
-            run_id=rid,
-            provider=provider,
-            provider_route=provider_route,
-            model_route=params.model_route,
-            interaction_mode=imode,
-            permission_mode=pmode,
-            workspace_root=ws_root,
-            max_steps=params.max_steps,
-            hook_pipeline=dummy_pipe,
-        )
-        active = _ActiveRun(
-            run_id=rid,
-            goal=params.goal.strip(),
-            max_steps=params.max_steps,
-            interaction_mode=imode,
-            permission_mode=pmode,
-            model_route=params.model_route,
-            workspace_root=ws_root,
-            planner=planner,
-            provider_route=provider_route,
-            baseline_ref=baseline_ref,
-        )
-        active.planner.hook_pipeline = self._build_run_hook_pipeline(active)
+        if is_external:
+            active = _ActiveRun(
+                run_id=rid,
+                goal=params.goal.strip(),
+                max_steps=params.max_steps,
+                interaction_mode=imode,
+                permission_mode=pmode,
+                model_route=params.model_route,
+                workspace_root=ws_root,
+                planner=None,
+                adapter=adapter,
+                attachments=attachments_dicts,
+                provider_route=provider_route,
+                cancel_event=asyncio.Event(),
+                baseline_ref=baseline_ref,
+            )
+        else:
+            # Dummy placeholder replaced immediately with active pipeline
+            dummy_pipe = HookPipeline()
+            planner = self._make_planner_for_run(
+                run_id=rid,
+                provider=provider,
+                provider_route=provider_route,
+                model_route=params.model_route,
+                interaction_mode=imode,
+                permission_mode=pmode,
+                workspace_root=ws_root,
+                max_steps=params.max_steps,
+                hook_pipeline=dummy_pipe,
+            )
+            active = _ActiveRun(
+                run_id=rid,
+                goal=params.goal.strip(),
+                max_steps=params.max_steps,
+                interaction_mode=imode,
+                permission_mode=pmode,
+                model_route=params.model_route,
+                workspace_root=ws_root,
+                planner=planner,
+                adapter="clea_local",
+                attachments=attachments_dicts,
+                provider_route=provider_route,
+                baseline_ref=baseline_ref,
+            )
+            assert active.planner is not None
+            active.planner.hook_pipeline = self._build_run_hook_pipeline(active)
+
         self._runs[rid] = active
 
+        goal_result = (
+            {"attachments": [a.get("name") for a in attachments_dicts]}
+            if attachments_dicts
+            else None
+        )
         await self._persist_and_emit_item(
             rid,
             HarnessTimelineItem(
@@ -1091,15 +1199,26 @@ class HarnessEngine:
                 status="completed",
                 title="Goal",
                 text=params.goal.strip(),
+                result=goal_result,
             ),
         )
         await self._persist_and_emit_run_updated(rid, self.store.get_run(rid) or run_raw)
 
         if start_immediately:
-            active.task = asyncio.create_task(
-                self._execute_run(active),
-                name=f"harness-run-{rid[:8]}",
-            )
+            if is_external:
+                active.task = asyncio.create_task(
+                    self._execute_cli_run(
+                        active,
+                        prompt=active.goal,
+                        attachments=list(active.attachments),
+                    ),
+                    name=f"harness-cli-{rid[:8]}",
+                )
+            else:
+                active.task = asyncio.create_task(
+                    self._execute_run(active),
+                    name=f"harness-run-{rid[:8]}",
+                )
 
         latest = self.store.get_run(rid)
         return _dict_to_run_summary(latest or run_raw)
@@ -1320,13 +1439,272 @@ class HarnessEngine:
             self._runs.pop(rid, None)
             raise
 
+    async def _run_single_cli_turn(
+        self,
+        active: _ActiveRun,
+        *,
+        adapter: ExternalCliAdapterId,
+        adapter_label: str,
+        prompt: str,
+        attachments: list[dict[str, Any]],
+    ) -> tuple[bool, bool, str, str | None]:
+        """Execute one external CLI subprocess turn.
+
+        Returns ``(ok, cancelled, final_text, error)``.
+        """
+        rid = active.run_id
+        started = time.perf_counter()
+        active.checkpoint_captured_this_turn = False
+        if active.cancel_event is None or active.cancel_event.is_set():
+            active.cancel_event = asyncio.Event()
+
+        resp_item_id = f"resp-{new_id()[:8]}"
+        cmd_item_id = f"cmd-{new_id()[:8]}"
+        cmd_item_announced = False
+        streamed_text_parts: list[str] = []
+        tool_item_ids: dict[str, str] = {}
+
+        await self._persist_and_emit_item(
+            rid,
+            HarnessTimelineItem(
+                item_id=resp_item_id,
+                kind="summary",
+                status="streaming",
+                title=adapter_label,
+                text="",
+            ),
+        )
+
+        async def _on_session_id(sid: str) -> None:
+            active.cli_session_id = sid
+            updated = self.store.update_run(rid, cli_session_id=sid)
+            if updated is not None:
+                await self._emit_run_updated(updated)
+
+        def _on_text_delta(delta: str) -> None:
+            streamed_text_parts.append(delta)
+            self.push_delta(rid, resp_item_id, "text", delta)
+
+        async def _on_tool_event(ev: CliToolEvent) -> None:
+            key = ev.call_id or f"anon-{new_id()[:8]}"
+            is_new = key not in tool_item_ids
+            item_id = tool_item_ids.setdefault(key, f"tool-{new_id()[:8]}")
+            if is_new:
+                active.steps_taken += 1
+            item_kind: HarnessItemKind = (
+                "command"
+                if ev.tool_name == "command_execution"
+                else _classify_item_kind(ev.tool_name, ev.arguments)
+            )
+            if ev.phase == "error" or ev.is_error:
+                item_status = "error"
+            elif ev.phase == "completed":
+                item_status = "completed"
+            else:
+                item_status = "running"
+            item_result: dict[str, Any] | None = None
+            if ev.output or ev.is_error:
+                item_result = {"output": ev.output, "is_error": ev.is_error}
+            await self._persist_and_emit_item(
+                rid,
+                HarnessTimelineItem(
+                    item_id=item_id,
+                    kind=item_kind,
+                    status=item_status,
+                    title=ev.title or ev.tool_name,
+                    text=ev.output[:4000] if ev.output else "",
+                    tool=ev.tool_name,
+                    arguments=ev.arguments,
+                    result=item_result,
+                ),
+            )
+            if is_new:
+                updated = self.store.update_run(rid, steps_taken=active.steps_taken)
+                if updated is not None:
+                    await self._emit_run_updated(updated)
+
+        async def _on_command_output(stream: OutputStream, chunk: str) -> None:
+            nonlocal cmd_item_announced
+            if not cmd_item_announced:
+                cmd_item_announced = True
+                await self._persist_and_emit_item(
+                    rid,
+                    HarnessTimelineItem(
+                        item_id=cmd_item_id,
+                        kind="command",
+                        status="running",
+                        title=f"{adapter_label} output",
+                        text="",
+                    ),
+                )
+            await self.emit_command_output(rid, cmd_item_id, stream, chunk)
+
+        async def _on_usage(usage: CliUsage) -> None:
+            await self._record_usage(
+                rid,
+                active.provider_route,
+                TokenUsage(
+                    input_tokens=usage.input_tokens,
+                    output_tokens=usage.output_tokens,
+                ),
+            )
+
+        cli_result = await run_cli_adapter(
+            adapter=adapter,
+            prompt=prompt,
+            workspace_dir=active.workspace_root,
+            permission_mode=active.permission_mode.value,
+            interaction_mode=active.interaction_mode.value,
+            resume_session_id=active.cli_session_id,
+            attachments=attachments,
+            callbacks=CliRunCallbacks(
+                on_session_id=_on_session_id,
+                on_text_delta=_on_text_delta,
+                on_tool_event=_on_tool_event,
+                on_command_output=_on_command_output,
+                on_usage=_on_usage,
+            ),
+            cancel_event=active.cancel_event,
+            spawn_process=self._cli_spawn_process,
+            which=self._cli_which,
+            platform=self._cli_platform,
+        )
+
+        await self.delta_coalescer.flush_run(rid)
+        if cmd_item_announced:
+            await self.finish_command_output(
+                rid,
+                cmd_item_id,
+                title=f"{adapter_label} output",
+                exit_code=cli_result.exit_code,
+            )
+        if cli_result.session_id and cli_result.session_id != active.cli_session_id:
+            active.cli_session_id = cli_result.session_id
+            self.store.update_run(rid, cli_session_id=cli_result.session_id)
+
+        duration_ms = int((time.perf_counter() - started) * 1000.0)
+        if active.cancel_requested or cli_result.cancelled:
+            partial = cli_result.final_text or "".join(streamed_text_parts).strip()
+            await self._persist_and_emit_item(
+                rid,
+                HarnessTimelineItem(
+                    item_id=resp_item_id,
+                    kind="summary",
+                    status="failed",
+                    title=adapter_label,
+                    text=partial or f"Cancelled ({active.cancel_reason}).",
+                    goal_verified=False,
+                    duration_ms=duration_ms,
+                ),
+            )
+            return (False, True, partial, cli_result.error)
+
+        await self._capture_workspace_checkpoint(active)
+
+        final_text = (
+            cli_result.final_text
+            or "".join(streamed_text_parts).strip()
+            or cli_result.error
+            or "Turn completed."
+        )
+        await self._persist_and_emit_item(
+            rid,
+            HarnessTimelineItem(
+                item_id=resp_item_id,
+                kind="summary",
+                status="completed" if cli_result.ok else "failed",
+                title=adapter_label,
+                text=final_text,
+                goal_verified=True if cli_result.ok else False,
+                duration_ms=duration_ms,
+            ),
+        )
+        return (cli_result.ok, False, final_text, cli_result.error)
+
+    async def _execute_cli_run(
+        self,
+        active: _ActiveRun,
+        *,
+        prompt: str,
+        attachments: list[dict[str, Any]] | None = None,
+    ) -> None:
+        rid = active.run_id
+        adapter: ExternalCliAdapterId = active.adapter  # type: ignore[assignment]
+        desc = get_adapter_descriptor(adapter)
+        adapter_label = desc.label if desc is not None else adapter
+        current_prompt = prompt
+        current_attachments = list(attachments or [])
+
+        try:
+            while True:
+                if active.cancel_requested:
+                    await self._finalize_cancelled(active, active.cancel_reason)
+                    return
+
+                ok, cancelled, final_text, error = await self._run_single_cli_turn(
+                    active,
+                    adapter=adapter,
+                    adapter_label=adapter_label,
+                    prompt=current_prompt,
+                    attachments=current_attachments,
+                )
+                if cancelled or active.cancel_requested:
+                    await self._finalize_cancelled(active, active.cancel_reason)
+                    return
+
+                if ok and active.queued_cli_turns and not active.cancel_requested:
+                    current_prompt, current_attachments = active.queued_cli_turns.pop(0)
+                    continue
+
+                now = _utc_now_iso()
+                final_status: HarnessRunStatus = "succeeded" if ok else "failed"
+                updated = self.store.update_run(
+                    rid,
+                    status=final_status,
+                    cli_session_id=active.cli_session_id,
+                    steps_taken=active.steps_taken,
+                    goal_verified=True if ok else False,
+                    summary=final_text[:500],
+                    error=error,
+                    finished_at=now,
+                )
+                if updated is not None:
+                    await self._persist_and_emit_run_updated(rid, updated)
+                self._runs.pop(rid, None)
+                return
+        except asyncio.CancelledError:
+            await self.delta_coalescer.flush_run(rid)
+            await self._finalize_cancelled(active, active.cancel_reason)
+        except Exception as exc:
+            await self.delta_coalescer.flush_run(rid)
+            err_msg = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+            logger.exception("External CLI Harness run %s failed: %s", rid, err_msg)
+            now = _utc_now_iso()
+            updated = self.store.update_run(
+                rid,
+                status="failed",
+                goal_verified=False,
+                summary=f"Run failed: {err_msg}",
+                error=err_msg,
+                finished_at=now,
+            )
+            if updated is not None:
+                await self._persist_and_emit_run_updated(rid, updated)
+            self._runs.pop(rid, None)
+
     async def _execute_run(self, active: _ActiveRun) -> None:
         rid = active.run_id
         started = time.perf_counter()
         active.checkpoint_captured_this_turn = False
+        assert active.planner is not None
+        effective_goal = (
+            format_prompt_with_attachments(active.goal, active.attachments)
+            if active.attachments
+            else active.goal
+        )
         try:
             result = await active.planner.run_task(
-                active.goal,
+                effective_goal,
                 task_id=rid,
                 max_steps=active.max_steps,
             )
@@ -1433,8 +1811,14 @@ class HarnessEngine:
             await self._persist_and_emit_run_updated(rid, updated, extra={"reason": reason})
         self._runs.pop(rid, None)
 
-    async def steer_run(self, run_id: str, instruction: str) -> dict[str, Any]:
-        """Queue mid-flight steering instruction on an active or awaiting-plan run."""
+    async def steer_run(
+        self,
+        run_id: str,
+        instruction: str,
+        *,
+        attachments: list[HarnessAttachment] | None = None,
+    ) -> dict[str, Any]:
+        """Queue mid-flight steering or launch a resumed follow-up turn for external CLI runs."""
         cleaned = instruction.strip()
         if not cleaned:
             return {
@@ -1443,7 +1827,119 @@ class HarnessEngine:
                 "accepted": False,
                 "message": "Steering instruction must not be empty.",
             }
+
+        turn_attachments = _normalize_attachments_list(attachments)
         active = self._runs.get(run_id)
+        run_raw = self.store.get_run(run_id)
+        adapter_str = (
+            active.adapter
+            if active is not None
+            else str((run_raw or {}).get("adapter") or "clea_local")
+        )
+
+        if is_external_cli_adapter(adapter_str):
+            if run_raw is None and active is None:
+                return {
+                    "ok": False,
+                    "run_id": run_id,
+                    "accepted": False,
+                    "message": f"No Harness run found with run_id '{run_id}'.",
+                }
+
+            if turn_attachments:
+                existing_atts = list(
+                    active.attachments
+                    if active is not None
+                    else (run_raw.get("attachments") if run_raw is not None else [])
+                )
+                merged_atts = [*existing_atts, *turn_attachments]
+                self.store.update_run(run_id, attachments=merged_atts)
+                if active is not None:
+                    active.attachments = merged_atts
+
+            steer_result = (
+                {"attachments": [a.get("name") for a in turn_attachments]}
+                if turn_attachments
+                else None
+            )
+            await self._persist_and_emit_item(
+                run_id,
+                HarnessTimelineItem(
+                    item_id=f"steer-{new_id()[:8]}",
+                    kind="steering",
+                    status="completed",
+                    title="Follow-up prompt",
+                    text=cleaned,
+                    result=steer_result,
+                ),
+            )
+
+            if active is not None and active.task is not None and not active.task.done():
+                active.queued_steering.append(cleaned)
+                active.queued_cli_turns.append((cleaned, turn_attachments))
+                return {
+                    "ok": True,
+                    "run_id": run_id,
+                    "accepted": True,
+                    "message": "Follow-up prompt queued for next turn.",
+                }
+
+            assert run_raw is not None
+            if active is None:
+                ws_raw = run_raw.get("workspace_path")
+                ws_root = Path(ws_raw).expanduser().resolve() if ws_raw else None
+                imode = InteractionMode(str(run_raw.get("interaction_mode") or "execute"))
+                pmode = RuntimePermissionMode(str(run_raw.get("permission_mode") or "supervised"))
+                mroute: HarnessModelRoute = run_raw.get("model_route") or "auto"
+                active = _ActiveRun(
+                    run_id=run_id,
+                    goal=str(run_raw.get("goal") or ""),
+                    max_steps=int(run_raw.get("max_steps") or 12),
+                    interaction_mode=imode,
+                    permission_mode=pmode,
+                    model_route=mroute,
+                    workspace_root=ws_root,
+                    planner=None,
+                    adapter=adapter_str,  # type: ignore[arg-type]
+                    cli_session_id=run_raw.get("cli_session_id"),
+                    attachments=list(run_raw.get("attachments") or []),
+                    provider_route=str(run_raw.get("provider_route") or f"cli:{adapter_str}"),
+                    cancel_event=asyncio.Event(),
+                    steps_taken=int(run_raw.get("steps_taken") or 0),
+                    turn_index=len(self.store.list_checkpoints(run_id)),
+                )
+                self._runs[run_id] = active
+            else:
+                if run_raw.get("cli_session_id") and not active.cli_session_id:
+                    active.cli_session_id = str(run_raw["cli_session_id"])
+                active.cancel_requested = False
+                active.cancel_event = asyncio.Event()
+
+            updated = self.store.update_run(
+                run_id,
+                status="running",
+                error=None,
+                finished_at=None,
+                summary="Running follow-up turn...",
+            )
+            if updated is not None:
+                await self._persist_and_emit_run_updated(run_id, updated)
+
+            active.task = asyncio.create_task(
+                self._execute_cli_run(
+                    active,
+                    prompt=cleaned,
+                    attachments=turn_attachments,
+                ),
+                name=f"harness-cli-resume-{run_id[:8]}",
+            )
+            return {
+                "ok": True,
+                "run_id": run_id,
+                "accepted": True,
+                "message": "Follow-up turn started.",
+            }
+
         if active is None:
             return {
                 "ok": False,
@@ -1451,11 +1947,19 @@ class HarnessEngine:
                 "accepted": False,
                 "message": f"No active Harness run found with run_id '{run_id}'.",
             }
+        if turn_attachments:
+            active.attachments = [*active.attachments, *turn_attachments]
+            self.store.update_run(run_id, attachments=active.attachments)
+        effective_instruction = (
+            format_prompt_with_attachments(cleaned, turn_attachments)
+            if turn_attachments
+            else cleaned
+        )
         active.queued_steering.append(cleaned)
-        if active.task is not None and not active.task.done():
-            await active.planner.steer(run_id, cleaned)
+        if active.task is not None and not active.task.done() and active.planner is not None:
+            await active.planner.steer(run_id, effective_instruction)
         else:
-            active.goal = f"{active.goal}\n[Steering]: {cleaned}"
+            active.goal = f"{active.goal}\n[Steering]: {effective_instruction}"
         await self._persist_and_emit_item(
             run_id,
             HarnessTimelineItem(
@@ -1464,6 +1968,11 @@ class HarnessEngine:
                 status="completed",
                 title="Steering instruction",
                 text=cleaned,
+                result=(
+                    {"attachments": [a.get("name") for a in turn_attachments]}
+                    if turn_attachments
+                    else None
+                ),
             ),
         )
         return {
@@ -1497,24 +2006,50 @@ class HarnessEngine:
         active.cancel_requested = True
         active.cancel_reason = reason or "user_cancelled"
         await self._resolve_all_pending_approvals(active, "deny", reason="user")
-        await active.planner.cancel(run_id, reason=active.cancel_reason)
+        if active.cancel_event is not None:
+            active.cancel_event.set()
+        if active.planner is not None:
+            await active.planner.cancel(run_id, reason=active.cancel_reason)
         if active.task is not None and not active.task.done():
-            active.task.cancel()
-            try:
-                await asyncio.wait_for(asyncio.shield(active.task), timeout=2.0)
-            except TimeoutError:
-                return {
-                    "ok": False,
-                    "run_id": run_id,
-                    "cancelled": False,
-                    "status": "cancelling",
-                    "message": (
-                        f"Cancellation requested for run '{run_id}', "
-                        "but task did not stop within timeout."
-                    ),
-                }
-            except (asyncio.CancelledError, Exception):
-                pass
+            if is_external_cli_adapter(active.adapter):
+                try:
+                    await asyncio.wait_for(asyncio.shield(active.task), timeout=2.0)
+                except TimeoutError:
+                    active.task.cancel()
+                    try:
+                        await asyncio.wait_for(asyncio.shield(active.task), timeout=1.5)
+                    except TimeoutError:
+                        return {
+                            "ok": False,
+                            "run_id": run_id,
+                            "cancelled": False,
+                            "status": "cancelling",
+                            "message": (
+                                f"Cancellation requested for run '{run_id}', "
+                                "but task did not stop within timeout."
+                            ),
+                        }
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                except (asyncio.CancelledError, Exception):
+                    pass
+            else:
+                active.task.cancel()
+                try:
+                    await asyncio.wait_for(asyncio.shield(active.task), timeout=2.0)
+                except TimeoutError:
+                    return {
+                        "ok": False,
+                        "run_id": run_id,
+                        "cancelled": False,
+                        "status": "cancelling",
+                        "message": (
+                            f"Cancellation requested for run '{run_id}', "
+                            "but task did not stop within timeout."
+                        ),
+                    }
+                except (asyncio.CancelledError, Exception):
+                    pass
         else:
             await self._finalize_cancelled(active, active.cancel_reason)
         return {
@@ -1548,7 +2083,8 @@ class HarnessEngine:
             if active is not None:
                 prev_imode = active.interaction_mode
                 active.interaction_mode = imode
-                active.planner.interaction_mode = imode
+                if active.planner is not None:
+                    active.planner.interaction_mode = imode
                 if (
                     prev_imode is InteractionMode.PLAN
                     and imode is InteractionMode.EXECUTE
@@ -1559,6 +2095,7 @@ class HarnessEngine:
                 str(run_raw.get("interaction_mode") or "") == InteractionMode.PLAN.value
                 and imode is InteractionMode.EXECUTE
                 and run_raw["status"] == "awaiting_plan"
+                and not is_external_cli_adapter(str(run_raw.get("adapter") or "clea_local"))
             ):
                 # Reconstruct an in-memory run after restart so awaiting_plan promotes cleanly.
                 eff_pmode = RuntimePermissionMode(
@@ -1591,6 +2128,7 @@ class HarnessEngine:
                     planner=planner,
                     provider_route=provider_route,
                 )
+                assert active.planner is not None
                 active.planner.hook_pipeline = self._build_run_hook_pipeline(active)
                 self._runs[run_id] = active
                 updates["provider_route"] = provider_route
@@ -1601,21 +2139,26 @@ class HarnessEngine:
             updates["permission_mode"] = pmode.value
             if active is not None:
                 active.permission_mode = pmode
-                active.planner.permission_mode = pmode
+                if active.planner is not None:
+                    active.planner.permission_mode = pmode
 
         if model_route is not None:
             updates["model_route"] = model_route
-            provider, provider_route = self._select_provider_for_route(run_id, model_route)
-            updates["provider_route"] = provider_route
-            if active is not None:
+            if not is_external_cli_adapter(str(run_raw.get("adapter") or "clea_local")):
+                provider, provider_route = self._select_provider_for_route(run_id, model_route)
+                updates["provider_route"] = provider_route
+                if active is not None:
+                    active.model_route = model_route
+                    active.provider_route = provider_route
+                    if active.planner is not None:
+                        active.planner._provider = self._wrap_metered_provider(
+                            run_id,
+                            provider,
+                            provider_route,
+                            model_route=model_route,
+                        )
+            elif active is not None:
                 active.model_route = model_route
-                active.provider_route = provider_route
-                active.planner._provider = self._wrap_metered_provider(
-                    run_id,
-                    provider,
-                    provider_route,
-                    model_route=model_route,
-                )
 
         if promote_to_execute and active is not None:
             updates["status"] = "running"

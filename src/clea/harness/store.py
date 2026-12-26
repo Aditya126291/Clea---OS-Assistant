@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sqlite3
 import threading
 import weakref
@@ -32,6 +33,9 @@ _UPDATABLE_RUN_COLUMNS: frozenset[str] = frozenset(
     {
         "title",
         "status",
+        "adapter",
+        "cli_session_id",
+        "attachments",
         "interaction_mode",
         "permission_mode",
         "model_route",
@@ -84,13 +88,88 @@ def _sanitize_payload(payload: dict[str, Any]) -> dict[str, Any]:
     return cleaned
 
 
+def _sanitize_attachments(attachments: Any) -> list[dict[str, Any]]:
+    """Normalize and redact run attachment metadata/previews before persisting."""
+    if not attachments or not isinstance(attachments, (list, tuple)):
+        return []
+    out: list[dict[str, Any]] = []
+    for raw in attachments:
+        if hasattr(raw, "model_dump"):
+            item = raw.model_dump()
+        elif isinstance(raw, dict):
+            item = dict(raw)
+        else:
+            continue
+        sanitized = _sanitize_payload(item)
+        name = _sanitize_audit_string(str(sanitized.get("name") or "").strip())
+        if not name:
+            continue
+        raw_path = sanitized.get("path")
+        path_val = (
+            _sanitize_audit_string(str(raw_path).strip())
+            if isinstance(raw_path, str) and raw_path.strip()
+            else None
+        )
+        mime_val = str(sanitized.get("mime_type") or "text/plain").strip() or "text/plain"
+        try:
+            size_val = max(0, int(sanitized.get("size_bytes") or 0))
+        except (TypeError, ValueError):
+            size_val = 0
+        raw_preview = sanitized.get("content_preview")
+        preview_val = (
+            _sanitize_audit_string(str(raw_preview))[:16000]
+            if isinstance(raw_preview, str)
+            else None
+        )
+        out.append(
+            {
+                "name": name,
+                "path": path_val,
+                "mime_type": mime_val,
+                "size_bytes": size_val,
+                "content_preview": preview_val,
+            }
+        )
+    return out
+
+
+def _normalize_project_path(raw_path: str) -> str:
+    cleaned = raw_path.strip()
+    if not cleaned:
+        raise ValueError("Project path must not be empty")
+    return str(Path(cleaned).expanduser().resolve(strict=False))
+
+
+def _row_to_project_dict(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "project_id": str(row["project_id"]),
+        "name": str(row["name"]),
+        "path": str(row["path"]),
+        "last_opened_at": str(row["last_opened_at"]),
+        "created_at": str(row["created_at"]),
+    }
+
+
 def _row_to_run_dict(row: sqlite3.Row) -> dict[str, Any]:
     raw_gv = row["goal_verified"]
     goal_verified: bool | None = None if raw_gv is None else bool(raw_gv)
+    keys = set(row.keys())
+    raw_adapter = row["adapter"] if "adapter" in keys else "clea_local"
+    adapter = str(raw_adapter or "clea_local").strip() or "clea_local"
+    cli_session_id = row["cli_session_id"] if "cli_session_id" in keys else None
+    raw_attachments_json = row["attachments_json"] if "attachments_json" in keys else "[]"
+    try:
+        parsed_attachments = json.loads(raw_attachments_json or "[]")
+    except Exception:
+        parsed_attachments = []
+    attachments = _sanitize_attachments(parsed_attachments)
     return {
         "run_id": str(row["run_id"]),
         "title": str(row["title"]),
         "status": str(row["status"]),
+        "adapter": adapter,
+        "cli_session_id": cli_session_id,
+        "attachments": attachments,
         "interaction_mode": str(row["interaction_mode"]),
         "permission_mode": str(row["permission_mode"]),
         "model_route": str(row["model_route"]),
@@ -229,6 +308,9 @@ class HarnessEventStore:
                         run_id TEXT PRIMARY KEY,
                         title TEXT NOT NULL,
                         status TEXT NOT NULL,
+                        adapter TEXT NOT NULL DEFAULT 'clea_local',
+                        cli_session_id TEXT,
+                        attachments_json TEXT NOT NULL DEFAULT '[]',
                         interaction_mode TEXT NOT NULL DEFAULT 'execute',
                         permission_mode TEXT NOT NULL DEFAULT 'supervised',
                         model_route TEXT NOT NULL DEFAULT 'auto',
@@ -254,6 +336,17 @@ class HarnessEventStore:
 
                     CREATE INDEX IF NOT EXISTS idx_harness_runs_updated
                         ON harness_runs(updated_at DESC);
+
+                    CREATE TABLE IF NOT EXISTS harness_projects (
+                        project_id TEXT PRIMARY KEY,
+                        name TEXT NOT NULL,
+                        path TEXT NOT NULL UNIQUE,
+                        last_opened_at TEXT NOT NULL,
+                        created_at TEXT NOT NULL
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_harness_projects_last_opened
+                        ON harness_projects(last_opened_at DESC);
 
                     CREATE TABLE IF NOT EXISTS harness_events (
                         run_id TEXT NOT NULL,
@@ -289,6 +382,22 @@ class HarnessEventStore:
                         ON harness_checkpoints(run_id, turn_index DESC);
                     """
                 )
+                existing_cols = {
+                    str(row["name"])
+                    for row in conn.execute("PRAGMA table_info(harness_runs)").fetchall()
+                }
+                if "adapter" not in existing_cols:
+                    conn.execute(
+                        "ALTER TABLE harness_runs "
+                        "ADD COLUMN adapter TEXT NOT NULL DEFAULT 'clea_local'"
+                    )
+                if "cli_session_id" not in existing_cols:
+                    conn.execute("ALTER TABLE harness_runs ADD COLUMN cli_session_id TEXT")
+                if "attachments_json" not in existing_cols:
+                    conn.execute(
+                        "ALTER TABLE harness_runs "
+                        "ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'"
+                    )
             self._schema_ensured = True
 
     def _bump_global_seq_locked(self, conn: sqlite3.Connection) -> int:
@@ -316,6 +425,9 @@ class HarnessEventStore:
         run_id: str | None = None,
         title: str | None = None,
         status: str = "running",
+        adapter: str = "clea_local",
+        cli_session_id: str | None = None,
+        attachments: list[dict[str, Any]] | None = None,
         interaction_mode: str = "execute",
         permission_mode: str = "supervised",
         model_route: str = "auto",
@@ -330,24 +442,35 @@ class HarnessEventStore:
         rid = (run_id or "").strip() or _new_id()
         safe_goal = _sanitize_audit_string(goal.strip())
         safe_title = _sanitize_audit_string((title or safe_goal[:80] or "Harness Run").strip())
+        safe_adapter = str(adapter or "clea_local").strip() or "clea_local"
+        safe_cli_session_id = (
+            _sanitize_audit_string(cli_session_id.strip())
+            if isinstance(cli_session_id, str) and cli_session_id.strip()
+            else None
+        )
+        safe_attachments_json = json.dumps(_sanitize_attachments(attachments), ensure_ascii=False)
         now = _utc_now_iso()
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT INTO harness_runs (
-                    run_id, title, status, interaction_mode, permission_mode,
+                    run_id, title, status, adapter, cli_session_id, attachments_json,
+                    interaction_mode, permission_mode,
                     model_route, workspace_path, branch_name, provider_route,
                     source_chat_session_id, goal, steps_taken, max_steps,
                     goal_verified, verification_scope, input_tokens, output_tokens,
                     cloud_tokens, latest_seq, summary, error,
                     created_at, updated_at, finished_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, 'dispatch_only',
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, 'dispatch_only',
                           0, 0, 0, 0, '', NULL, ?, ?, NULL)
                 """,
                 (
                     rid,
                     safe_title,
                     status,
+                    safe_adapter,
+                    safe_cli_session_id,
+                    safe_attachments_json,
                     interaction_mode,
                     permission_mode,
                     model_route,
@@ -397,6 +520,18 @@ class HarnessEventStore:
                 raise ValueError(f"Unsupported harness_runs column: {key!r}")
             if key == "goal_verified":
                 updates[key] = None if val is None else (1 if bool(val) else 0)
+            elif key == "attachments":
+                updates["attachments_json"] = json.dumps(
+                    _sanitize_attachments(val), ensure_ascii=False
+                )
+            elif key == "adapter":
+                updates[key] = str(val or "clea_local").strip() or "clea_local"
+            elif key == "cli_session_id":
+                updates[key] = (
+                    _sanitize_audit_string(val.strip())
+                    if isinstance(val, str) and val.strip()
+                    else None
+                )
             elif key in {"title", "goal", "summary", "error"} and isinstance(val, str):
                 updates[key] = _sanitize_audit_string(val)
             else:
@@ -746,6 +881,103 @@ class HarnessEventStore:
         """Return the most recent checkpoint for *run_id*, if any."""
         items = self.list_checkpoints(run_id)
         return items[0] if items else None
+
+    def list_projects(self) -> list[dict[str, Any]]:
+        """List saved Harness project workspaces ordered by most recently opened first."""
+        self.ensure_schema()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM harness_projects
+                ORDER BY last_opened_at DESC, rowid DESC
+                """
+            ).fetchall()
+        return [_row_to_project_dict(r) for r in rows]
+
+    def upsert_project(self, path: str, name: str | None = None) -> dict[str, Any]:
+        """Insert or update a saved project workspace by normalized path."""
+        self.ensure_schema()
+        norm_path = _normalize_project_path(path)
+        explicit_name = (
+            _sanitize_audit_string(name.strip()) if isinstance(name, str) and name.strip() else None
+        )
+        default_name = _sanitize_audit_string(Path(norm_path).name or norm_path)
+        now = _utc_now_iso()
+        with self._connect() as conn:
+            if os.name == "nt":
+                existing = conn.execute(
+                    "SELECT * FROM harness_projects WHERE LOWER(path) = LOWER(?)",
+                    (norm_path,),
+                ).fetchone()
+            else:
+                existing = conn.execute(
+                    "SELECT * FROM harness_projects WHERE path = ?",
+                    (norm_path,),
+                ).fetchone()
+
+            if existing is not None:
+                project_id = str(existing["project_id"])
+                next_name = explicit_name or str(existing["name"])
+                conn.execute(
+                    """
+                    UPDATE harness_projects
+                    SET name = ?, path = ?, last_opened_at = ?
+                    WHERE project_id = ?
+                    """,
+                    (next_name, norm_path, now, project_id),
+                )
+            else:
+                project_id = _new_id()
+                conn.execute(
+                    """
+                    INSERT INTO harness_projects (
+                        project_id, name, path, last_opened_at, created_at
+                    ) VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (project_id, explicit_name or default_name, norm_path, now, now),
+                )
+            self._bump_global_seq_locked(conn)
+            row = conn.execute(
+                "SELECT * FROM harness_projects WHERE project_id = ?",
+                (project_id,),
+            ).fetchone()
+        assert row is not None
+        return _row_to_project_dict(row)
+
+    def touch_project(self, project_id: str) -> dict[str, Any] | None:
+        """Refresh ``last_opened_at`` for an existing saved project."""
+        self.ensure_schema()
+        now = _utc_now_iso()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE harness_projects
+                SET last_opened_at = ?
+                WHERE project_id = ?
+                """,
+                (now, project_id),
+            )
+            if cur.rowcount == 0:
+                return None
+            self._bump_global_seq_locked(conn)
+            row = conn.execute(
+                "SELECT * FROM harness_projects WHERE project_id = ?",
+                (project_id,),
+            ).fetchone()
+        return _row_to_project_dict(row) if row is not None else None
+
+    def remove_project(self, project_id: str) -> bool:
+        """Delete a saved project workspace by ``project_id``."""
+        self.ensure_schema()
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM harness_projects WHERE project_id = ?",
+                (project_id,),
+            )
+            if cur.rowcount == 0:
+                return False
+            self._bump_global_seq_locked(conn)
+            return True
 
     def export_trajectory_jsonl(self, run_id: str) -> str:
         """Export all persisted events for *run_id* as sanitized JSONL lines."""

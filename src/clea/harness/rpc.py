@@ -6,8 +6,12 @@ from typing import Any
 
 from clea.core.protocol import (
     METHOD_RESULTS,
+    HarnessAdaptersListResult,
     HarnessCheckpointDiffResult,
     HarnessCheckpointRollbackResult,
+    HarnessProjectAddResult,
+    HarnessProjectRemoveResult,
+    HarnessProjectsListResult,
     HarnessRunApproveResult,
     HarnessRunCancelResult,
     HarnessRunCreateResult,
@@ -21,6 +25,8 @@ HARNESS_READONLY_METHODS: frozenset[str] = frozenset(
         "harness.run_snapshot",
         "harness.run_history_page",
         "harness.checkpoint_diff",
+        "harness.projects_list",
+        "harness.adapters_list",
     }
 )
 
@@ -32,6 +38,8 @@ HARNESS_METHODS: frozenset[str] = HARNESS_READONLY_METHODS | frozenset(
         "harness.run_set_mode",
         "harness.run_approve",
         "harness.checkpoint_rollback",
+        "harness.project_add",
+        "harness.project_remove",
     }
 )
 
@@ -77,6 +85,7 @@ async def _handle_run_create(daemon: Any, conn: Any, req: Any) -> None:
     daemon._audit_log(
         "harness_run_create",
         run_id=run.run_id,
+        adapter=run.adapter,
         interaction_mode=run.interaction_mode,
         permission_mode=run.permission_mode,
         model_route=run.model_route,
@@ -90,11 +99,13 @@ async def _handle_run_steer(daemon: Any, conn: Any, req: Any) -> None:
     out = await daemon.harness_engine.steer_run(
         req.params.run_id,
         req.params.instruction,
+        attachments=req.params.attachments,
     )
     daemon._audit_log(
         "harness_run_steer",
         run_id=req.params.run_id,
         accepted=bool(out.get("accepted")),
+        attachment_count=len(req.params.attachments or []),
     )
     await daemon._respond(conn.ws, req, HarnessRunSteerResult.model_validate(out))
 
@@ -214,6 +225,51 @@ async def _handle_checkpoint_rollback(daemon: Any, conn: Any, req: Any) -> None:
     await daemon._respond(conn.ws, req, result_model.model_validate(result.model_dump()))
 
 
+async def _handle_projects_list(daemon: Any, conn: Any, req: Any) -> None:
+    projects = daemon.harness_engine.list_projects()
+    result_model = METHOD_RESULTS.get("harness.projects_list", HarnessProjectsListResult)
+    await daemon._respond(conn.ws, req, result_model(ok=True, projects=projects))
+
+
+async def _handle_project_add(daemon: Any, conn: Any, req: Any) -> None:
+    try:
+        project = daemon.harness_engine.add_project(
+            req.params.path,
+            name=req.params.name,
+        )
+    except ValueError as exc:
+        await daemon._respond(conn.ws, req, error=str(exc))
+        return
+    daemon._audit_log(
+        "harness_project_add",
+        project_id=project.project_id,
+        name=project.name,
+    )
+    result_model = METHOD_RESULTS.get("harness.project_add", HarnessProjectAddResult)
+    await daemon._respond(conn.ws, req, result_model(ok=True, project=project))
+
+
+async def _handle_project_remove(daemon: Any, conn: Any, req: Any) -> None:
+    removed = daemon.harness_engine.remove_project(req.params.project_id)
+    daemon._audit_log(
+        "harness_project_remove",
+        project_id=req.params.project_id,
+        removed=removed,
+    )
+    result_model = METHOD_RESULTS.get("harness.project_remove", HarnessProjectRemoveResult)
+    await daemon._respond(
+        conn.ws,
+        req,
+        result_model(ok=True, project_id=req.params.project_id, removed=removed),
+    )
+
+
+async def _handle_adapters_list(daemon: Any, conn: Any, req: Any) -> None:
+    adapters = daemon.harness_engine.list_adapters()
+    result_model = METHOD_RESULTS.get("harness.adapters_list", HarnessAdaptersListResult)
+    await daemon._respond(conn.ws, req, result_model(ok=True, adapters=adapters))
+
+
 _HANDLERS = {
     "harness.shell_snapshot": _handle_shell_snapshot,
     "harness.run_snapshot": _handle_run_snapshot,
@@ -225,6 +281,10 @@ _HANDLERS = {
     "harness.run_approve": _handle_run_approve,
     "harness.checkpoint_diff": _handle_checkpoint_diff,
     "harness.checkpoint_rollback": _handle_checkpoint_rollback,
+    "harness.projects_list": _handle_projects_list,
+    "harness.project_add": _handle_project_add,
+    "harness.project_remove": _handle_project_remove,
+    "harness.adapters_list": _handle_adapters_list,
 }
 
 

@@ -4,7 +4,7 @@ import { ActivityView } from "@/features/activity/ActivityView";
 import { ChatView } from "@/features/chat/ChatView";
 import { CommandPalette } from "@/features/command-palette/CommandPalette";
 import { DaemonOfflineScreen } from "@/features/connection/DaemonOfflineScreen";
-import { HarnessView } from "@/features/harness/HarnessView";
+import { HarnessAppShell } from "@/features/harness/HarnessAppShell";
 import { MemoryView } from "@/features/memory/MemoryView";
 import { QuickAskWindow } from "@/features/quick-ask/QuickAskWindow";
 import { SettingsView } from "@/features/settings/SettingsView";
@@ -84,6 +84,34 @@ function CleaShell() {
     );
   }
 
+  if (activeView === "harness") {
+    return (
+      <div className="flex h-full w-full flex-col overflow-hidden bg-[var(--bg)] text-[var(--text)]">
+        {lastError && (
+          <div
+            role="alert"
+            className="flex shrink-0 items-center justify-between gap-3 border-b border-red-500/30 bg-red-500/10 px-4 py-1.5 text-xs text-[var(--danger)]"
+          >
+            <span className="truncate">{lastError}</span>
+            <button
+              type="button"
+              onClick={clearError}
+              aria-label="Dismiss error"
+              className="rounded p-0.5 hover:bg-red-500/15 cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        )}
+        <div className="min-h-0 flex-1 overflow-hidden">
+          <HarnessAppShell />
+        </div>
+        <CommandPalette />
+        <UndoToast />
+      </div>
+    );
+  }
+
   return (
     <div className="flex h-full w-full overflow-hidden bg-[var(--bg)] text-[var(--text)]">
       <Sidebar />
@@ -106,7 +134,6 @@ function CleaShell() {
         )}
         <div className="min-h-0 flex-1 overflow-hidden">
           {activeView === "chat" && <ChatView />}
-          {activeView === "harness" && <HarnessView />}
           {activeView === "activity" && <ActivityView />}
           {activeView === "memory" && <MemoryView />}
           {activeView === "settings" && <SettingsView />}
