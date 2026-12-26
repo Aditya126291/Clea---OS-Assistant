@@ -119,6 +119,14 @@ export class WorkerRpcClient {
     };
     instance.onerror = (event: ErrorEvent | { message?: string }) => {
       const msg = event?.message || "Worker execution error";
+      if (this.worker === instance) {
+        this.worker = null;
+        try {
+          instance.terminate();
+        } catch {
+          // Ignore terminate errors after crash.
+        }
+      }
       this.rejectAll(new Error(msg));
     };
     this.worker = instance;

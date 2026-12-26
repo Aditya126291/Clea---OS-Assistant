@@ -112,7 +112,8 @@ describe("PR 4 Frontend Scale, Diff Worker & Checkpoints", () => {
     expect(screen.getByTestId("harness-history-pagination")).toBeInTheDocument();
     expect(screen.getByTestId("harness-virtual-spacer-bottom")).toBeInTheDocument();
 
-    // Streaming delta into an off-screen item should not break virtualization
+    // Streaming delta into an off-screen item triggers ZERO commits in the visible window
+    const rendersBeforeOffscreen = onRender.mock.calls.length;
     act(() => {
       useHarnessStore.getState().applyHarnessEvent({
         frame_type: "event",
@@ -122,11 +123,109 @@ describe("PR 4 Frontend Scale, Diff Worker & Checkpoints", () => {
           seq: 141,
           item_id: "item-139",
           field: "text",
+          delta: " offscreen",
+        },
+      });
+    });
+    expect(onRender.mock.calls.length).toBe(rendersBeforeOffscreen);
+
+    // Streaming delta into a visible item commits once for that leaf row only
+    act(() => {
+      useHarnessStore.getState().applyHarnessEvent({
+        frame_type: "event",
+        event: "harness.item_delta",
+        data: {
+          run_id: "run-scale",
+          seq: 142,
+          item_id: "item-0",
+          field: "text",
           delta: " more text",
         },
       });
     });
     expect(timeline.getAttribute("data-virtualized")).toBe("true");
+    expect(onRender.mock.calls.length).toBe(rendersBeforeOffscreen + 1);
+    expect(screen.getByText(/Executed step 0 more text/)).toBeInTheDocument();
+  });
+
+  it("hides stale checkpoint diff when switching checkpoints and ignores out-of-order responses", async () => {
+    let resolveFirst!: (val: unknown) => void;
+    const requestSpy = vi.fn((method: string, params: Record<string, unknown>) => {
+      if (method === "harness.checkpoint_diff") {
+        if (params.checkpoint_id === "ckpt-1") {
+          return new Promise((res) => {
+            resolveFirst = res;
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          run_id: "run-scale",
+          checkpoint_id: "ckpt-2",
+          from_ref: "refs/clea/checkpoints/run-scale/t1",
+          to_ref: "refs/clea/checkpoints/run-scale/t2",
+          diff: "+line from ckpt-2\n",
+          diff_stat: "1 file changed",
+          changed_files: ["b.ts"],
+          total_lines: 1,
+          truncated: false,
+        });
+      }
+      throw new Error(`Unexpected method: ${method}`);
+    });
+    setHarnessClient({ isConnected: true, request: requestSpy } as unknown as CleaClient);
+
+    useHarnessStore.setState({
+      activeRunId: "run-scale",
+      runsById: { "run-scale": makeRun() },
+      runOrder: ["run-scale"],
+      checkpointsByRun: {
+        "run-scale": [
+          makeCheckpoint({ checkpoint_id: "ckpt-2", turn_index: 2 }),
+          makeCheckpoint({ checkpoint_id: "ckpt-1", turn_index: 1 }),
+        ],
+      },
+    });
+
+    render(<InspectorPanel activeTab="diff" onTabChange={vi.fn()} width={360} onClose={vi.fn()} />);
+
+    const select = screen.getByLabelText("Select git checkpoint");
+    fireEvent.change(select, { target: { value: "ckpt-1" } });
+    fireEvent.click(screen.getByRole("button", { name: "View diff" }));
+
+    // Switch to ckpt-2 and load its diff BEFORE ckpt-1 resolves
+    fireEvent.change(select, { target: { value: "ckpt-2" } });
+    fireEvent.click(screen.getByRole("button", { name: "View diff" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("inspector-checkpoint-diff").textContent).toContain(
+        "+line from ckpt-2",
+      );
+    });
+
+    // Late ckpt-1 response must be discarded
+    await act(async () => {
+      resolveFirst({
+        ok: true,
+        run_id: "run-scale",
+        checkpoint_id: "ckpt-1",
+        from_ref: "refs/clea/checkpoints/run-scale/t0",
+        to_ref: "refs/clea/checkpoints/run-scale/t1",
+        diff: "+stale ckpt-1\n",
+        diff_stat: "1 file changed",
+        changed_files: ["a.ts"],
+        total_lines: 1,
+        truncated: false,
+      });
+    });
+    expect(screen.getByTestId("inspector-checkpoint-diff").textContent).toContain(
+      "+line from ckpt-2",
+    );
+    expect(screen.getByTestId("inspector-checkpoint-diff").textContent).not.toContain(
+      "stale ckpt-1",
+    );
+
+    // Switching back to ckpt-1 hides ckpt-2's diff until loaded
+    fireEvent.change(select, { target: { value: "ckpt-1" } });
+    expect(screen.queryByTestId("inspector-checkpoint-diff")).not.toBeInTheDocument();
   });
 
   it("handles harness.checkpoint_captured, routes >500-line diffs through diffWorker, and requires two-click rollback", async () => {

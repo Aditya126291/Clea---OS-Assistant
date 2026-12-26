@@ -356,6 +356,9 @@ function DiffTabContent({ runId }: { runId: string }) {
   const checkpointDiffLoading = useHarnessStore((s) =>
     Boolean(s.checkpointDiffLoadingByRun[runId]),
   );
+  const checkpointDiffLoadingId = useHarnessStore(
+    (s) => s.checkpointDiffLoadingIdByRun[runId] ?? null,
+  );
   const checkpointDiffError = useHarnessStore((s) => s.checkpointDiffErrorByRun[runId] ?? null);
   const rollbackPending = useHarnessStore((s) => Boolean(s.checkpointRollbackPendingByRun[runId]));
   const rollbackError = useHarnessStore((s) => s.checkpointRollbackErrorByRun[runId] ?? null);
@@ -364,24 +367,39 @@ function DiffTabContent({ runId }: { runId: string }) {
 
   const [filterText, setFilterText] = useState("");
   const deferredFilter = useDeferredValue(filterText.trim().toLowerCase());
-  const [selectedCheckpointId, setSelectedCheckpointId] = useState<string>("");
+  const [selectedByRun, setSelectedByRun] = useState<{ runId: string; checkpointId: string }>({
+    runId,
+    checkpointId: "",
+  });
   const [confirmingRollbackKey, setConfirmingRollbackKey] = useState<string | null>(null);
+  const [dismissedErrorKey, setDismissedErrorKey] = useState<string | null>(null);
   const [rollbackSuccess, setRollbackSuccess] = useState<{ key: string; message: string } | null>(
     null,
   );
 
+  const selectedCheckpointId = selectedByRun.runId === runId ? selectedByRun.checkpointId : "";
   const activeCheckpoint = useMemo(() => {
     if (checkpoints.length === 0) return null;
     return checkpoints.find((c) => c.checkpoint_id === selectedCheckpointId) ?? checkpoints[0];
   }, [checkpoints, selectedCheckpointId]);
 
   const activeCheckpointKey = activeCheckpoint ? `${runId}:${activeCheckpoint.checkpoint_id}` : "";
+  const activeCheckpointDiff =
+    checkpointDiff &&
+    activeCheckpoint &&
+    (!checkpointDiff.checkpoint_id ||
+      checkpointDiff.checkpoint_id === activeCheckpoint.checkpoint_id)
+      ? checkpointDiff
+      : null;
+  const visibleError =
+    dismissedErrorKey === activeCheckpointKey ? null : rollbackError || checkpointDiffError;
   const rollbackSuccessMsg =
     rollbackSuccess && rollbackSuccess.key === activeCheckpointKey ? rollbackSuccess.message : null;
 
   const handleLoadCheckpointDiff = () => {
     if (!activeCheckpoint) return;
     setRollbackSuccess(null);
+    setDismissedErrorKey(null);
     void loadCheckpointDiff(runId, activeCheckpoint.checkpoint_id);
   };
 
@@ -390,9 +408,11 @@ function DiffTabContent({ runId }: { runId: string }) {
     if (confirmingRollbackKey !== activeCheckpointKey) {
       setConfirmingRollbackKey(activeCheckpointKey);
       setRollbackSuccess(null);
+      setDismissedErrorKey(null);
       return;
     }
     setConfirmingRollbackKey(null);
+    setDismissedErrorKey(null);
     const res = await rollbackCheckpoint(runId, activeCheckpoint.checkpoint_id, true);
     if (res?.ok && res.rolled_back) {
       setRollbackSuccess({
@@ -448,6 +468,10 @@ function DiffTabContent({ runId }: { runId: string }) {
     );
   }, [itemIds, itemsById, artifacts, deferredFilter]);
 
+  const isLoadingActiveCheckpoint =
+    checkpointDiffLoading &&
+    (!checkpointDiffLoadingId || checkpointDiffLoadingId === activeCheckpoint?.checkpoint_id);
+
   const isConfirmingRollback =
     Boolean(activeCheckpoint) && confirmingRollbackKey === activeCheckpointKey;
 
@@ -472,8 +496,10 @@ function DiffTabContent({ runId }: { runId: string }) {
             aria-label="Select git checkpoint"
             value={activeCheckpoint.checkpoint_id}
             onChange={(e) => {
-              setSelectedCheckpointId(e.target.value);
+              const nextId = e.target.value;
+              setSelectedByRun({ runId, checkpointId: nextId });
               setConfirmingRollbackKey(null);
+              setDismissedErrorKey(`${runId}:${nextId}`);
             }}
             className="h-7 w-full rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 text-[11px] font-mono text-[var(--text)] focus:border-[var(--border-strong)] focus:outline-none"
           >
@@ -489,11 +515,11 @@ function DiffTabContent({ runId }: { runId: string }) {
             <Button
               size="sm"
               variant="outline"
-              disabled={checkpointDiffLoading}
+              disabled={isLoadingActiveCheckpoint}
               onClick={handleLoadCheckpointDiff}
               className="h-6.5 px-2 text-[11px]"
             >
-              {checkpointDiffLoading ? "Loading…" : "View diff"}
+              {isLoadingActiveCheckpoint ? "Loading…" : "View diff"}
             </Button>
             {isConfirmingRollback ? (
               <>
@@ -512,7 +538,10 @@ function DiffTabContent({ runId }: { runId: string }) {
                   size="sm"
                   variant="ghost"
                   disabled={rollbackPending}
-                  onClick={() => setConfirmingRollbackKey(null)}
+                  onClick={() => {
+                    setConfirmingRollbackKey(null);
+                    setDismissedErrorKey(activeCheckpointKey);
+                  }}
                   className="h-6.5 px-2 text-[11px]"
                 >
                   Cancel
@@ -550,29 +579,29 @@ function DiffTabContent({ runId }: { runId: string }) {
               {rollbackSuccessMsg}
             </div>
           )}
-          {(checkpointDiffError || rollbackError) && (
+          {visibleError && (
             <div
               role="alert"
               className="rounded border border-red-500/35 bg-red-500/10 px-2 py-1.5 text-[11px] text-[var(--danger)]"
             >
-              {rollbackError || checkpointDiffError}
+              {visibleError}
             </div>
           )}
 
-          {checkpointDiff && checkpointDiff.diff && (
+          {activeCheckpointDiff && activeCheckpointDiff.diff && (
             <div
               data-testid="inspector-checkpoint-diff"
               className="overflow-hidden rounded-md border border-[var(--border)] bg-[var(--surface)]"
             >
               <div className="flex items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--bg-subtle)] px-2.5 py-1 text-[10px]">
                 <span className="truncate font-mono text-[var(--text)]">
-                  {checkpointDiff.from_ref}..{checkpointDiff.to_ref}
+                  {activeCheckpointDiff.from_ref}..{activeCheckpointDiff.to_ref}
                 </span>
-                {checkpointDiff.truncated && <Badge variant="warning">Truncated</Badge>}
+                {activeCheckpointDiff.truncated && <Badge variant="warning">Truncated</Badge>}
               </div>
               <TokenizedDiffBlock
-                entryKey={`ckpt:${runId}:${checkpointDiff.checkpoint_id ?? "latest"}`}
-                diffText={checkpointDiff.diff}
+                entryKey={`ckpt:${runId}:${activeCheckpointDiff.checkpoint_id ?? "latest"}`}
+                diffText={activeCheckpointDiff.diff}
                 maxHeightClass="max-h-72"
               />
             </div>

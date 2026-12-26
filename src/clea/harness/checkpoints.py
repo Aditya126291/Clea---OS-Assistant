@@ -33,10 +33,12 @@ DEFAULT_GIT_TIMEOUT_S = 10.0
 _SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9._-]{1,128}$")
 _SAFE_REF_RE = re.compile(r"^[a-zA-Z0-9._/\-^~]{1,200}$")
 _CHECKPOINT_EXCLUDED_PATHSPECS: tuple[str, ...] = (
+    ":(exclude,glob)**/.env",
+    ":(exclude,glob)**/.env.*",
+    ":(exclude,glob)**/*session_token*",
+    ":(exclude,glob)**/*extension_bridge.token*",
     ":!.env",
     ":!.env.*",
-    ":!*session_token*",
-    ":!*extension_bridge.token*",
 )
 _COMMIT_AUTHOR_ENV: dict[str, str] = {
     "GIT_AUTHOR_NAME": "Clea Harness",

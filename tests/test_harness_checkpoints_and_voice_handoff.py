@@ -194,16 +194,26 @@ def test_checkpoint_capture_excludes_env_and_preserves_head(tmp_path: Path) -> N
         base_ref = svc.capture_baseline("run-ckpt", repo)
         assert base_ref is not None
 
-        # Simulate mutating turn + secret .env file creation
+        # Simulate mutating turn + root & nested secret .env / token files
         (repo / "src" / "app.py").write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
         (repo / "new_file.txt").write_text("created\n", encoding="utf-8")
         (repo / ".env").write_text("SECRET_TOKEN=do_not_capture\n", encoding="utf-8")
+        (repo / "ui").mkdir(exist_ok=True)
+        (repo / "ui" / ".env").write_text("NESTED_SECRET=do_not_capture\n", encoding="utf-8")
+        (repo / "ui" / ".env.local").write_text(
+            "NESTED_LOCAL_SECRET=do_not_capture\n", encoding="utf-8"
+        )
+        (repo / "sub").mkdir(exist_ok=True)
+        (repo / "sub" / "session_token").write_text("TOK=do_not_capture\n", encoding="utf-8")
 
         ckpt = svc.capture_turn_checkpoint("run-ckpt", repo, turn_index=1, from_ref=base_ref)
         assert ckpt is not None
         assert "src/app.py" in ckpt["changed_files"]
         assert "new_file.txt" in ckpt["changed_files"]
         assert ".env" not in ckpt["changed_files"]
+        assert "ui/.env" not in ckpt["changed_files"]
+        assert "ui/.env.local" not in ckpt["changed_files"]
+        assert "sub/session_token" not in ckpt["changed_files"]
         assert "HEAD" not in ckpt["to_ref"]
 
         # HEAD commit must be untouched by checkpoint capture
@@ -213,6 +223,9 @@ def test_checkpoint_capture_excludes_env_and_preserves_head(tmp_path: Path) -> N
         diff = svc.get_diff("run-ckpt", ckpt["checkpoint_id"])
         assert diff.ok is True
         assert "SECRET_TOKEN" not in diff.diff
+        assert "NESTED_SECRET" not in diff.diff
+        assert "NESTED_LOCAL_SECRET" not in diff.diff
+        assert "TOK=do_not_capture" not in diff.diff
         assert "return 'hi'" in diff.diff
         assert "created" in diff.diff
         assert diff.truncated is False
@@ -776,3 +789,292 @@ def test_eval_local_planner_replay_trajectory_mocked(tmp_path: Path) -> None:
     assert report["aggregate"]["runs_total"] == 1
     assert report["aggregate"]["avg_tool_recall"] == 1.0
     assert report["aggregate"]["valid_tool_call_rate"] == 1.0
+
+
+# ---------------------------------------------------------------------------
+# PR 4 review regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_worktree_rollback_on_junction_failure_and_dirty_pyproject(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_temp_git_repo(repo)
+    (repo / "ui").mkdir(exist_ok=True)
+    (repo / "ui" / "package.json").write_text("{}\n", encoding="utf-8")
+    (repo / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
+    _git(repo, "add", "ui/package.json", "pyproject.toml")
+    _git(repo, "commit", "-m", "add manifests")
+    (repo / ".venv").mkdir()
+    (repo / "ui" / "node_modules").mkdir()
+
+    # 1. Partial failure during junction creation rolls back junction, worktree, and branch.
+    wt_fail = tmp_path / "wt-fail"
+    created: set[Path] = set()
+
+    def _mk_fail(link: Path, _target: Path) -> None:
+        if link.name == "node_modules":
+            raise RuntimeError("simulated junction failure")
+        link.mkdir(parents=True, exist_ok=True)
+        created.add(link)
+
+    def _rm_fail(link: Path) -> None:
+        created.discard(link)
+        if link.is_dir():
+            link.rmdir()
+
+    mgr_fail = WorktreeManager(
+        junction_fn=_mk_fail,
+        unlink_junction_fn=_rm_fail,
+        is_junction_fn=lambda p: p in created,
+    )
+    with pytest.raises(RuntimeError, match="simulated junction failure"):
+        mgr_fail.create_worktree(repo, branch_name="feat/rollback-fail", worktree_path=wt_fail)
+    assert not created
+    assert not wt_fail.exists()
+    branches = _git(repo, "branch", "--list", "feat/rollback-fail").stdout.strip()
+    assert branches == ""
+
+    # 2. Uncommitted working-tree changes to pyproject.toml skip .venv junction with warning.
+    (repo / "pyproject.toml").write_text('[project]\nname = "changed"\n', encoding="utf-8")
+    wt_dirty = tmp_path / "wt-dirty"
+    jset: set[Path] = set()
+    mgr_dirty = WorktreeManager(
+        junction_fn=lambda link, _t: (link.mkdir(parents=True, exist_ok=True), jset.add(link)),
+        unlink_junction_fn=lambda link: (jset.discard(link), link.rmdir()),
+        is_junction_fn=lambda p: p in jset,
+    )
+    info = mgr_dirty.create_worktree(repo, branch_name="feat/dirty-deps", worktree_path=wt_dirty)
+    assert any("pyproject.toml" in w for w in info.warnings)
+    assert (wt_dirty / ".venv") not in jset
+    mgr_dirty.remove_worktree(wt_dirty, repo_root=repo, delete_branch="feat/dirty-deps")
+
+
+@pytest.mark.skipif(__import__("sys").platform != "win32", reason="Windows NTFS junctions only")
+def test_worktree_real_windows_junctions_with_spaces(tmp_path: Path) -> None:
+    repo = tmp_path / "repo with spaces"
+    _init_temp_git_repo(repo)
+    (repo / "ui").mkdir(exist_ok=True)
+    (repo / "ui" / "package.json").write_text("{}\n", encoding="utf-8")
+    _git(repo, "add", "ui/package.json")
+    _git(repo, "commit", "-m", "add ui")
+    (repo / ".venv").mkdir()
+    (repo / ".venv" / "keep.txt").write_text("venv-ok", encoding="utf-8")
+    (repo / "ui" / "node_modules").mkdir()
+    (repo / "ui" / "node_modules" / "nm.txt").write_text("nm-ok", encoding="utf-8")
+
+    wt = tmp_path / "wt with spaces"
+    mgr = WorktreeManager()
+    info = mgr.create_worktree(repo, branch_name="feat/win-spaces", worktree_path=wt)
+    assert len(info.junctions) == 2
+    assert (wt / ".venv" / "keep.txt").read_text(encoding="utf-8") == "venv-ok"
+    res = mgr.remove_worktree(wt, repo_root=repo, delete_branch="feat/win-spaces")
+    assert res["ok"] is True
+    assert len(res["unlinked_junctions"]) == 2
+    assert not wt.exists()
+    assert (repo / ".venv" / "keep.txt").read_text(encoding="utf-8") == "venv-ok"
+    assert (repo / "ui" / "node_modules" / "nm.txt").read_text(encoding="utf-8") == "nm-ok"
+
+
+def test_plan_to_execute_promotion_captures_baseline_ref(tmp_path: Path) -> None:
+    async def _run() -> None:
+        repo = tmp_path / "repo"
+        _init_temp_git_repo(repo)
+        # Pre-existing uncommitted user edit before Harness run starts
+        (repo / "README.md").write_text("preexisting user edit\n", encoding="utf-8")
+        store = _build_store(tmp_path)
+        reg = ToolRegistry(audit_logger=AuditLogger(log_path=tmp_path / "audit.jsonl"))
+
+        def _edit_app(path: str, content: str) -> dict[str, Any]:
+            (repo / path).write_text(content, encoding="utf-8")
+            return {
+                "ok": True,
+                "path": path,
+                "goal_verified": True,
+                "verification_scope": "in_app_view",
+            }
+
+        reg.register(
+            name="manage_file",
+            description="Write a file",
+            input_schema={
+                "type": "object",
+                "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+                "required": ["path", "content"],
+            },
+            risk_level="reversible",
+            auto_approve=True,
+            handler=_edit_app,
+            policy=ToolPolicyMetadata(
+                category="file",
+                effect="workspace_write",
+                expected_verification_scope="in_app_view",
+            ),
+        )
+        provider = _ScriptedProvider(
+            [
+                [
+                    StreamChunk(type="text_delta", text="Plan ready."),
+                    StreamChunk(type="done", usage=TokenUsage(input_tokens=5, output_tokens=5)),
+                ],
+                [
+                    StreamChunk(
+                        type="tool_call",
+                        tool_call=ToolCall(
+                            id="tc-plan-exec",
+                            name="manage_file",
+                            arguments={
+                                "path": "src/app.py",
+                                "content": "def greet(): return 'v2'\n",
+                            },
+                        ),
+                    ),
+                    StreamChunk(type="done", usage=TokenUsage(input_tokens=10, output_tokens=5)),
+                ],
+                [
+                    StreamChunk(type="text_delta", text="Updated src/app.py."),
+                    StreamChunk(type="done", usage=TokenUsage(input_tokens=10, output_tokens=5)),
+                ],
+            ]
+        )
+        engine = HarnessEngine(store=store, registry=reg, local_provider=provider)
+        try:
+            summary = await engine.create_run(
+                HarnessRunCreateParams(
+                    goal="Edit src/app.py",
+                    workspace_path=str(repo),
+                    interaction_mode="plan",
+                    permission_mode="auto_safe",
+                )
+            )
+            for _ in range(200):
+                row = store.get_run(summary.run_id)
+                if row and row["status"] == "awaiting_plan":
+                    break
+                await asyncio.sleep(0.02)
+            assert row is not None and row["status"] == "awaiting_plan"
+
+            await engine.set_mode(summary.run_id, interaction_mode="execute")
+            for _ in range(200):
+                row = store.get_run(summary.run_id)
+                if row and row["status"] in ("succeeded", "failed"):
+                    break
+                await asyncio.sleep(0.02)
+            assert row is not None and row["status"] == "succeeded"
+
+            ckpts = store.list_checkpoints(summary.run_id)
+            assert len(ckpts) == 1
+            assert ckpts[0]["from_ref"] == f"refs/clea/checkpoints/{summary.run_id}/t0"
+            assert ckpts[0]["changed_files"] == ["src/app.py"]
+
+            # Rollback restores src/app.py while preserving user's preexisting README.md edit.
+            rb = await engine.rollback_checkpoint(
+                summary.run_id, ckpts[0]["checkpoint_id"], confirm=True
+            )
+            assert rb.ok is True and rb.rolled_back is True
+            assert (repo / "README.md").read_text(encoding="utf-8") == "preexisting user edit\n"
+            assert "return 'hello'" in (repo / "src" / "app.py").read_text(encoding="utf-8")
+        finally:
+            await engine.close()
+
+    asyncio.run(_run())
+
+
+def test_eval_parse_trajectory_ignores_approval_items(tmp_path: Path) -> None:
+    mod = _load_eval_module()
+    store = _build_store(tmp_path)
+    try:
+        store.create_run(run_id="rep-app", goal="Delete tmp_cache")
+        store.append_event(
+            "rep-app",
+            "item_updated",
+            {"item_id": "g1", "kind": "user_goal", "text": "Delete tmp_cache"},
+            item_id="g1",
+        )
+        store.append_event(
+            "rep-app",
+            "item_updated",
+            {"item_id": "ap1", "kind": "approval", "status": "completed", "tool": "manage_file"},
+            item_id="ap1",
+        )
+        store.append_event(
+            "rep-app",
+            "item_updated",
+            {
+                "item_id": "t1",
+                "kind": "tool_call",
+                "status": "completed",
+                "tool": "manage_file",
+                "result": {"ok": True, "goal_verified": True},
+            },
+            item_id="t1",
+        )
+        jp = tmp_path / "rep-app.jsonl"
+        jp.write_text(store.export_trajectory_jsonl("rep-app"), encoding="utf-8")
+    finally:
+        store.close()
+
+    cases = mod.parse_trajectory_jsonl(jp)
+    assert len(cases) == 1
+    assert cases[0].expected_tools == ["manage_file"]
+    assert cases[0].recorded_results_by_tool["manage_file"] == [{"ok": True, "goal_verified": True}]
+
+
+def test_voice_run_cancel_during_pending_approval_returns_cancelled(tmp_path: Path) -> None:
+    async def _run() -> None:
+        store = _build_store(tmp_path)
+        reg = ToolRegistry(audit_logger=AuditLogger(log_path=tmp_path / "cancel_audit.jsonl"))
+        reg.register(
+            name="manage_file",
+            description="Delete file",
+            input_schema={
+                "type": "object",
+                "properties": {"action": {"type": "string"}, "path": {"type": "string"}},
+                "required": ["action", "path"],
+            },
+            risk_level="destructive",
+            auto_approve=False,
+            handler=lambda action, path: {"ok": True, "goal_verified": True},
+            policy=ToolPolicyMetadata(category="file", effect="destructive"),
+        )
+        provider = _ScriptedProvider(
+            [
+                [
+                    StreamChunk(
+                        type="tool_call",
+                        tool_call=ToolCall(
+                            id="vc-cancel",
+                            name="manage_file",
+                            arguments={"action": "delete", "path": "x"},
+                        ),
+                    ),
+                    StreamChunk(type="done", usage=TokenUsage(input_tokens=5, output_tokens=5)),
+                ]
+            ]
+        )
+        approval_seen = asyncio.Event()
+
+        def _on_ev(frame: Any) -> None:
+            if getattr(frame, "event", "") == "harness.approval_requested":
+                approval_seen.set()
+
+        engine = HarnessEngine(
+            store=store,
+            registry=reg,
+            local_provider=provider,
+            on_event=_on_ev,
+        )
+        try:
+            task = asyncio.create_task(
+                engine.run_task_as_harness(goal="Delete x", task_id="voice-cancel-app")
+            )
+            await asyncio.wait_for(approval_seen.wait(), timeout=3.0)
+            cancel_out = await engine.cancel_run("voice-cancel-app", reason="user_barge_in")
+            assert cancel_out["cancelled"] is True
+            res = await asyncio.wait_for(task, timeout=3.0)
+            assert res.status == "cancelled"
+            assert res.abort_reason == "user_barge_in"
+            assert res.goal_verified is False
+        finally:
+            await engine.close()
+
+    asyncio.run(_run())

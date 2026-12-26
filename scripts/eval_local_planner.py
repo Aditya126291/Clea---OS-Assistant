@@ -147,6 +147,16 @@ def parse_trajectory_jsonl(path: Path) -> list[TrajectoryReplayCase]:
         expected_tools: list[str] = []
         recorded_results: dict[str, list[dict[str, Any]]] = {}
 
+        _non_tool_kinds = {
+            "user_goal",
+            "plan",
+            "reasoning",
+            "approval",
+            "checkpoint",
+            "compaction",
+            "steering",
+            "summary",
+        }
         for item in ordered_items:
             kind = str(item.get("kind") or "")
             if kind == "user_goal" and not goal:
@@ -156,6 +166,8 @@ def parse_trajectory_jsonl(path: Path) -> list[TrajectoryReplayCase]:
                 continue
             if kind == "summary" and isinstance(item.get("goal_verified"), bool):
                 expected_verified = item["goal_verified"]
+                continue
+            if kind in _non_tool_kinds:
                 continue
             tool_name = item.get("tool")
             if isinstance(tool_name, str) and tool_name.strip():
@@ -282,12 +294,9 @@ async def _run_replay_trajectory(
             total_ms = (time.perf_counter() - t0) * 1000.0
 
             case_total_tc = sum(len(h.tool_calls) for h in inst_provider.hops)
-            case_valid_tc = max(
-                0,
-                sum(
-                    sum(1 for name in h.tool_calls if name in exposed_names) - h.malformed_args
-                    for h in inst_provider.hops
-                ),
+            case_valid_tc = sum(
+                max(0, sum(1 for name in h.tool_calls if name in exposed_names) - h.malformed_args)
+                for h in inst_provider.hops
             )
             exp_set = set(case.expected_tools)
             act_set = set(calls_log)

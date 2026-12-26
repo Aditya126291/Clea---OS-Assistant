@@ -197,9 +197,9 @@ class WorktreeManager:
         self._run(["cmd", "/c", "rmdir", str(link_path)], cwd=link_path.parent)
 
     def _deps_match_base(self, repo_root: Path, base_ref: str) -> bool:
-        """Return True when pyproject.toml / uv.lock match between base_ref and HEAD."""
+        """Return True when pyproject.toml / uv.lock match between base_ref and working tree."""
         proc = self._run(
-            ["git", "diff", "--quiet", base_ref, "HEAD", "--", "pyproject.toml", "uv.lock"],
+            ["git", "diff", "--quiet", base_ref, "--", "pyproject.toml", "uv.lock"],
             cwd=repo_root,
             check=False,
         )
@@ -252,33 +252,61 @@ class WorktreeManager:
         warnings: list[str] = []
         pth_leaks_detected = False
 
-        if junction_venv:
-            main_venv = root / ".venv"
-            if main_venv.is_dir():
-                if check_pyproject_changed and not self._deps_match_base(root, safe_base):
-                    warnings.append(
-                        "Skipped .venv junction because pyproject.toml/uv.lock differ from base; "
-                        "provision an isolated .venv inside the worktree."
-                    )
-                else:
-                    wt_venv = target / ".venv"
-                    self._create_ntfs_junction(wt_venv, main_venv)
-                    junctions.append(wt_venv)
-                    leaks = detect_pth_leak(target, root)
-                    if leaks:
-                        pth_leaks_detected = True
+        try:
+            if junction_venv:
+                main_venv = root / ".venv"
+                if main_venv.is_dir():
+                    if check_pyproject_changed and not self._deps_match_base(root, safe_base):
                         warnings.append(
-                            "Editable .pth leak detected in junctioned .venv; "
-                            "use build_worktree_env() (PYTHONPATH=src) for direct Python scripts."
+                            "Skipped .venv junction because pyproject.toml/uv.lock differ "
+                            "from base; provision an isolated .venv inside the worktree."
                         )
+                    else:
+                        wt_venv = target / ".venv"
+                        self._create_ntfs_junction(wt_venv, main_venv)
+                        junctions.append(wt_venv)
+                        leaks = detect_pth_leak(target, root)
+                        if leaks:
+                            pth_leaks_detected = True
+                            warnings.append(
+                                "Editable .pth leak detected in junctioned .venv; use "
+                                "build_worktree_env() (PYTHONPATH=src) for direct Python scripts."
+                            )
 
-        if junction_node_modules:
-            main_nm = root / "ui" / "node_modules"
-            if main_nm.is_dir():
-                wt_nm = target / "ui" / "node_modules"
-                if (target / "ui").is_dir():
-                    self._create_ntfs_junction(wt_nm, main_nm)
-                    junctions.append(wt_nm)
+            if junction_node_modules:
+                main_nm = root / "ui" / "node_modules"
+                if main_nm.is_dir():
+                    wt_nm = target / "ui" / "node_modules"
+                    if (target / "ui").is_dir():
+                        self._create_ntfs_junction(wt_nm, main_nm)
+                        junctions.append(wt_nm)
+        except Exception:
+            # Roll back any created junctions, the partial worktree, and the new branch.
+            for link in reversed(junctions):
+                try:
+                    if self._is_junction_fn(link):
+                        self._remove_ntfs_junction(link)
+                except Exception as cleanup_exc:
+                    logger.debug(
+                        "Failed to unlink junction %s during rollback: %s",
+                        link,
+                        cleanup_exc,
+                    )
+            try:
+                self._run(
+                    ["git", "-C", str(root), "worktree", "remove", "--force", str(target)],
+                    cwd=root,
+                    check=False,
+                )
+                self._run(["git", "-C", str(root), "worktree", "prune"], cwd=root, check=False)
+                self._run(
+                    ["git", "-C", str(root), "branch", "-D", safe_branch],
+                    cwd=root,
+                    check=False,
+                )
+            except Exception as cleanup_exc:
+                logger.debug("Failed to roll back worktree %s: %s", target, cleanup_exc)
+            raise
 
         return WorktreeInfo(
             repo_root=root,

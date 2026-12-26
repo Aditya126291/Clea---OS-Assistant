@@ -1202,12 +1202,34 @@ class HarnessEngine:
         await self._persist_and_emit_run_updated(rid, self.store.get_run(rid) or run_raw)
 
         started = time.perf_counter()
-        try:
-            result = await active.planner.run_task(
+        inner_task = asyncio.create_task(
+            active.planner.run_task(
                 active.goal,
                 task_id=rid,
                 max_steps=active.max_steps,
-            )
+            ),
+            name=f"harness-voice-run-{rid[:8]}",
+        )
+        active.task = inner_task
+        try:
+            try:
+                result = await inner_task
+            except asyncio.CancelledError:
+                await self.delta_coalescer.flush_run(rid)
+                await self._finalize_cancelled(active, active.cancel_reason)
+                if active.cancel_requested:
+                    return TaskRunResult(
+                        ok=False,
+                        task_id=rid,
+                        status="cancelled",
+                        goal_verified=False,
+                        verification_scope=active.last_verification_scope,
+                        summary=f"Task cancelled ({active.cancel_reason}).",
+                        steps_taken=active.steps_taken,
+                        abort_reason=active.cancel_reason,
+                    )
+                raise
+
             await self.delta_coalescer.flush_run(rid)
 
             if active.cancel_requested or result.status == "cancelled":
@@ -1252,6 +1274,10 @@ class HarnessEngine:
             self._runs.pop(rid, None)
             return result
         except asyncio.CancelledError:
+            if not inner_task.done():
+                inner_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await inner_task
             await self.delta_coalescer.flush_run(rid)
             await self._finalize_cancelled(active, active.cancel_reason)
             raise
@@ -1588,6 +1614,12 @@ class HarnessEngine:
         latest = self.store.get_run(run_id) or updated
 
         if promote_to_execute and active is not None and not active.cancel_requested:
+            if active.workspace_root is not None and active.baseline_ref is None:
+                active.baseline_ref = await asyncio.to_thread(
+                    self.checkpoint_service.capture_baseline,
+                    active.run_id,
+                    active.workspace_root,
+                )
             provider, provider_route = self._select_provider_for_route(run_id, active.model_route)
             active.provider_route = provider_route
             active.planner = self._make_planner_for_run(

@@ -1,5 +1,5 @@
 import { AlertCircle, ArrowUp, Cpu, Layers, Loader2, RefreshCw, Shield } from "lucide-react";
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
   useHarnessActiveRunId,
@@ -13,6 +13,49 @@ export const TIMELINE_ESTIMATED_ROW_HEIGHT = 88;
 export const TIMELINE_ROW_GAP_PX = 10;
 export const TIMELINE_OVERSCAN_ROWS = 8;
 const DEFAULT_VIEWPORT_HEIGHT_PX = 640;
+
+interface MeasuredTimelineRowProps {
+  itemId: string;
+  isSelected: boolean;
+  canApprovePlan: boolean;
+  onMeasure: (itemId: string, height: number) => void;
+  onSelectItem: (itemId: string) => void;
+  onApprovePlan: () => void;
+  onOpenCommandOutput: (itemId: string) => void;
+  onInspectDiff: (itemId: string) => void;
+}
+
+const MeasuredTimelineRow = memo(function MeasuredTimelineRow({
+  itemId,
+  isSelected,
+  canApprovePlan,
+  onMeasure,
+  onSelectItem,
+  onApprovePlan,
+  onOpenCommandOutput,
+  onInspectDiff,
+}: MeasuredTimelineRowProps) {
+  const rowRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const node = rowRef.current;
+    if (!node) return;
+    const h = Math.round(node.getBoundingClientRect().height);
+    if (h > 0) onMeasure(itemId, h);
+  });
+  return (
+    <div ref={rowRef}>
+      <TimelineItemRow
+        itemId={itemId}
+        isSelected={isSelected}
+        canApprovePlan={canApprovePlan}
+        onSelectItem={onSelectItem}
+        onApprovePlan={onApprovePlan}
+        onOpenCommandOutput={onOpenCommandOutput}
+        onInspectDiff={onInspectDiff}
+      />
+    </div>
+  );
+});
 
 export interface ExecutionTimelineProps {
   onSelectItem: (itemId: string) => void;
@@ -51,18 +94,21 @@ export function ExecutionTimeline({
   const prevScrollAnchorRef = useRef<{ runId: string; scrollHeight: number } | null>(null);
   const wasLoadingHistoryRef = useRef(false);
   const [measuredHeights, setMeasuredHeights] = useState<Record<string, number>>({});
-  const [scrollState, setScrollState] = useState<{ scrollTop: number; viewportHeight: number }>({
+  const [scrollState, setScrollState] = useState<{
+    runId: string | null;
+    scrollTop: number;
+    viewportHeight: number;
+  }>({
+    runId: activeRunId,
     scrollTop: 0,
     viewportHeight: DEFAULT_VIEWPORT_HEIGHT_PX,
   });
 
   const isVirtualized = itemIds.length > TIMELINE_VIRTUALIZATION_THRESHOLD;
+  const effectiveScrollTop = scrollState.runId === activeRunId ? scrollState.scrollTop : 0;
 
-  const measureRowRef = useCallback((itemId: string, node: HTMLDivElement | null) => {
-    if (!node) return;
-    const h = Math.round(node.getBoundingClientRect().height);
-    if (h <= 0) return;
-    setMeasuredHeights((prev) => (prev[itemId] === h ? prev : { ...prev, [itemId]: h }));
+  const handleMeasureRow = useCallback((itemId: string, height: number) => {
+    setMeasuredHeights((prev) => (prev[itemId] === height ? prev : { ...prev, [itemId]: height }));
   }, []);
 
   const virtualWindow = useMemo(() => {
@@ -83,10 +129,10 @@ export function ExecutionTimeline({
       offsets[i + 1] = offsets[i] + rowH;
     }
     const totalHeight = offsets[total];
-    const vpTop = Math.max(0, scrollState.scrollTop);
+    const vpTop = Math.max(0, Math.min(effectiveScrollTop, Math.max(0, totalHeight - 1)));
     const vpBottom = vpTop + Math.max(120, scrollState.viewportHeight);
 
-    let firstVisible = 0;
+    let firstVisible = total - 1;
     let lo = 0;
     let hi = total - 1;
     while (lo <= hi) {
@@ -107,15 +153,18 @@ export function ExecutionTimeline({
       total,
       Math.max(firstVisible + 1, lastVisible) + TIMELINE_OVERSCAN_ROWS,
     );
-    const topSpacerHeight = Math.max(0, offsets[startIdx]);
-    const bottomSpacerHeight = Math.max(0, totalHeight - offsets[endIdx]);
+    const topSpacerHeight = Math.max(0, startIdx > 0 ? offsets[startIdx] - TIMELINE_ROW_GAP_PX : 0);
+    const bottomSpacerHeight = Math.max(
+      0,
+      endIdx < total ? totalHeight - offsets[endIdx] - TIMELINE_ROW_GAP_PX : 0,
+    );
     return {
       startIdx,
       endIdx,
       topSpacerHeight,
       bottomSpacerHeight,
     };
-  }, [isVirtualized, itemIds, measuredHeights, scrollState.scrollTop, scrollState.viewportHeight]);
+  }, [isVirtualized, itemIds, measuredHeights, effectiveScrollTop, scrollState.viewportHeight]);
 
   const handleLoadOlder = useCallback(() => {
     if (!activeRunId) return;
@@ -133,9 +182,13 @@ export function ExecutionTimeline({
     const container = scrollContainerRef.current;
     if (container && isVirtualized && container.clientHeight > 0) {
       setScrollState((prev) =>
-        prev.viewportHeight === container.clientHeight
+        prev.runId === activeRunId && prev.viewportHeight === container.clientHeight
           ? prev
-          : { ...prev, viewportHeight: container.clientHeight },
+          : {
+              runId: activeRunId,
+              scrollTop: prev.runId === activeRunId ? prev.scrollTop : 0,
+              viewportHeight: container.clientHeight,
+            },
       );
     }
   }, [activeRunId, isVirtualized]);
@@ -157,7 +210,11 @@ export function ExecutionTimeline({
       if (delta > 0) {
         container.scrollTop += delta;
         if (isVirtualized) {
-          setScrollState((prev) => ({ ...prev, scrollTop: container.scrollTop }));
+          setScrollState((prev) => ({
+            ...prev,
+            runId: activeRunId,
+            scrollTop: container.scrollTop,
+          }));
         }
       }
       prevScrollAnchorRef.current = null;
@@ -173,9 +230,11 @@ export function ExecutionTimeline({
       const nextHeight =
         container.clientHeight > 0 ? container.clientHeight : DEFAULT_VIEWPORT_HEIGHT_PX;
       setScrollState((prev) =>
-        prev.scrollTop === nextTop && prev.viewportHeight === nextHeight
+        prev.runId === activeRunId &&
+        prev.scrollTop === nextTop &&
+        prev.viewportHeight === nextHeight
           ? prev
-          : { scrollTop: nextTop, viewportHeight: nextHeight },
+          : { runId: activeRunId, scrollTop: nextTop, viewportHeight: nextHeight },
       );
     }
     if (!activeRunId || !hasOlder || historyStatus !== "idle") return;
@@ -328,17 +387,17 @@ export function ExecutionTimeline({
               />
             )}
             {visibleItemIds.map((itemId) => (
-              <div key={itemId} ref={(node) => measureRowRef(itemId, node)}>
-                <TimelineItemRow
-                  itemId={itemId}
-                  isSelected={selectedItemId === itemId}
-                  canApprovePlan={canApprovePlan}
-                  onSelectItem={onSelectItem}
-                  onApprovePlan={onApprovePlan}
-                  onOpenCommandOutput={onOpenCommandOutput}
-                  onInspectDiff={onInspectDiff}
-                />
-              </div>
+              <MeasuredTimelineRow
+                key={itemId}
+                itemId={itemId}
+                isSelected={selectedItemId === itemId}
+                canApprovePlan={canApprovePlan}
+                onMeasure={handleMeasureRow}
+                onSelectItem={onSelectItem}
+                onApprovePlan={onApprovePlan}
+                onOpenCommandOutput={onOpenCommandOutput}
+                onInspectDiff={onInspectDiff}
+              />
             ))}
             {virtualWindow.bottomSpacerHeight > 0 && (
               <div

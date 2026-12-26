@@ -96,6 +96,7 @@ export interface HarnessStoreState {
   checkpointsByRun: Record<string, HarnessCheckpointItem[]>;
   checkpointDiffByRun: Record<string, HarnessCheckpointDiffResult | null>;
   checkpointDiffLoadingByRun: Record<string, boolean>;
+  checkpointDiffLoadingIdByRun: Record<string, string | null>;
   checkpointDiffErrorByRun: Record<string, string | null>;
   checkpointRollbackPendingByRun: Record<string, boolean>;
   checkpointRollbackErrorByRun: Record<string, string | null>;
@@ -173,6 +174,8 @@ const DEFAULT_DRAFT: HarnessDraftConfig = {
 
 let boundClient: CleaClient | null = null;
 let openRunEpoch = 0;
+let checkpointDiffEpoch = 0;
+const checkpointDiffEpochByRun: Record<string, number> = {};
 let shellLoadEpoch = 0;
 let historyEpochByRun: Record<string, number> = {};
 let pendingShellLoadOnConnect = false;
@@ -445,6 +448,7 @@ function makeInitialState() {
     checkpointsByRun: {} as Record<string, HarnessCheckpointItem[]>,
     checkpointDiffByRun: {} as Record<string, HarnessCheckpointDiffResult | null>,
     checkpointDiffLoadingByRun: {} as Record<string, boolean>,
+    checkpointDiffLoadingIdByRun: {} as Record<string, string | null>,
     checkpointDiffErrorByRun: {} as Record<string, string | null>,
     checkpointRollbackPendingByRun: {} as Record<string, boolean>,
     checkpointRollbackErrorByRun: {} as Record<string, string | null>,
@@ -918,8 +922,14 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
   loadCheckpointDiff: async (runId, checkpointId, maxLines = 4000) => {
     const client = boundClient;
     if (!client?.isConnected) return null;
+    const reqEpoch = ++checkpointDiffEpoch;
+    checkpointDiffEpochByRun[runId] = reqEpoch;
     set((state) => ({
       checkpointDiffLoadingByRun: { ...state.checkpointDiffLoadingByRun, [runId]: true },
+      checkpointDiffLoadingIdByRun: {
+        ...state.checkpointDiffLoadingIdByRun,
+        [runId]: checkpointId ?? null,
+      },
       checkpointDiffErrorByRun: { ...state.checkpointDiffErrorByRun, [runId]: null },
     }));
     try {
@@ -928,15 +938,23 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
         checkpoint_id: checkpointId ?? null,
         max_lines: maxLines,
       });
+      if (checkpointDiffEpochByRun[runId] !== reqEpoch) {
+        return null;
+      }
       set((state) => ({
         checkpointDiffByRun: { ...state.checkpointDiffByRun, [runId]: res },
         checkpointDiffLoadingByRun: { ...state.checkpointDiffLoadingByRun, [runId]: false },
+        checkpointDiffLoadingIdByRun: { ...state.checkpointDiffLoadingIdByRun, [runId]: null },
         checkpointDiffErrorByRun: { ...state.checkpointDiffErrorByRun, [runId]: null },
       }));
       return res;
     } catch (err) {
+      if (checkpointDiffEpochByRun[runId] !== reqEpoch) {
+        return null;
+      }
       set((state) => ({
         checkpointDiffLoadingByRun: { ...state.checkpointDiffLoadingByRun, [runId]: false },
+        checkpointDiffLoadingIdByRun: { ...state.checkpointDiffLoadingIdByRun, [runId]: null },
         checkpointDiffErrorByRun: {
           ...state.checkpointDiffErrorByRun,
           [runId]: err instanceof Error ? err.message : String(err),

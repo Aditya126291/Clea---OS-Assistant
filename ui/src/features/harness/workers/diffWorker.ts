@@ -177,6 +177,19 @@ export function parseAndTokenizeDiff(
       continue;
     }
 
+    if (raw.startsWith("\\ ")) {
+      lines.push({
+        index: i,
+        kind: "header",
+        oldLine: null,
+        newLine: null,
+        prefix: "",
+        content: raw,
+        tokens: [{ kind: "comment", text: raw }],
+      });
+      continue;
+    }
+
     const prefix = raw.startsWith(" ") ? " " : "";
     const content = prefix ? raw.slice(1) : raw;
     lines.push({
@@ -259,14 +272,22 @@ const isDedicatedWorker = Boolean(
 
 if (isDedicatedWorker && workerGlobal && workerGlobal.postMessage) {
   const postReply = workerGlobal.postMessage.bind(workerGlobal);
+  const MAX_CANCELLED_IDS = 256;
   const cancelledIds = new Set<number>();
+  const recordCancelledId = (id: number) => {
+    cancelledIds.add(id);
+    if (cancelledIds.size > MAX_CANCELLED_IDS) {
+      const oldest = cancelledIds.values().next().value;
+      if (oldest !== undefined) cancelledIds.delete(oldest);
+    }
+  };
   workerGlobal.onmessage = (
     event: MessageEvent<WorkerRpcOutboundEnvelope<TokenizeDiffRequest>>,
   ) => {
     const msg = event.data;
     if (!msg || typeof msg !== "object") return;
     if (msg.type === "cancel") {
-      cancelledIds.add(msg.id);
+      recordCancelledId(msg.id);
       return;
     }
     if (msg.type !== "request" || msg.method !== "tokenize_diff") {

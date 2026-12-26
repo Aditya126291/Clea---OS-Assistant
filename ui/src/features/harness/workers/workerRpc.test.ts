@@ -95,6 +95,29 @@ describe("WorkerRpcClient", () => {
     await expect(inflight).rejects.toSatisfy(isAbortError);
     expect(worker.terminated).toBe(true);
   });
+
+  it("terminates crashed worker on onerror and spawns a fresh worker for subsequent calls", async () => {
+    const workers: FakeWorker[] = [];
+    const client = new WorkerRpcClient({
+      createWorker: () => {
+        const w = new FakeWorker();
+        workers.push(w);
+        return w;
+      },
+    });
+
+    const failing = client.call("tokenize_diff", { diffText: "bad" });
+    workers[0].onerror?.({ message: "boom" });
+    await expect(failing).rejects.toThrow("boom");
+    expect(workers[0].terminated).toBe(true);
+
+    const recovered = client.call("tokenize_diff", { diffText: "good" });
+    expect(workers).toHaveLength(2);
+    const req = workers[1].sent[0];
+    workers[1].emitResponse({ type: "response", id: req.id, ok: true, result: "ok" });
+    await expect(recovered).resolves.toBe("ok");
+    client.dispose();
+  });
 });
 
 describe("diffWorker parsing & routing threshold", () => {
@@ -128,5 +151,16 @@ describe("diffWorker parsing & routing threshold", () => {
     expect(addLine?.tokens.some((t) => t.kind === "keyword" && t.text === "const")).toBe(true);
     expect(addLine?.tokens.some((t) => t.kind === "string" && t.text === '"after"')).toBe(true);
     expect(addLine?.tokens.some((t) => t.kind === "comment")).toBe(true);
+  });
+
+  it("does not increment line numbers on no-newline diff markers", () => {
+    const diff = ["@@ -1,2 +1,2 @@", "-old", "\\ No newline at end of file", "+new"].join("\n");
+    const parsed = parseAndTokenizeDiff(diff);
+    const marker = parsed.lines.find((l) => l.content.startsWith("\\ "));
+    expect(marker?.kind).toBe("header");
+    expect(marker?.oldLine).toBeNull();
+    expect(marker?.newLine).toBeNull();
+    const addLine = parsed.lines.find((l) => l.kind === "add");
+    expect(addLine?.newLine).toBe(1);
   });
 });
