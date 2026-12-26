@@ -655,6 +655,30 @@ class HarnessRunSetModeParams(_Model):
     model_route: HarnessModelRoute | None = None
 
 
+class HarnessCheckpointItem(_Model):
+    checkpoint_id: str
+    run_id: str
+    turn_index: int = Field(default=0, ge=0)
+    from_ref: str
+    to_ref: str
+    diff_stat: str = ""
+    changed_files: list[str] = Field(default_factory=list)
+    created_at: str = ""
+
+
+class HarnessCheckpointDiffParams(_Model):
+    run_id: str = Field(min_length=1, max_length=128)
+    checkpoint_id: str | None = Field(default=None, max_length=128)
+    max_lines: int = Field(default=4000, ge=1, le=20000)
+
+
+class HarnessCheckpointRollbackParams(_Model):
+    run_id: str = Field(min_length=1, max_length=128)
+    checkpoint_id: str = Field(min_length=1, max_length=128)
+    confirm: bool = False
+    expected_current_ref: str | None = Field(default=None, max_length=200)
+
+
 class HarnessRunApproveParams(_Model):
     run_id: str = Field(min_length=1, max_length=128)
     approval_id: str = Field(min_length=1, max_length=128)
@@ -1113,6 +1137,16 @@ class HarnessRunApproveRequest(_Request):
     params: HarnessRunApproveParams
 
 
+class HarnessCheckpointDiffRequest(_Request):
+    method: Literal["harness.checkpoint_diff"] = "harness.checkpoint_diff"
+    params: HarnessCheckpointDiffParams
+
+
+class HarnessCheckpointRollbackRequest(_Request):
+    method: Literal["harness.checkpoint_rollback"] = "harness.checkpoint_rollback"
+    params: HarnessCheckpointRollbackParams
+
+
 RequestFrame = Annotated[
     HealthPingRequest
     | SessionNewRequest
@@ -1195,7 +1229,9 @@ RequestFrame = Annotated[
     | HarnessRunSteerRequest
     | HarnessRunCancelRequest
     | HarnessRunSetModeRequest
-    | HarnessRunApproveRequest,
+    | HarnessRunApproveRequest
+    | HarnessCheckpointDiffRequest
+    | HarnessCheckpointRollbackRequest,
     Field(discriminator="method"),
 ]
 """Any client-to-daemon request (discriminated by ``method``)."""
@@ -2302,6 +2338,7 @@ class HarnessRunSnapshotResult(_Model):
     token_budget: HarnessTokenBudget = Field(default_factory=HarnessTokenBudget)
     artifacts: dict[str, Any] = Field(default_factory=dict)
     pending_approvals: list[dict[str, Any]] = Field(default_factory=list)
+    checkpoints: list[HarnessCheckpointItem] = Field(default_factory=list)
 
 
 class HarnessRunHistoryPageResult(_Model):
@@ -2344,6 +2381,32 @@ class HarnessRunApproveResult(_Model):
     decision: ApprovalDecision
     scope: HarnessApprovalScope = "once"
     resolved: bool = True
+
+
+class HarnessCheckpointDiffResult(_Model):
+    ok: bool = True
+    run_id: str
+    checkpoint_id: str | None = None
+    from_ref: str = ""
+    to_ref: str = ""
+    diff: str = ""
+    diff_stat: str = ""
+    changed_files: list[str] = Field(default_factory=list)
+    total_lines: int = Field(default=0, ge=0)
+    truncated: bool = False
+    error: str | None = None
+
+
+class HarnessCheckpointRollbackResult(_Model):
+    ok: bool
+    run_id: str
+    checkpoint_id: str
+    from_ref: str = ""
+    to_ref: str = ""
+    rolled_back: bool = False
+    restored_files: list[str] = Field(default_factory=list)
+    message: str = ""
+    error: str | None = None
 
 
 METHOD_RESULTS: dict[str, type[_Model]] = {
@@ -2429,6 +2492,8 @@ METHOD_RESULTS: dict[str, type[_Model]] = {
     "harness.run_cancel": HarnessRunCancelResult,
     "harness.run_set_mode": HarnessRunSetModeResult,
     "harness.run_approve": HarnessRunApproveResult,
+    "harness.checkpoint_diff": HarnessCheckpointDiffResult,
+    "harness.checkpoint_rollback": HarnessCheckpointRollbackResult,
 }
 """Result payload model for each request method (carried in ``ResponseFrame.result``)."""
 
@@ -2768,6 +2833,12 @@ class HarnessApprovalResolvedData(_Model):
     reason: ApprovalReason = "user"
 
 
+class HarnessCheckpointCapturedData(_Model):
+    run_id: str
+    seq: int = Field(default=0, ge=0)
+    checkpoint: HarnessCheckpointItem
+
+
 class HarnessRunUpdatedEvent(_Event):
     event: Literal["harness.run_updated"] = "harness.run_updated"
     data: HarnessRunUpdatedData
@@ -2798,6 +2869,11 @@ class HarnessApprovalResolvedEvent(_Event):
     data: HarnessApprovalResolvedData
 
 
+class HarnessCheckpointCapturedEvent(_Event):
+    event: Literal["harness.checkpoint_captured"] = "harness.checkpoint_captured"
+    data: HarnessCheckpointCapturedData
+
+
 EventFrame = Annotated[
     AssistantTokenEvent
     | ToolCallStartedEvent
@@ -2825,7 +2901,8 @@ EventFrame = Annotated[
     | HarnessItemUpdatedEvent
     | HarnessCommandOutputEvent
     | HarnessApprovalRequestedEvent
-    | HarnessApprovalResolvedEvent,
+    | HarnessApprovalResolvedEvent
+    | HarnessCheckpointCapturedEvent,
     Field(discriminator="event"),
 ]
 """Any daemon-to-client event (discriminated by ``event``)."""
@@ -2859,6 +2936,7 @@ EVENT_NAMES: tuple[str, ...] = (
     "harness.command_output",
     "harness.approval_requested",
     "harness.approval_resolved",
+    "harness.checkpoint_captured",
 )
 
 
