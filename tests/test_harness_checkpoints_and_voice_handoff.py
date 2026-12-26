@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import json
+import os
 import subprocess
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -1078,3 +1080,109 @@ def test_voice_run_cancel_during_pending_approval_returns_cancelled(tmp_path: Pa
             await engine.close()
 
     asyncio.run(_run())
+
+
+def test_voice_harness_external_cancel_finalizes_once(tmp_path: Path) -> None:
+    class _BlockingProvider(LLMProvider):
+        provider_name = "ollama"
+
+        async def stream_turn(self, *args: Any, **kwargs: Any):
+            await asyncio.sleep(10)
+            if False:  # pragma: no cover
+                yield StreamChunk(type="done")
+
+    async def _run() -> None:
+        store = HarnessEventStore(db_path=tmp_path / "harness.db")
+        reg = ToolRegistry(audit_logger=AuditLogger(log_path=tmp_path / "audit.jsonl"))
+        events: list[Any] = []
+        engine = HarnessEngine(
+            store=store,
+            registry=reg,
+            local_provider=_BlockingProvider(),
+            on_event=lambda ev: events.append(ev),
+        )
+        try:
+            task = asyncio.create_task(
+                engine.run_task_as_harness(goal="Wait forever", task_id="voice-ext-cancel")
+            )
+            await asyncio.sleep(0.05)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+            persisted = [
+                json.loads(line)
+                for line in store.export_trajectory_jsonl("voice-ext-cancel").splitlines()
+                if line.strip()
+            ]
+            persisted_cancels = [
+                e
+                for e in persisted
+                if e.get("event_type") == "run_updated"
+                and (e.get("payload") or {}).get("status") == "cancelled"
+            ]
+            emitted_cancels = [
+                e
+                for e in events
+                if getattr(e, "event", None) == "harness.run_updated"
+                and getattr(e.data, "status", None) == "cancelled"
+            ]
+            assert len(persisted_cancels) == 1
+            assert len(emitted_cancels) == 1
+        finally:
+            await engine.close()
+
+    asyncio.run(_run())
+
+
+def test_checkpoint_rollback_uses_no_renames_and_unlinks_symlink_target_safely(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    _init_temp_git_repo(repo)
+    (repo / "keep.txt").write_text("precious\n" * 20, encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "add keep")
+
+    store = HarnessEventStore(db_path=tmp_path / "harness.db")
+    try:
+        store.create_run(run_id="run-norename", goal="copy file", workspace_path=str(repo))
+        recorded_cmds: list[list[str]] = []
+        orig_run = subprocess.run
+
+        def _spy_run(cmd: list[str], *args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if isinstance(cmd, list) and cmd[:2] == ["git", "diff"] and "--name-status" in cmd:
+                recorded_cmds.append(list(cmd))
+            return orig_run(cmd, *args, **kwargs)
+
+        svc = CheckpointService(store, run_fn=_spy_run)
+        t0 = svc.capture_baseline("run-norename", repo)
+        assert t0 is not None
+        (repo / "copy.txt").write_text("precious\n" * 20, encoding="utf-8")
+        _git(repo, "config", "diff.renames", "copies")
+
+        ckpt = svc.capture_turn_checkpoint("run-norename", repo, turn_index=1, from_ref=t0)
+        assert ckpt is not None
+        res = svc.rollback("run-norename", ckpt["checkpoint_id"], confirm=True)
+        assert res.ok is True
+        assert res.rolled_back is True
+        assert (repo / "keep.txt").exists()
+        assert not (repo / "copy.txt").exists()
+        assert any("--no-renames" in cmd for cmd in recorded_cmds)
+
+        # Also test symlink deletion without deleting target file when OS permits symlinks.
+        link = repo / "alias.txt"
+        try:
+            os.symlink(repo / "keep.txt", link)
+        except OSError:
+            pass
+        else:
+            ckpt2 = svc.capture_turn_checkpoint("run-norename", repo, turn_index=2, from_ref=t0)
+            assert ckpt2 is not None
+            res2 = svc.rollback("run-norename", ckpt2["checkpoint_id"], confirm=True)
+            assert res2.ok is True
+            assert res2.rolled_back is True
+            assert (repo / "keep.txt").exists()
+            assert not link.is_symlink() and not link.exists()
+    finally:
+        store.close()

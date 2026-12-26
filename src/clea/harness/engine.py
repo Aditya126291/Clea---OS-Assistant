@@ -1184,7 +1184,7 @@ class HarnessEngine:
             provider_route=provider_route,
             baseline_ref=baseline_ref,
             external_on_progress=on_progress,
-            task=asyncio.current_task(),
+            task=None,
         )
         active.planner.hook_pipeline = self._build_run_hook_pipeline(active)
         self._runs[rid] = active
@@ -1201,7 +1201,22 @@ class HarnessEngine:
         )
         await self._persist_and_emit_run_updated(rid, self.store.get_run(rid) or run_raw)
 
+        if active.cancel_requested:
+            await self.delta_coalescer.flush_run(rid)
+            await self._finalize_cancelled(active, active.cancel_reason)
+            return TaskRunResult(
+                ok=False,
+                task_id=rid,
+                status="cancelled",
+                goal_verified=False,
+                verification_scope=active.last_verification_scope,
+                summary=f"Task cancelled ({active.cancel_reason}).",
+                steps_taken=active.steps_taken,
+                abort_reason=active.cancel_reason,
+            )
+
         started = time.perf_counter()
+        cancel_finalized = False
         inner_task = asyncio.create_task(
             active.planner.run_task(
                 active.goal,
@@ -1216,7 +1231,9 @@ class HarnessEngine:
                 result = await inner_task
             except asyncio.CancelledError:
                 await self.delta_coalescer.flush_run(rid)
-                await self._finalize_cancelled(active, active.cancel_reason)
+                if not cancel_finalized:
+                    cancel_finalized = True
+                    await self._finalize_cancelled(active, active.cancel_reason)
                 if active.cancel_requested:
                     return TaskRunResult(
                         ok=False,
@@ -1233,7 +1250,9 @@ class HarnessEngine:
             await self.delta_coalescer.flush_run(rid)
 
             if active.cancel_requested or result.status == "cancelled":
-                await self._finalize_cancelled(active, active.cancel_reason)
+                if not cancel_finalized:
+                    cancel_finalized = True
+                    await self._finalize_cancelled(active, active.cancel_reason)
                 return result
 
             await self._capture_workspace_checkpoint(active)
@@ -1279,7 +1298,9 @@ class HarnessEngine:
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await inner_task
             await self.delta_coalescer.flush_run(rid)
-            await self._finalize_cancelled(active, active.cancel_reason)
+            if not cancel_finalized:
+                cancel_finalized = True
+                await self._finalize_cancelled(active, active.cancel_reason)
             raise
         except Exception as exc:
             await self.delta_coalescer.flush_run(rid)

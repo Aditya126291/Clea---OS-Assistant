@@ -658,11 +658,12 @@ class CheckpointService:
                 ),
             )
 
-        # Compute exact file delta from_ref..to_ref so we only restore affected paths
-        # and remove files added by the checkpoint turn (never run `git reset --hard`).
+        # Compute exact file delta from_ref..to_ref with --no-renames so we only
+        # restore affected paths and remove files added by the checkpoint turn
+        # (never run `git reset --hard` or follow user diff.renames config).
         status_proc = self._git(
             repo,
-            ["diff", "--name-status", "-z", from_sha, to_sha, "--"],
+            ["diff", "--no-renames", "--name-status", "-z", from_sha, to_sha, "--"],
         )
         tokens = [tok for tok in (status_proc.stdout or "").split("\0") if tok]
         restore_paths: list[str] = []
@@ -685,11 +686,47 @@ class CheckpointService:
                 else:
                     restore_paths.append(path_val)
 
-        # Refuse any path that escapes repo root (symlink / traversal defense).
+        # Refuse any path that escapes repo root (traversal / parent-symlink defense).
+        # For delete_paths, check the parent directory without following a leaf symlink
+        # so unlinking removes the symlink itself rather than its target file.
         repo_resolved = repo.resolve()
-        for rel in [*restore_paths, *delete_paths]:
-            target = (repo_resolved / rel).resolve()
-            if not target.is_relative_to(repo_resolved):
+        for rel in restore_paths:
+            rel_path = Path(rel)
+            if rel_path.is_absolute() or ".." in rel_path.parts:
+                return CheckpointRollbackPayload(
+                    ok=False,
+                    run_id=run_id,
+                    checkpoint_id=checkpoint_id,
+                    from_ref=from_ref,
+                    to_ref=to_ref,
+                    error=f"Refusing rollback path outside repository root: {rel!r}",
+                )
+            parent_resolved = (repo_resolved / rel_path).parent.resolve()
+            target_resolved = (repo_resolved / rel_path).resolve()
+            if not parent_resolved.is_relative_to(repo_resolved) or not (
+                target_resolved.is_relative_to(repo_resolved)
+            ):
+                return CheckpointRollbackPayload(
+                    ok=False,
+                    run_id=run_id,
+                    checkpoint_id=checkpoint_id,
+                    from_ref=from_ref,
+                    to_ref=to_ref,
+                    error=f"Refusing rollback path outside repository root: {rel!r}",
+                )
+        for rel in delete_paths:
+            rel_path = Path(rel)
+            if rel_path.is_absolute() or ".." in rel_path.parts:
+                return CheckpointRollbackPayload(
+                    ok=False,
+                    run_id=run_id,
+                    checkpoint_id=checkpoint_id,
+                    from_ref=from_ref,
+                    to_ref=to_ref,
+                    error=f"Refusing rollback path outside repository root: {rel!r}",
+                )
+            raw_target = repo_resolved / rel_path
+            if not raw_target.parent.resolve().is_relative_to(repo_resolved):
                 return CheckpointRollbackPayload(
                     ok=False,
                     run_id=run_id,
@@ -702,9 +739,11 @@ class CheckpointService:
         if restore_paths:
             self._git(repo, ["checkout", from_sha, "--", *restore_paths])
         for rel in delete_paths:
-            target = (repo_resolved / rel).resolve()
-            if target.is_relative_to(repo_resolved) and (target.is_file() or target.is_symlink()):
-                target.unlink()
+            raw_target = repo_resolved / rel
+            if raw_target.parent.resolve().is_relative_to(repo_resolved) and (
+                raw_target.is_symlink() or raw_target.is_file()
+            ):
+                raw_target.unlink()
 
         # Restore staging index entries for affected paths relative to HEAD (never --hard).
         affected = list(dict.fromkeys([*restore_paths, *delete_paths]))

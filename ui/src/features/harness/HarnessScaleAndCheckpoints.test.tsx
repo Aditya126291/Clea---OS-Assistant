@@ -346,4 +346,40 @@ describe("PR 4 Frontend Scale, Diff Worker & Checkpoints", () => {
       });
     });
   });
+
+  it("displays confirmation message on no-op rollback (ok: true, rolled_back: false)", async () => {
+    const requestSpy = vi.fn(async (method: string) => {
+      if (method === "harness.checkpoint_rollback") {
+        return {
+          ok: true,
+          run_id: "run-scale",
+          checkpoint_id: "ckpt-1-deadbeef",
+          from_ref: "refs/clea/checkpoints/run-scale/t0",
+          to_ref: "refs/clea/checkpoints/run-scale/t1",
+          rolled_back: false,
+          restored_files: [],
+          message: "Workspace already matches checkpoint target ref.",
+        };
+      }
+      throw new Error(`Unexpected method: ${method}`);
+    });
+    setHarnessClient({ isConnected: true, request: requestSpy } as unknown as CleaClient);
+
+    useHarnessStore.setState({
+      activeRunId: "run-scale",
+      runsById: { "run-scale": makeRun() },
+      runOrder: ["run-scale"],
+      checkpointsByRun: { "run-scale": [makeCheckpoint()] },
+    });
+
+    render(<InspectorPanel activeTab="diff" onTabChange={vi.fn()} width={360} onClose={vi.fn()} />);
+
+    fireEvent.click(screen.getByTestId("checkpoint-rollback-btn"));
+    fireEvent.click(screen.getByTestId("checkpoint-rollback-confirm-btn"));
+    await waitFor(() => {
+      expect(
+        screen.getByText("Workspace already matches checkpoint target ref."),
+      ).toBeInTheDocument();
+    });
+  });
 });

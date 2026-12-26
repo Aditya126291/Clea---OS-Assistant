@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { execSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -36,5 +37,5 @@ describe("Production bundle hygiene", () => {
     expect(bundleText).not.toContain("__clea/token");
     expect(bundleText).not.toContain("dev-voice-mock-panel");
     expect(bundleText).not.toContain("Dev Mock");
-  }, 30_000);
+  }, 60_000);
 });

@@ -279,6 +279,7 @@ function TokenizedDiffBlock({
       ? workerState.result
       : null
     : inlineParsed;
+  const workerError = needsWorker && workerState.key === entryKey ? workerState.error : null;
 
   if (needsWorker && !parsed) {
     return (
@@ -295,6 +296,15 @@ function TokenizedDiffBlock({
   const lines = parsed?.lines ?? [];
   return (
     <div data-tokenized-by={parsed?.tokenizedBy ?? "inline"}>
+      {workerError && (
+        <div
+          role="status"
+          data-testid="diff-worker-fallback-note"
+          className="border-b border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-[10px] text-[var(--warning)]"
+        >
+          Worker unavailable ({workerError}); rendered inline.
+        </div>
+      )}
       {parsed?.tokenizedBy === "worker" && (
         <div
           data-testid="diff-worker-badge"
@@ -414,10 +424,14 @@ function DiffTabContent({ runId }: { runId: string }) {
     setConfirmingRollbackKey(null);
     setDismissedErrorKey(null);
     const res = await rollbackCheckpoint(runId, activeCheckpoint.checkpoint_id, true);
-    if (res?.ok && res.rolled_back) {
+    if (res?.ok) {
       setRollbackSuccess({
         key: activeCheckpointKey,
-        message: res.message || `Rolled back to ${res.from_ref}.`,
+        message:
+          res.message ||
+          (res.rolled_back
+            ? `Rolled back to ${res.from_ref}.`
+            : "Workspace already matches checkpoint target ref."),
       });
     }
   };
