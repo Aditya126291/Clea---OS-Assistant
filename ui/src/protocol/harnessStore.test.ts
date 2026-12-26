@@ -729,4 +729,155 @@ describe("useHarnessStore", () => {
     expect(useHarnessStore.getState().shellError).toBeNull();
     expect(useHarnessStore.getState().runOrder).toEqual(["run-recovered"]);
   });
+
+  it("hydrates projects & adapters from shell_snapshot, manages project CRUD, supports adapter/attachments in createRun & external CLI follow-up steerRun, and deduplicates ensureRunSnapshot", async () => {
+    const sock = new DeferredSocket();
+    useCleaStore.getState().connect({
+      resolveConnection: async () => ({
+        ok: true,
+        info: { token: "tok", wsUrl: "ws://127.0.0.1:8765" },
+      }),
+      createWebSocket: () => sock,
+    });
+    await flushMicrotasks();
+    sock.open();
+    await flushMicrotasks();
+    sock.sent.length = 0;
+
+    // 1. Hydrate projects & adapters from shell_snapshot
+    const shellPromise = useHarnessStore.getState().loadShellSnapshot();
+    await flushMicrotasks();
+    const shellReq = sock.sent.find((r) => r.method === "harness.shell_snapshot");
+    sock.respond(shellReq!.id, {
+      ok: true,
+      global_seq: 5,
+      runs: [
+        makeRun({
+          run_id: "run-cli",
+          adapter: "claude_code",
+          status: "succeeded",
+          latest_seq: 4,
+        }),
+        makeRun({
+          run_id: "run-local",
+          adapter: "clea_local",
+          status: "succeeded",
+          latest_seq: 5,
+        }),
+      ],
+      projects: [
+        { project_id: "p1", name: "Clea", path: "/repo/clea" },
+        { project_id: "p2", name: "Docs", path: "/repo/docs" },
+      ],
+      adapters: [
+        { adapter: "clea_local", label: "Clea Local", command: "qwen3.5:4b", available: true },
+        { adapter: "claude_code", label: "Claude Code", command: "claude", available: true },
+      ],
+    });
+    await shellPromise;
+
+    expect(useHarnessStore.getState().projects).toHaveLength(2);
+    expect(useHarnessStore.getState().adapters).toHaveLength(2);
+    expect(useHarnessStore.getState().activeProjectPath).toBe("/repo/clea");
+
+    // 2. addProject & removeProject
+    const addPromise = useHarnessStore.getState().addProject("/repo/new", "New Repo");
+    await flushMicrotasks();
+    const addReq = sock.sent.find((r) => r.method === "harness.project_add");
+    expect(addReq?.params).toEqual({ path: "/repo/new", name: "New Repo" });
+    sock.respond(addReq!.id, {
+      ok: true,
+      project: { project_id: "p3", name: "New Repo", path: "/repo/new" },
+    });
+    await addPromise;
+    expect(useHarnessStore.getState().activeProjectPath).toBe("/repo/new");
+    expect(useHarnessStore.getState().projects.map((p) => p.project_id)).toEqual([
+      "p3",
+      "p1",
+      "p2",
+    ]);
+
+    const removePromise = useHarnessStore.getState().removeProject("p3");
+    await flushMicrotasks();
+    const rmReq = sock.sent.find((r) => r.method === "harness.project_remove");
+    expect(rmReq?.params).toEqual({ project_id: "p3" });
+    sock.respond(rmReq!.id, { ok: true, project_id: "p3", removed: true });
+    await removePromise;
+    expect(useHarnessStore.getState().activeProjectPath).toBe("/repo/clea");
+
+    // 3. steerRun allows follow-up prompt + attachments on completed external CLI run,
+    //    but still blocks terminal clea_local run
+    const blockedLocal = await useHarnessStore
+      .getState()
+      .steerRun("run-local", "Should be blocked");
+    expect(blockedLocal).toBe(false);
+
+    const steerPromise = useHarnessStore.getState().steerRun("run-cli", "Continue with tests", [
+      {
+        name: "notes.md",
+        mime_type: "text/markdown",
+        size_bytes: 24,
+        content_preview: "# Notes",
+      },
+    ]);
+    await flushMicrotasks();
+    const steerReq = sock.sent.find((r) => r.method === "harness.run_steer");
+    expect(steerReq?.params).toEqual({
+      run_id: "run-cli",
+      instruction: "Continue with tests",
+      attachments: [
+        {
+          name: "notes.md",
+          mime_type: "text/markdown",
+          size_bytes: 24,
+          content_preview: "# Notes",
+        },
+      ],
+    });
+    sock.respond(steerReq!.id, { ok: true, run_id: "run-cli", accepted: true, message: "Resumed" });
+    expect(await steerPromise).toBe(true);
+
+    // 4. createRun passes adapter + attachments
+    const createPromise = useHarnessStore.getState().createRun({
+      goal: "Check auth module",
+      adapter: "claude_code",
+      attachments: [{ name: "spec.txt", mime_type: "text/plain", size_bytes: 12 }],
+    });
+    await flushMicrotasks();
+    const createReq = sock.sent.find((r) => r.method === "harness.run_create");
+    expect(createReq?.params).toMatchObject({
+      goal: "Check auth module",
+      adapter: "claude_code",
+      workspace_path: "/repo/clea",
+      attachments: [{ name: "spec.txt", mime_type: "text/plain", size_bytes: 12 }],
+    });
+    sock.respond(createReq!.id, {
+      ok: true,
+      run: makeRun({ run_id: "run-created", adapter: "claude_code", latest_seq: 1 }),
+    });
+    await createPromise;
+
+    // 5. ensureRunSnapshot deduplicates concurrent calls (no stampede)
+    sock.sent.length = 0;
+    const pA = useHarnessStore.getState().ensureRunSnapshot("run-cli");
+    const pB = useHarnessStore.getState().ensureRunSnapshot("run-cli");
+    await flushMicrotasks();
+    const snapReqs = sock.sent.filter((r) => r.method === "harness.run_snapshot");
+    expect(snapReqs).toHaveLength(1);
+    sock.respond(snapReqs[0]!.id, {
+      ok: true,
+      run: makeRun({ run_id: "run-cli", adapter: "claude_code", status: "succeeded" }),
+      items: [makeItem({ item_id: "it-cli-1", seq: 1 })],
+      snapshot_seq: 4,
+      has_older: false,
+      next_before_seq: null,
+      pending_approvals: [],
+    });
+    await Promise.all([pA, pB]);
+
+    // Second call after hydration is a no-op
+    await useHarnessStore.getState().ensureRunSnapshot("run-cli");
+    expect(sock.sent.filter((r) => r.method === "harness.run_snapshot")).toHaveLength(1);
+    expect(useHarnessStore.getState().itemIdsByRun["run-cli"]).toEqual(["it-cli-1"]);
+  });
 });

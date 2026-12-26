@@ -311,6 +311,10 @@ def test_every_method_has_a_result_model() -> None:
                 "harness.checkpoint_rollback",
                 {"run_id": "r1", "checkpoint_id": "ckpt-1", "confirm": False},
             ),
+            ("harness.projects_list", {}),
+            ("harness.project_add", {"path": "C:/Projects/Clea"}),
+            ("harness.project_remove", {"project_id": "proj-1"}),
+            ("harness.adapters_list", {}),
         ]
     }
     assert methods == set(METHOD_RESULTS)
@@ -1313,3 +1317,138 @@ def test_three_tier_memory_protocol_roundtrip() -> None:
     assert isinstance(list_res, MemoryListFactsResult)
     assert list_res.total == 1
     assert list_res.facts[0].category == "workflow"
+
+
+def test_harness_phase1_adapters_projects_and_attachments_roundtrip() -> None:
+    from clea.core.protocol import (
+        HarnessAdapterInfo,
+        HarnessAdaptersListRequest,
+        HarnessAdaptersListResult,
+        HarnessAttachment,
+        HarnessProject,
+        HarnessProjectAddParams,
+        HarnessProjectAddRequest,
+        HarnessProjectAddResult,
+        HarnessProjectRemoveParams,
+        HarnessProjectRemoveRequest,
+        HarnessProjectRemoveResult,
+        HarnessProjectsListRequest,
+        HarnessProjectsListResult,
+        HarnessRunCreateParams,
+        HarnessRunCreateRequest,
+        HarnessRunSteerParams,
+        HarnessRunSteerRequest,
+        HarnessRunSummary,
+        HarnessRunUpdatedData,
+        HarnessShellSnapshotResult,
+    )
+
+    attachment = HarnessAttachment(
+        name="README.md",
+        path="C:/Projects/Clea/README.md",
+        mime_type="text/markdown",
+        size_bytes=512,
+        content_preview="# Clea",
+    )
+    create_req = HarnessRunCreateRequest(
+        params=HarnessRunCreateParams(
+            goal="Inspect codebase",
+            adapter="claude_code",
+            attachments=[attachment],
+        )
+    )
+    parsed_create = parse_frame(create_req.model_dump_json())
+    assert isinstance(parsed_create, HarnessRunCreateRequest)
+    assert parsed_create.params.adapter == "claude_code"
+    assert parsed_create.params.attachments[0].name == "README.md"
+
+    steer_req = HarnessRunSteerRequest(
+        params=HarnessRunSteerParams(
+            run_id="run-1",
+            instruction="Check this file too",
+            attachments=[attachment],
+        )
+    )
+    parsed_steer = parse_frame(steer_req.model_dump_json())
+    assert isinstance(parsed_steer, HarnessRunSteerRequest)
+    assert len(parsed_steer.params.attachments) == 1
+
+    # Backward-compatible defaults on run summary, create params, updated event, and shell snapshot.
+    default_summary = HarnessRunSummary(run_id="r1", title="Test")
+    assert default_summary.adapter == "clea_local"
+    assert default_summary.cli_session_id is None
+    assert default_summary.attachments == []
+
+    updated = HarnessRunUpdatedData(run_id="r1", adapter="codex", cli_session_id="thread-42")
+    assert updated.adapter == "codex"
+    assert updated.cli_session_id == "thread-42"
+
+    project = HarnessProject(
+        project_id="p1",
+        name="Clea",
+        path="C:/Projects/Clea",
+        last_opened_at="2026-12-26T18:00:00Z",
+        created_at="2026-12-26T18:00:00Z",
+    )
+    adapter = HarnessAdapterInfo(
+        adapter="claude_code",
+        label="Claude Code",
+        command="claude",
+        available=True,
+        version="2.0.0",
+        description="Anthropic CLI",
+    )
+    shell = HarnessShellSnapshotResult(projects=[project], adapters=[adapter])
+    assert shell.projects[0].project_id == "p1"
+    assert shell.adapters[0].adapter == "claude_code"
+
+    # New RPC requests and results roundtrip.
+    assert isinstance(
+        parse_frame(HarnessProjectsListRequest().model_dump_json()),
+        HarnessProjectsListRequest,
+    )
+    assert isinstance(
+        parse_frame(
+            HarnessProjectAddRequest(
+                params=HarnessProjectAddParams(path="C:/Projects/Clea", name="Clea")
+            ).model_dump_json()
+        ),
+        HarnessProjectAddRequest,
+    )
+    assert isinstance(
+        parse_frame(
+            HarnessProjectRemoveRequest(
+                params=HarnessProjectRemoveParams(project_id="p1")
+            ).model_dump_json()
+        ),
+        HarnessProjectRemoveRequest,
+    )
+    assert isinstance(
+        parse_frame(HarnessAdaptersListRequest().model_dump_json()),
+        HarnessAdaptersListRequest,
+    )
+
+    assert isinstance(
+        METHOD_RESULTS["harness.projects_list"](projects=[project]),
+        HarnessProjectsListResult,
+    )
+    assert isinstance(
+        METHOD_RESULTS["harness.project_add"](project=project),
+        HarnessProjectAddResult,
+    )
+    assert isinstance(
+        METHOD_RESULTS["harness.project_remove"](project_id="p1", removed=True),
+        HarnessProjectRemoveResult,
+    )
+    assert isinstance(
+        METHOD_RESULTS["harness.adapters_list"](adapters=[adapter]),
+        HarnessAdaptersListResult,
+    )
+
+    # Strictness: unknown adapter, unknown fields, and over-length preview rejected.
+    with pytest.raises(ValidationError):
+        HarnessRunCreateParams(goal="x", adapter="unknown_cli")  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        HarnessAttachment(name="a.txt", content_preview="x" * 16001)
+    with pytest.raises(ValidationError):
+        HarnessProjectAddParams(path="C:/Projects/Clea", extra_field=1)  # type: ignore[call-arg]
