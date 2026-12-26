@@ -108,6 +108,7 @@ from clea.harness import (
     LiveEventQueueCoalescer,
     dispatch_harness_request,
 )
+from clea.harness.commander_tools import register_harness_commander_tools
 from clea.mcp.host import McpClientHost
 from clea.memory.consolidation import ConsolidationManager
 from clea.memory.database import is_synthetic_episodic_session, normalize_fact_category
@@ -589,6 +590,7 @@ class CleaDaemon:
             on_cancel_inflight=self._cancel_inflight_from_planner,
             approval_timeout=self.approval_timeout,
         )
+        register_harness_commander_tools(self.agent.registry, self.harness_engine)
 
     async def _run_memory_io(self, func: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
         """Run blocking memory/storage I/O on the store's managed thread pool."""
