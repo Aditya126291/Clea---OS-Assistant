@@ -272,6 +272,21 @@ class HarnessEventStore:
 
                     CREATE INDEX IF NOT EXISTS idx_harness_events_run_type_seq
                         ON harness_events(run_id, event_type, seq);
+
+                    CREATE TABLE IF NOT EXISTS harness_checkpoints (
+                        checkpoint_id TEXT PRIMARY KEY,
+                        run_id TEXT NOT NULL,
+                        turn_index INTEGER NOT NULL,
+                        from_ref TEXT NOT NULL,
+                        to_ref TEXT NOT NULL,
+                        diff_stat TEXT NOT NULL DEFAULT '',
+                        changed_files_json TEXT NOT NULL DEFAULT '[]',
+                        created_at TEXT NOT NULL,
+                        FOREIGN KEY (run_id) REFERENCES harness_runs(run_id) ON DELETE CASCADE
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_harness_checkpoints_run_turn
+                        ON harness_checkpoints(run_id, turn_index DESC);
                     """
                 )
             self._schema_ensured = True
@@ -635,6 +650,102 @@ class HarnessEventStore:
                 self._bump_global_seq_locked(conn)
                 reconciled.append(rid)
         return reconciled
+
+    def save_checkpoint(
+        self,
+        *,
+        checkpoint_id: str,
+        run_id: str,
+        turn_index: int,
+        from_ref: str,
+        to_ref: str,
+        diff_stat: str = "",
+        changed_files: list[str] | None = None,
+        created_at: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist a ``harness_checkpoints`` row for a mutating workspace turn."""
+        self.ensure_schema()
+        ts = created_at or _utc_now_iso()
+        files = [str(f) for f in (changed_files or [])]
+        files_json = json.dumps(files, ensure_ascii=False)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO harness_checkpoints (
+                    checkpoint_id, run_id, turn_index, from_ref, to_ref,
+                    diff_stat, changed_files_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    checkpoint_id,
+                    run_id,
+                    max(0, int(turn_index)),
+                    str(from_ref),
+                    str(to_ref),
+                    str(diff_stat or ""),
+                    files_json,
+                    ts,
+                ),
+            )
+            self._bump_global_seq_locked(conn)
+        return {
+            "checkpoint_id": checkpoint_id,
+            "run_id": run_id,
+            "turn_index": max(0, int(turn_index)),
+            "from_ref": str(from_ref),
+            "to_ref": str(to_ref),
+            "diff_stat": str(diff_stat or ""),
+            "changed_files": files,
+            "created_at": ts,
+        }
+
+    @staticmethod
+    def _row_to_checkpoint_dict(row: sqlite3.Row) -> dict[str, Any]:
+        try:
+            files = json.loads(row["changed_files_json"])
+        except Exception:
+            files = []
+        if not isinstance(files, list):
+            files = []
+        return {
+            "checkpoint_id": str(row["checkpoint_id"]),
+            "run_id": str(row["run_id"]),
+            "turn_index": int(row["turn_index"]),
+            "from_ref": str(row["from_ref"]),
+            "to_ref": str(row["to_ref"]),
+            "diff_stat": str(row["diff_stat"]),
+            "changed_files": [str(f) for f in files],
+            "created_at": str(row["created_at"]),
+        }
+
+    def get_checkpoint(self, checkpoint_id: str) -> dict[str, Any] | None:
+        """Fetch one checkpoint row by ``checkpoint_id``."""
+        self.ensure_schema()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM harness_checkpoints WHERE checkpoint_id = ?",
+                (checkpoint_id,),
+            ).fetchone()
+        return self._row_to_checkpoint_dict(row) if row is not None else None
+
+    def list_checkpoints(self, run_id: str) -> list[dict[str, Any]]:
+        """List checkpoints for *run_id* ordered by ``turn_index`` descending (newest first)."""
+        self.ensure_schema()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM harness_checkpoints
+                WHERE run_id = ?
+                ORDER BY turn_index DESC, created_at DESC
+                """,
+                (run_id,),
+            ).fetchall()
+        return [self._row_to_checkpoint_dict(r) for r in rows]
+
+    def latest_checkpoint(self, run_id: str) -> dict[str, Any] | None:
+        """Return the most recent checkpoint for *run_id*, if any."""
+        items = self.list_checkpoints(run_id)
+        return items[0] if items else None
 
     def export_trajectory_jsonl(self, run_id: str) -> str:
         """Export all persisted events for *run_id* as sanitized JSONL lines."""
