@@ -33,6 +33,7 @@ HarnessPermissionMode = Literal[
     "full_access",
 ]
 HarnessModelRoute = Literal["auto", "local_only", "cloud"]
+HarnessAdapterId = Literal["clea_local", "claude_code", "codex", "gemini_cli", "opencode"]
 HarnessRunStatus = Literal[
     "queued",
     "running",
@@ -554,6 +555,31 @@ class WorkspaceGitInspectParams(_Model):
     diff_stat_only: bool = True
 
 
+class HarnessAttachment(_Model):
+    name: str = Field(min_length=1, max_length=500)
+    path: str | None = None
+    mime_type: str = "text/plain"
+    size_bytes: int = Field(default=0, ge=0)
+    content_preview: str | None = Field(default=None, max_length=16000)
+
+
+class HarnessProject(_Model):
+    project_id: str
+    name: str
+    path: str
+    last_opened_at: str = ""
+    created_at: str = ""
+
+
+class HarnessAdapterInfo(_Model):
+    adapter: HarnessAdapterId
+    label: str
+    command: str
+    available: bool
+    version: str | None = None
+    description: str = ""
+
+
 class HarnessTokenBudget(_Model):
     input_tokens: int = Field(default=0, ge=0)
     output_tokens: int = Field(default=0, ge=0)
@@ -566,6 +592,9 @@ class HarnessRunSummary(_Model):
     run_id: str
     title: str
     status: HarnessRunStatus = "running"
+    adapter: HarnessAdapterId = "clea_local"
+    cli_session_id: str | None = None
+    attachments: list[HarnessAttachment] = Field(default_factory=list)
     interaction_mode: HarnessInteractionMode = "execute"
     permission_mode: HarnessPermissionMode = "supervised"
     model_route: HarnessModelRoute = "auto"
@@ -630,6 +659,8 @@ class HarnessRunCreateParams(_Model):
     goal: str = Field(min_length=1, max_length=4000)
     title: str | None = Field(default=None, max_length=200)
     workspace_path: str | None = None
+    adapter: HarnessAdapterId = "clea_local"
+    attachments: list[HarnessAttachment] = Field(default_factory=list)
     interaction_mode: HarnessInteractionMode = "execute"
     permission_mode: HarnessPermissionMode = "supervised"
     model_route: HarnessModelRoute = "auto"
@@ -641,6 +672,7 @@ class HarnessRunCreateParams(_Model):
 class HarnessRunSteerParams(_Model):
     run_id: str = Field(min_length=1, max_length=128)
     instruction: str = Field(min_length=1, max_length=2000)
+    attachments: list[HarnessAttachment] = Field(default_factory=list)
 
 
 class HarnessRunCancelParams(_Model):
@@ -684,6 +716,15 @@ class HarnessRunApproveParams(_Model):
     approval_id: str = Field(min_length=1, max_length=128)
     decision: ApprovalDecision
     scope: HarnessApprovalScope = "once"
+
+
+class HarnessProjectAddParams(_Model):
+    path: str = Field(min_length=1, max_length=2000)
+    name: str | None = Field(default=None, max_length=200)
+
+
+class HarnessProjectRemoveParams(_Model):
+    project_id: str = Field(min_length=1, max_length=128)
 
 
 class _Request(_Model):
@@ -1147,6 +1188,26 @@ class HarnessCheckpointRollbackRequest(_Request):
     params: HarnessCheckpointRollbackParams
 
 
+class HarnessProjectsListRequest(_Request):
+    method: Literal["harness.projects_list"] = "harness.projects_list"
+    params: _EmptyParams = Field(default_factory=_EmptyParams)
+
+
+class HarnessProjectAddRequest(_Request):
+    method: Literal["harness.project_add"] = "harness.project_add"
+    params: HarnessProjectAddParams
+
+
+class HarnessProjectRemoveRequest(_Request):
+    method: Literal["harness.project_remove"] = "harness.project_remove"
+    params: HarnessProjectRemoveParams
+
+
+class HarnessAdaptersListRequest(_Request):
+    method: Literal["harness.adapters_list"] = "harness.adapters_list"
+    params: _EmptyParams = Field(default_factory=_EmptyParams)
+
+
 RequestFrame = Annotated[
     HealthPingRequest
     | SessionNewRequest
@@ -1231,7 +1292,11 @@ RequestFrame = Annotated[
     | HarnessRunSetModeRequest
     | HarnessRunApproveRequest
     | HarnessCheckpointDiffRequest
-    | HarnessCheckpointRollbackRequest,
+    | HarnessCheckpointRollbackRequest
+    | HarnessProjectsListRequest
+    | HarnessProjectAddRequest
+    | HarnessProjectRemoveRequest
+    | HarnessAdaptersListRequest,
     Field(discriminator="method"),
 ]
 """Any client-to-daemon request (discriminated by ``method``)."""
@@ -2326,6 +2391,8 @@ class HarnessShellSnapshotResult(_Model):
     ok: bool = True
     global_seq: int = Field(default=0, ge=0)
     runs: list[HarnessRunSummary] = Field(default_factory=list)
+    projects: list[HarnessProject] = Field(default_factory=list)
+    adapters: list[HarnessAdapterInfo] = Field(default_factory=list)
 
 
 class HarnessRunSnapshotResult(_Model):
@@ -2407,6 +2474,27 @@ class HarnessCheckpointRollbackResult(_Model):
     restored_files: list[str] = Field(default_factory=list)
     message: str = ""
     error: str | None = None
+
+
+class HarnessProjectsListResult(_Model):
+    ok: bool = True
+    projects: list[HarnessProject] = Field(default_factory=list)
+
+
+class HarnessProjectAddResult(_Model):
+    ok: bool = True
+    project: HarnessProject
+
+
+class HarnessProjectRemoveResult(_Model):
+    ok: bool = True
+    project_id: str
+    removed: bool
+
+
+class HarnessAdaptersListResult(_Model):
+    ok: bool = True
+    adapters: list[HarnessAdapterInfo] = Field(default_factory=list)
 
 
 METHOD_RESULTS: dict[str, type[_Model]] = {
@@ -2494,6 +2582,10 @@ METHOD_RESULTS: dict[str, type[_Model]] = {
     "harness.run_approve": HarnessRunApproveResult,
     "harness.checkpoint_diff": HarnessCheckpointDiffResult,
     "harness.checkpoint_rollback": HarnessCheckpointRollbackResult,
+    "harness.projects_list": HarnessProjectsListResult,
+    "harness.project_add": HarnessProjectAddResult,
+    "harness.project_remove": HarnessProjectRemoveResult,
+    "harness.adapters_list": HarnessAdaptersListResult,
 }
 """Result payload model for each request method (carried in ``ResponseFrame.result``)."""
 
@@ -2775,6 +2867,8 @@ class HarnessRunUpdatedData(_Model):
     run_id: str
     seq: int = Field(default=0, ge=0)
     status: HarnessRunStatus = "running"
+    adapter: HarnessAdapterId | None = None
+    cli_session_id: str | None = None
     interaction_mode: HarnessInteractionMode = "execute"
     permission_mode: HarnessPermissionMode = "supervised"
     model_route: HarnessModelRoute = "auto"

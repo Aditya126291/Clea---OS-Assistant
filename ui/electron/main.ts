@@ -339,6 +339,138 @@ function startBackgroundDaemon(): Promise<{ ok: boolean; error?: string }> {
   });
 }
 
+const MAX_FILE_PREVIEW_BYTES = 12 * 1024;
+
+const TEXT_MIME_BY_EXT: Record<string, string> = {
+  ".txt": "text/plain",
+  ".log": "text/plain",
+  ".md": "text/markdown",
+  ".mdx": "text/markdown",
+  ".json": "application/json",
+  ".jsonl": "application/x-ndjson",
+  ".yaml": "application/x-yaml",
+  ".yml": "application/x-yaml",
+  ".toml": "application/toml",
+  ".xml": "application/xml",
+  ".html": "text/html",
+  ".htm": "text/html",
+  ".css": "text/css",
+  ".scss": "text/x-scss",
+  ".js": "text/javascript",
+  ".mjs": "text/javascript",
+  ".cjs": "text/javascript",
+  ".jsx": "text/jsx",
+  ".ts": "text/typescript",
+  ".mts": "text/typescript",
+  ".cts": "text/typescript",
+  ".tsx": "text/tsx",
+  ".py": "text/x-python",
+  ".rs": "text/x-rust",
+  ".go": "text/x-go",
+  ".java": "text/x-java",
+  ".c": "text/x-c",
+  ".h": "text/x-c",
+  ".cpp": "text/x-c++",
+  ".cc": "text/x-c++",
+  ".hpp": "text/x-c++",
+  ".cs": "text/x-csharp",
+  ".rb": "text/x-ruby",
+  ".php": "text/x-php",
+  ".sh": "text/x-shellscript",
+  ".bash": "text/x-shellscript",
+  ".zsh": "text/x-shellscript",
+  ".ps1": "text/x-powershell",
+  ".sql": "text/x-sql",
+  ".csv": "text/csv",
+  ".tsv": "text/tab-separated-values",
+  ".ini": "text/plain",
+  ".cfg": "text/plain",
+  ".conf": "text/plain",
+  ".svg": "image/svg+xml",
+};
+
+const BINARY_MIME_BY_EXT: Record<string, string> = {
+  ".pdf": "application/pdf",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".bmp": "image/bmp",
+  ".ico": "image/x-icon",
+};
+
+const EXTENSIONLESS_TEXT_NAMES = new Set([
+  "makefile",
+  "dockerfile",
+  "readme",
+  "license",
+  ".gitignore",
+  ".gitattributes",
+  ".editorconfig",
+]);
+
+const SENSITIVE_PREVIEW_NAMES = new Set([".env", "session_token", "extension_bridge.token"]);
+
+const SENSITIVE_PREVIEW_EXTS = new Set([".pem", ".key", ".p12", ".pfx"]);
+
+function isSensitivePreviewTarget(filePath: string): boolean {
+  const base = path.basename(filePath).toLowerCase();
+  const ext = path.extname(base).toLowerCase();
+  if (SENSITIVE_PREVIEW_NAMES.has(base) || base.startsWith(".env.")) {
+    return true;
+  }
+  return SENSITIVE_PREVIEW_EXTS.has(ext);
+}
+
+function detectFileMimeAndTextFlag(filePath: string): { mimeType: string; allowPreview: boolean } {
+  const base = path.basename(filePath).toLowerCase();
+  const ext = path.extname(base).toLowerCase();
+  if (ext in BINARY_MIME_BY_EXT) {
+    return { mimeType: BINARY_MIME_BY_EXT[ext], allowPreview: false };
+  }
+  if (ext in TEXT_MIME_BY_EXT) {
+    return {
+      mimeType: TEXT_MIME_BY_EXT[ext],
+      allowPreview: !isSensitivePreviewTarget(filePath),
+    };
+  }
+  if (!ext && EXTENSIONLESS_TEXT_NAMES.has(base)) {
+    return { mimeType: "text/plain", allowPreview: !isSensitivePreviewTarget(filePath) };
+  }
+  return { mimeType: "application/octet-stream", allowPreview: false };
+}
+
+async function readSafeUtf8Preview(filePath: string): Promise<string | undefined> {
+  let handle: fs.promises.FileHandle | undefined;
+  try {
+    handle = await fs.promises.open(filePath, "r");
+    const buffer = Buffer.alloc(MAX_FILE_PREVIEW_BYTES);
+    const { bytesRead } = await handle.read(buffer, 0, MAX_FILE_PREVIEW_BYTES, 0);
+    if (bytesRead <= 0) {
+      return "";
+    }
+    const slice = buffer.subarray(0, bytesRead);
+    if (slice.includes(0)) {
+      return undefined;
+    }
+    const decoded = slice.toString("utf-8").replace(/\uFFFD+$/, "");
+    return decoded;
+  } catch {
+    return undefined;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
+interface PickedFileMetadata {
+  name: string;
+  path: string;
+  mimeType: string;
+  sizeBytes: number;
+  contentPreview?: string;
+}
+
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
   app.quit();
@@ -381,6 +513,54 @@ app.whenReady().then(() => {
       return true;
     },
   );
+  ipcMain.handle("clea:pick-folder", async () => {
+    const win = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+    const openOptions: Electron.OpenDialogOptions = {
+      properties: ["openDirectory"],
+    };
+    const { canceled, filePaths } = win
+      ? await dialog.showOpenDialog(win, openOptions)
+      : await dialog.showOpenDialog(openOptions);
+    if (canceled || filePaths.length === 0) return null;
+    return filePaths[0] ?? null;
+  });
+  ipcMain.handle("clea:pick-files", async (): Promise<PickedFileMetadata[]> => {
+    const win = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+    const openOptions: Electron.OpenDialogOptions = {
+      properties: ["openFile", "multiSelections"],
+    };
+    const { canceled, filePaths } = win
+      ? await dialog.showOpenDialog(win, openOptions)
+      : await dialog.showOpenDialog(openOptions);
+    if (canceled || filePaths.length === 0) return [];
+
+    const results: PickedFileMetadata[] = [];
+    for (const filePath of filePaths) {
+      let sizeBytes: number;
+      try {
+        const stat = await fs.promises.stat(filePath);
+        if (!stat.isFile()) continue;
+        sizeBytes = stat.size;
+      } catch {
+        continue;
+      }
+      const { mimeType, allowPreview } = detectFileMimeAndTextFlag(filePath);
+      const item: PickedFileMetadata = {
+        name: path.basename(filePath),
+        path: filePath,
+        mimeType,
+        sizeBytes,
+      };
+      if (allowPreview) {
+        const preview = await readSafeUtf8Preview(filePath);
+        if (preview !== undefined) {
+          item.contentPreview = preview;
+        }
+      }
+      results.push(item);
+    }
+    return results;
+  });
   ipcMain.on("clea:close-quick-ask", () => {
     quickAskWindow?.hide();
   });

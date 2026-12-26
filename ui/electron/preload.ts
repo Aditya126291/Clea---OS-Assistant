@@ -8,6 +8,8 @@ contextBridge.exposeInMainWorld("cleaDesktop", {
   startDaemon: () => ipcRenderer.invoke("clea:start-daemon"),
   saveFile: (defaultPath: string, content: string) =>
     ipcRenderer.invoke("clea:save-file", { defaultPath, content }),
+  pickFolder: () => ipcRenderer.invoke("clea:pick-folder"),
+  pickFiles: () => ipcRenderer.invoke("clea:pick-files"),
   onQuickAskFocus: (callback: () => void) => {
     const handler = () => callback();
     ipcRenderer.on("clea:quick-ask-focus", handler);

@@ -72,11 +72,15 @@ from clea.core.protocol import (  # noqa: E402
     FactStatus,
     GitCommitItem,
     GitWorktreeItem,
+    HarnessAdapterId,
+    HarnessAdapterInfo,
+    HarnessAdaptersListRequest,
     HarnessApprovalRequestedData,
     HarnessApprovalRequestedEvent,
     HarnessApprovalResolvedData,
     HarnessApprovalResolvedEvent,
     HarnessApprovalScope,
+    HarnessAttachment,
     HarnessCheckpointCapturedData,
     HarnessCheckpointCapturedEvent,
     HarnessCheckpointDiffRequest,
@@ -93,6 +97,10 @@ from clea.core.protocol import (  # noqa: E402
     HarnessItemUpdatedEvent,
     HarnessModelRoute,
     HarnessPermissionMode,
+    HarnessProject,
+    HarnessProjectAddRequest,
+    HarnessProjectRemoveRequest,
+    HarnessProjectsListRequest,
     HarnessRunApproveRequest,
     HarnessRunCancelRequest,
     HarnessRunCreateRequest,
@@ -235,6 +243,7 @@ def build_json_schema() -> dict[str, Any]:
         harness_interaction_mode: HarnessInteractionMode
         harness_permission_mode: HarnessPermissionMode
         harness_model_route: HarnessModelRoute
+        harness_adapter_id: HarnessAdapterId
         harness_run_status: HarnessRunStatus
         harness_approval_scope: HarnessApprovalScope
         harness_command_stream: HarnessCommandStream
@@ -350,6 +359,13 @@ def build_json_schema() -> dict[str, Any]:
         harness_run_approve_request: HarnessRunApproveRequest
         harness_checkpoint_diff_request: HarnessCheckpointDiffRequest
         harness_checkpoint_rollback_request: HarnessCheckpointRollbackRequest
+        harness_projects_list_request: HarnessProjectsListRequest
+        harness_project_add_request: HarnessProjectAddRequest
+        harness_project_remove_request: HarnessProjectRemoveRequest
+        harness_adapters_list_request: HarnessAdaptersListRequest
+        harness_attachment: HarnessAttachment
+        harness_project: HarnessProject
+        harness_adapter_info: HarnessAdapterInfo
         harness_checkpoint_item: HarnessCheckpointItem
         harness_token_budget: HarnessTokenBudget
         harness_run_summary: HarnessRunSummary
