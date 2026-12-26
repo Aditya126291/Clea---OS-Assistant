@@ -1,7 +1,22 @@
-import { Cloud, Cpu, FileDiff, Gauge, Globe, Monitor, Search, Sparkles, X } from "lucide-react";
+import {
+  AlertTriangle,
+  Cloud,
+  Cpu,
+  FileDiff,
+  Gauge,
+  GitCommitHorizontal,
+  Globe,
+  Loader2,
+  Monitor,
+  RotateCcw,
+  Search,
+  Sparkles,
+  X,
+} from "lucide-react";
 import {
   startTransition,
   useDeferredValue,
+  useEffect,
   useMemo,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -12,6 +27,8 @@ import { cn } from "@/lib/utils";
 import {
   useHarnessActiveRunId,
   useHarnessArtifacts,
+  useHarnessCheckpointDiff,
+  useHarnessCheckpoints,
   useHarnessLastSeq,
   useHarnessRun,
   useHarnessRunItemIds,
@@ -19,6 +36,14 @@ import {
   useHarnessTokenBudget,
 } from "@/protocol/harnessStore";
 import type { HarnessTimelineItem } from "@/protocol/types";
+import {
+  parseAndTokenizeDiff,
+  shouldUseDiffWorker,
+  tokenizeDiffAsync,
+  type DiffTokenKind,
+  type ParsedDiffResult,
+} from "./workers/diffWorker";
+import { isAbortError } from "./workers/workerRpc";
 
 export type InspectorTab = "diff" | "refs" | "context";
 
@@ -193,14 +218,189 @@ function refBadgeTone(ref: string): string {
   return "border-[var(--border)] bg-[var(--bg-subtle)] text-[var(--text)]";
 }
 
+function tokenToneClass(kind: DiffTokenKind): string {
+  switch (kind) {
+    case "keyword":
+      return "text-[var(--ring)] font-medium";
+    case "string":
+      return "text-[var(--success)]";
+    case "comment":
+      return "text-[var(--text-subtle)] italic";
+    case "number":
+      return "text-[var(--warning)]";
+    default:
+      return "";
+  }
+}
+
+function TokenizedDiffBlock({
+  entryKey,
+  diffText,
+  maxHeightClass = "max-h-60",
+}: {
+  entryKey: string;
+  diffText: string;
+  maxHeightClass?: string;
+}) {
+  const needsWorker = shouldUseDiffWorker(diffText);
+  const inlineParsed = useMemo(
+    () => (needsWorker ? null : parseAndTokenizeDiff(diffText, { tokenizedBy: "inline" })),
+    [diffText, needsWorker],
+  );
+  const [workerState, setWorkerState] = useState<{
+    key: string;
+    result: ParsedDiffResult | null;
+    error: string | null;
+  }>({ key: "", result: null, error: null });
+
+  useEffect(() => {
+    if (!needsWorker) return;
+    const controller = new AbortController();
+    tokenizeDiffAsync(diffText, { key: entryKey, signal: controller.signal })
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        setWorkerState({ key: entryKey, result: res, error: null });
+      })
+      .catch((err) => {
+        if (isAbortError(err) || controller.signal.aborted) return;
+        setWorkerState({
+          key: entryKey,
+          result: parseAndTokenizeDiff(diffText, { tokenizedBy: "inline" }),
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+    return () => {
+      controller.abort();
+    };
+  }, [diffText, entryKey, needsWorker]);
+
+  const parsed = needsWorker
+    ? workerState.key === entryKey
+      ? workerState.result
+      : null
+    : inlineParsed;
+
+  if (needsWorker && !parsed) {
+    return (
+      <div
+        data-testid="diff-worker-loading"
+        className="flex items-center gap-2 p-3 text-[11px] text-[var(--text-subtle)]"
+      >
+        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+        <span>Tokenizing large diff off main thread…</span>
+      </div>
+    );
+  }
+
+  const lines = parsed?.lines ?? [];
+  return (
+    <div data-tokenized-by={parsed?.tokenizedBy ?? "inline"}>
+      {parsed?.tokenizedBy === "worker" && (
+        <div
+          data-testid="diff-worker-badge"
+          className="flex items-center justify-between border-b border-[var(--border)] bg-[var(--bg-subtle)]/60 px-2.5 py-1 text-[10px] text-[var(--text-subtle)]"
+        >
+          <span>Parsed off-main-thread ({parsed.totalLines} lines)</span>
+          <span className="font-mono">
+            +{parsed.additions} / -{parsed.deletions}
+          </span>
+        </div>
+      )}
+      <pre
+        className={cn(maxHeightClass, "overflow-auto p-2.5 font-mono text-[11px] leading-relaxed")}
+      >
+        {lines.map((line) => (
+          <div
+            key={line.index}
+            className={cn(
+              line.kind === "add"
+                ? "bg-emerald-500/10 text-[var(--success)]"
+                : line.kind === "del"
+                  ? "bg-red-500/10 text-[var(--danger)]"
+                  : line.kind === "hunk"
+                    ? "bg-blue-500/10 text-[var(--ring)]"
+                    : line.kind === "header"
+                      ? "font-semibold text-[var(--text)]"
+                      : "text-[var(--text-muted)]",
+            )}
+          >
+            {line.tokens.length === 1 && line.tokens[0].kind === "plain" ? (
+              `${line.prefix}${line.content}`
+            ) : line.tokens.length > 0 ? (
+              <>
+                {line.prefix}
+                {line.tokens.map((tok, tIdx) => (
+                  <span key={tIdx} className={tokenToneClass(tok.kind)}>
+                    {tok.text}
+                  </span>
+                ))}
+              </>
+            ) : (
+              line.prefix || line.content || " "
+            )}
+          </div>
+        ))}
+      </pre>
+    </div>
+  );
+}
+
 function DiffTabContent({ runId }: { runId: string }) {
   const itemIds = useHarnessRunItemIds(runId);
   const rawItemsById = useHarnessStore((s) => s.itemsById);
   const itemsById = useDeferredValue(rawItemsById);
   const selectedItemId = useHarnessStore((s) => s.selectedItemId);
   const artifacts = useHarnessArtifacts(runId);
+  const checkpoints = useHarnessCheckpoints(runId);
+  const checkpointDiff = useHarnessCheckpointDiff(runId);
+  const checkpointDiffLoading = useHarnessStore((s) =>
+    Boolean(s.checkpointDiffLoadingByRun[runId]),
+  );
+  const checkpointDiffError = useHarnessStore((s) => s.checkpointDiffErrorByRun[runId] ?? null);
+  const rollbackPending = useHarnessStore((s) => Boolean(s.checkpointRollbackPendingByRun[runId]));
+  const rollbackError = useHarnessStore((s) => s.checkpointRollbackErrorByRun[runId] ?? null);
+  const loadCheckpointDiff = useHarnessStore((s) => s.loadCheckpointDiff);
+  const rollbackCheckpoint = useHarnessStore((s) => s.rollbackCheckpoint);
+
   const [filterText, setFilterText] = useState("");
   const deferredFilter = useDeferredValue(filterText.trim().toLowerCase());
+  const [selectedCheckpointId, setSelectedCheckpointId] = useState<string>("");
+  const [confirmingRollbackKey, setConfirmingRollbackKey] = useState<string | null>(null);
+  const [rollbackSuccess, setRollbackSuccess] = useState<{ key: string; message: string } | null>(
+    null,
+  );
+
+  const activeCheckpoint = useMemo(() => {
+    if (checkpoints.length === 0) return null;
+    return checkpoints.find((c) => c.checkpoint_id === selectedCheckpointId) ?? checkpoints[0];
+  }, [checkpoints, selectedCheckpointId]);
+
+  const activeCheckpointKey = activeCheckpoint ? `${runId}:${activeCheckpoint.checkpoint_id}` : "";
+  const rollbackSuccessMsg =
+    rollbackSuccess && rollbackSuccess.key === activeCheckpointKey ? rollbackSuccess.message : null;
+
+  const handleLoadCheckpointDiff = () => {
+    if (!activeCheckpoint) return;
+    setRollbackSuccess(null);
+    void loadCheckpointDiff(runId, activeCheckpoint.checkpoint_id);
+  };
+
+  const handleRollbackClick = async () => {
+    if (!activeCheckpoint) return;
+    if (confirmingRollbackKey !== activeCheckpointKey) {
+      setConfirmingRollbackKey(activeCheckpointKey);
+      setRollbackSuccess(null);
+      return;
+    }
+    setConfirmingRollbackKey(null);
+    const res = await rollbackCheckpoint(runId, activeCheckpoint.checkpoint_id, true);
+    if (res?.ok && res.rolled_back) {
+      setRollbackSuccess({
+        key: activeCheckpointKey,
+        message: res.message || `Rolled back to ${res.from_ref}.`,
+      });
+    }
+  };
 
   const diffEntries = useMemo(() => {
     const entries: Array<{ id: string; title: string; path: string; body: string }> = [];
@@ -248,8 +448,138 @@ function DiffTabContent({ runId }: { runId: string }) {
     );
   }, [itemIds, itemsById, artifacts, deferredFilter]);
 
+  const isConfirmingRollback =
+    Boolean(activeCheckpoint) && confirmingRollbackKey === activeCheckpointKey;
+
   return (
     <div className="flex h-full flex-col gap-3">
+      {checkpoints.length > 0 && activeCheckpoint && (
+        <div
+          data-testid="inspector-checkpoint-controls"
+          className="space-y-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] p-2.5 text-xs"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="flex items-center gap-1.5 font-medium text-[var(--text)]">
+              <GitCommitHorizontal className="h-3.5 w-3.5 text-[var(--ring)]" aria-hidden="true" />
+              <span>Git Checkpoints ({checkpoints.length})</span>
+            </span>
+            <Badge variant="neutral" className="font-mono text-[10px]">
+              t{activeCheckpoint.turn_index}
+            </Badge>
+          </div>
+
+          <select
+            aria-label="Select git checkpoint"
+            value={activeCheckpoint.checkpoint_id}
+            onChange={(e) => {
+              setSelectedCheckpointId(e.target.value);
+              setConfirmingRollbackKey(null);
+            }}
+            className="h-7 w-full rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 text-[11px] font-mono text-[var(--text)] focus:border-[var(--border-strong)] focus:outline-none"
+          >
+            {checkpoints.map((ckpt) => (
+              <option key={ckpt.checkpoint_id} value={ckpt.checkpoint_id}>
+                t{ckpt.turn_index} · {ckpt.changed_files?.length ?? 0} file(s) ·{" "}
+                {ckpt.diff_stat || ckpt.checkpoint_id}
+              </option>
+            ))}
+          </select>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={checkpointDiffLoading}
+              onClick={handleLoadCheckpointDiff}
+              className="h-6.5 px-2 text-[11px]"
+            >
+              {checkpointDiffLoading ? "Loading…" : "View diff"}
+            </Button>
+            {isConfirmingRollback ? (
+              <>
+                <Button
+                  size="sm"
+                  variant="destructive"
+                  disabled={rollbackPending}
+                  onClick={() => void handleRollbackClick()}
+                  data-testid="checkpoint-rollback-confirm-btn"
+                  className="h-6.5 gap-1 px-2 text-[11px]"
+                >
+                  <AlertTriangle className="h-3 w-3" aria-hidden="true" />
+                  Confirm rollback
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={rollbackPending}
+                  onClick={() => setConfirmingRollbackKey(null)}
+                  className="h-6.5 px-2 text-[11px]"
+                >
+                  Cancel
+                </Button>
+              </>
+            ) : (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={rollbackPending}
+                onClick={() => void handleRollbackClick()}
+                data-testid="checkpoint-rollback-btn"
+                className="h-6.5 gap-1 border-red-500/35 px-2 text-[11px] text-[var(--danger)] hover:bg-red-500/10"
+              >
+                <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                Rollback
+              </Button>
+            )}
+          </div>
+
+          {isConfirmingRollback && (
+            <div
+              role="alert"
+              data-testid="checkpoint-rollback-warning"
+              className="rounded border border-red-500/35 bg-red-500/10 px-2 py-1.5 text-[11px] text-[var(--danger)]"
+            >
+              Destructive: restores {activeCheckpoint.changed_files?.length ?? 0} file(s) to{" "}
+              <code className="font-mono">{activeCheckpoint.from_ref}</code>. Click{" "}
+              <strong>Confirm rollback</strong> to proceed.
+            </div>
+          )}
+
+          {rollbackSuccessMsg && (
+            <div className="rounded border border-emerald-500/35 bg-emerald-500/10 px-2 py-1.5 text-[11px] text-[var(--success)]">
+              {rollbackSuccessMsg}
+            </div>
+          )}
+          {(checkpointDiffError || rollbackError) && (
+            <div
+              role="alert"
+              className="rounded border border-red-500/35 bg-red-500/10 px-2 py-1.5 text-[11px] text-[var(--danger)]"
+            >
+              {rollbackError || checkpointDiffError}
+            </div>
+          )}
+
+          {checkpointDiff && checkpointDiff.diff && (
+            <div
+              data-testid="inspector-checkpoint-diff"
+              className="overflow-hidden rounded-md border border-[var(--border)] bg-[var(--surface)]"
+            >
+              <div className="flex items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--bg-subtle)] px-2.5 py-1 text-[10px]">
+                <span className="truncate font-mono text-[var(--text)]">
+                  {checkpointDiff.from_ref}..{checkpointDiff.to_ref}
+                </span>
+                {checkpointDiff.truncated && <Badge variant="warning">Truncated</Badge>}
+              </div>
+              <TokenizedDiffBlock
+                entryKey={`ckpt:${runId}:${checkpointDiff.checkpoint_id ?? "latest"}`}
+                diffText={checkpointDiff.diff}
+                maxHeightClass="max-h-72"
+              />
+            </div>
+          )}
+        </div>
+      )}
+
       <div className="relative">
         <Search
           className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-[var(--text-subtle)]"
@@ -292,22 +622,7 @@ function DiffTabContent({ runId }: { runId: string }) {
                 </span>
                 <Badge variant="neutral">{entry.title}</Badge>
               </div>
-              <pre className="max-h-60 overflow-auto p-2.5 font-mono text-[11px] leading-relaxed">
-                {entry.body.split("\n").map((line, idx) => (
-                  <div
-                    key={idx}
-                    className={cn(
-                      line.startsWith("+") && !line.startsWith("+++")
-                        ? "bg-emerald-500/10 text-[var(--success)]"
-                        : line.startsWith("-") && !line.startsWith("---")
-                          ? "bg-red-500/10 text-[var(--danger)]"
-                          : "text-[var(--text-muted)]",
-                    )}
-                  >
-                    {line || " "}
-                  </div>
-                ))}
-              </pre>
+              <TokenizedDiffBlock entryKey={`diff:${runId}:${entry.id}`} diffText={entry.body} />
             </div>
           ))}
         </div>
