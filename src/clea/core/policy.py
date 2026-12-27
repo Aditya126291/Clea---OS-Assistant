@@ -12,6 +12,7 @@ Provides a single source of truth for:
 from __future__ import annotations
 
 import os
+import sys
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
@@ -40,7 +41,7 @@ ToolCategory = Literal[
     "mcp",
 ]
 
-ToolEffect = Literal["read_only", "workspace_write", "os_mutate", "destructive"]
+ToolEffect = Literal["read_only", "workspace_write", "command_exec", "os_mutate", "destructive"]
 
 
 class InteractionMode(StrEnum):
@@ -96,6 +97,34 @@ _READ_ONLY_FILE_ACTIONS: frozenset[str] = frozenset({"read", "info", "list"})
 _PROTECTED_ENV_TEMPLATE_NAMES: frozenset[str] = frozenset(
     {".env.example", ".env.sample", ".env.template", ".env.dist"}
 )
+_PRIVATE_KEY_FILENAMES: frozenset[str] = frozenset({"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"})
+_PRIVATE_KEY_EXTENSIONS: frozenset[str] = frozenset({".pem", ".key", ".p12", ".pfx", ".ppk"})
+_PROTECTED_READ_TOOLS: frozenset[str] = frozenset({"read_file", "read_document", "list_directory"})
+_POSIX_SYSTEM_ROOTS: tuple[str, ...] = (
+    "/etc",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/boot",
+    "/sys",
+    "/proc",
+    "/System",
+    "/Library",
+)
+_WINDOWS_SYSTEM_ENV_KEYS: tuple[str, ...] = (
+    "WINDIR",
+    "SystemRoot",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "ProgramData",
+)
+_WINDOWS_SYSTEM_STATIC_ROOTS: tuple[str, ...] = (
+    r"C:\Windows",
+    r"C:\Program Files",
+    r"C:\Program Files (x86)",
+    r"C:\ProgramData",
+    r"C:\System Volume Information",
+)
 _PROTECTED_FILENAMES: frozenset[str] = frozenset(
     {
         "session_token",
@@ -120,6 +149,7 @@ _PATH_ARGUMENT_KEYS: tuple[str, ...] = (
     "output_path",
     "repo_path",
     "directory",
+    "cwd",
 )
 
 
@@ -221,6 +251,131 @@ def resolve_canonical_path(raw_path: str | Path, *, workspace_root: Path | None 
     return candidate.resolve()
 
 
+def resolve_user_desktop_dir() -> Path:
+    """Resolve the active user's Desktop directory cleanly across Windows/OneDrive/POSIX."""
+    if sys.platform == "win32":
+        try:
+            import winreg
+
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+            ) as key:
+                raw_desktop, _ = winreg.QueryValueEx(key, "Desktop")
+                if isinstance(raw_desktop, str) and raw_desktop.strip():
+                    expanded = os.path.expandvars(raw_desktop.strip())
+                    if "%USERPROFILE%" not in expanded.upper():
+                        candidate = Path(expanded).expanduser()
+                        if candidate.exists() or candidate.parent.exists():
+                            return candidate.resolve()
+        except OSError:
+            pass
+
+        for env_key in ("OneDriveConsumer", "OneDriveCommercial", "OneDrive"):
+            od_root = os.environ.get(env_key, "").strip()
+            if od_root:
+                od_desktop = Path(od_root).expanduser() / "Desktop"
+                if od_desktop.is_dir():
+                    return od_desktop.resolve()
+
+    home_od_desktop = Path.home() / "OneDrive" / "Desktop"
+    if home_od_desktop.is_dir():
+        return home_od_desktop.resolve()
+    return (Path.home() / "Desktop").resolve()
+
+
+def _expand_desktop_shorthand(raw_path: str | Path) -> str | Path:
+    """Expand friendly ``Desktop/...`` shorthand to the resolved user Desktop directory."""
+    if isinstance(raw_path, Path):
+        return raw_path
+    stripped = raw_path.strip()
+    low = stripped.lower()
+    if low == "desktop":
+        return resolve_user_desktop_dir()
+    if low.startswith("desktop/") or low.startswith("desktop\\"):
+        return resolve_user_desktop_dir() / stripped[len("desktop/") :]
+    return raw_path
+
+
+def is_secret_key_path(path: str | Path, *, workspace_root: Path | None = None) -> bool:
+    """Return True if *path* targets a private cryptographic key file.
+
+    Explicitly allows public keys (``*.pub``) and ``~/.ssh/config`` for read-only inspection.
+    """
+    resolved = resolve_canonical_path(path, workspace_root=workspace_root)
+    name_low = resolved.name.lower()
+
+    if name_low.endswith(".pub"):
+        return False
+    if name_low == "config" and ".ssh" in {part.lower() for part in resolved.parts}:
+        return False
+
+    if name_low in _PRIVATE_KEY_FILENAMES:
+        return True
+    if resolved.suffix.lower() in _PRIVATE_KEY_EXTENSIONS:
+        return True
+    return False
+
+
+def _is_relative_case_insensitive(target: Path, root: Path) -> bool:
+    try:
+        if target.is_relative_to(root):
+            return True
+    except ValueError:
+        pass
+    target_str = os.path.normcase(str(target)).rstrip("\\/")
+    root_str = os.path.normcase(str(root)).rstrip("\\/")
+    if not root_str:
+        return False
+    sep = os.sep
+    return target_str == root_str or target_str.startswith(root_str + sep)
+
+
+def is_system_protected_path(path: str | Path, *, workspace_root: Path | None = None) -> bool:
+    """Return True if *path* targets an OS system directory or drive root directly."""
+    raw_str = str(path).strip()
+    if os.name == "nt" and raw_str.startswith("/") and not raw_str.startswith("//"):
+        posix_norm = raw_str.replace("\\", "/").rstrip("/")
+        if posix_norm == "":
+            return True
+        for root in _POSIX_SYSTEM_ROOTS:
+            root_low = root.lower()
+            pos_low = posix_norm.lower()
+            if pos_low == root_low or pos_low.startswith(root_low + "/"):
+                return True
+
+    resolved = resolve_canonical_path(path, workspace_root=workspace_root)
+
+    # Block bare drive roots like C:\ or /.
+    if resolved.parent == resolved:
+        return True
+
+    win_roots: list[str] = list(_WINDOWS_SYSTEM_STATIC_ROOTS)
+    for env_key in _WINDOWS_SYSTEM_ENV_KEYS:
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            win_roots.append(val)
+
+    for root_str in win_roots:
+        if os.name == "nt":
+            root_path = Path(os.path.expandvars(root_str)).resolve()
+            if _is_relative_case_insensitive(resolved, root_path):
+                return True
+        else:
+            raw_norm = raw_str.replace("/", "\\").lower().rstrip("\\")
+            root_norm = root_str.replace("/", "\\").lower().rstrip("\\")
+            if raw_norm == root_norm or raw_norm.startswith(root_norm + "\\"):
+                return True
+
+    if os.name != "nt":
+        for root_str in _POSIX_SYSTEM_ROOTS:
+            root_path = Path(root_str).resolve()
+            if _is_relative_case_insensitive(resolved, root_path):
+                return True
+
+    return False
+
+
 def is_path_within_workspace(path: str | Path, workspace_root: Path) -> bool:
     """Return True iff canonical *path* lies strictly inside canonical *workspace_root*."""
     root = workspace_root.expanduser().resolve()
@@ -231,8 +386,27 @@ def is_path_within_workspace(path: str | Path, workspace_root: Path) -> bool:
         return False
 
 
+def is_path_in_desktop_or_workspace(
+    path: str | Path, *, workspace_root: Path | None = None
+) -> bool:
+    """Return True if *path* is safely inside the workspace or the user's Desktop directory."""
+    candidate = _expand_desktop_shorthand(path) if workspace_root is None else path
+    if is_protected_path(candidate, workspace_root=workspace_root):
+        return False
+    if is_system_protected_path(candidate, workspace_root=workspace_root):
+        return False
+    if workspace_root is not None and is_path_within_workspace(candidate, workspace_root):
+        return True
+    resolved = resolve_canonical_path(candidate, workspace_root=workspace_root)
+    desktop_roots = [resolve_user_desktop_dir().expanduser().resolve()]
+    fallback_desktop = (Path.home() / "Desktop").expanduser().resolve()
+    if fallback_desktop not in desktop_roots:
+        desktop_roots.append(fallback_desktop)
+    return any(_is_relative_case_insensitive(resolved, root) for root in desktop_roots)
+
+
 def is_protected_path(path: str | Path, *, workspace_root: Path | None = None) -> bool:
-    """Return True if *path* targets ``.env`` secrets or Clea's protected live data directory."""
+    """Return True if *path* targets ``.env`` secrets, private keys, or Clea's live data dir."""
     resolved = resolve_canonical_path(path, workspace_root=workspace_root)
     name_low = resolved.name.lower()
 
@@ -241,6 +415,8 @@ def is_protected_path(path: str | Path, *, workspace_root: Path | None = None) -
     ):
         return True
     if name_low in _PROTECTED_FILENAMES:
+        return True
+    if is_secret_key_path(resolved, workspace_root=workspace_root):
         return True
 
     data_root = default_data_dir().expanduser().resolve()
@@ -375,6 +551,8 @@ class RuntimePolicyEngine:
         for raw in target_paths:
             if is_protected_path(raw, workspace_root=workspace_root):
                 return False, f"Path '{raw}' targets a protected secret or runtime-state location."
+            if is_system_protected_path(raw, workspace_root=workspace_root):
+                return False, f"Path '{raw}' targets a protected OS system directory."
             if workspace_root is None:
                 return False, "No workspace_root is bound for auto_workspace_edits containment."
             if not is_path_within_workspace(raw, workspace_root):
@@ -406,12 +584,13 @@ class RuntimePolicyEngine:
         effect = self.effective_effect(tool_def, args)
         policy = self.effective_policy(tool_def)
 
-        # Hard invariant: mutating protected secret / runtime-state paths is ALWAYS blocked,
-        # even under full_access mode.
+        # Hard invariant: mutating protected secret / runtime-state / OS system paths is ALWAYS
+        # blocked, even under full_access mode.
+        target_paths = extract_target_paths(tool_def.name, args)
         if effect != "read_only":
-            target_paths = extract_target_paths(tool_def.name, args)
             for raw in target_paths:
-                if is_protected_path(raw, workspace_root=workspace_root):
+                candidate = _expand_desktop_shorthand(raw) if workspace_root is None else raw
+                if is_protected_path(candidate, workspace_root=workspace_root):
                     return PolicyDecision(
                         allowed=False,
                         requires_approval=False,
@@ -421,6 +600,27 @@ class RuntimePolicyEngine:
                         reason=(
                             f"Blocked mutation on protected secret or runtime-state path '{raw}'."
                         ),
+                    )
+                if is_system_protected_path(candidate, workspace_root=workspace_root):
+                    return PolicyDecision(
+                        allowed=False,
+                        requires_approval=False,
+                        hard_blocked=True,
+                        effective_effect=effect,
+                        inside_workspace=False,
+                        reason=f"Blocked mutation on protected OS system path '{raw}'.",
+                    )
+        elif tool_def.name.strip().lower() in _PROTECTED_READ_TOOLS:
+            for raw in target_paths:
+                candidate = _expand_desktop_shorthand(raw) if workspace_root is None else raw
+                if is_protected_path(candidate, workspace_root=workspace_root):
+                    return PolicyDecision(
+                        allowed=False,
+                        requires_approval=False,
+                        hard_blocked=True,
+                        effective_effect=effect,
+                        inside_workspace=False,
+                        reason=(f"Blocked read on protected secret or runtime-state path '{raw}'."),
                     )
 
         # 2-tier Interaction Mode: plan mode allows only read_only tools.
@@ -471,14 +671,30 @@ class RuntimePolicyEngine:
             )
 
         if pmode is RuntimePermissionMode.AUTO_WORKSPACE_EDITS:
-            if effect == "workspace_write" and inside_ws is True:
-                return PolicyDecision(
-                    allowed=True,
-                    requires_approval=False,
-                    effective_effect=effect,
-                    inside_workspace=True,
-                    reason=ws_reason,
-                )
+            if effect == "workspace_write":
+                if inside_ws is True:
+                    return PolicyDecision(
+                        allowed=True,
+                        requires_approval=False,
+                        effective_effect=effect,
+                        inside_workspace=True,
+                        reason=ws_reason,
+                    )
+                if (
+                    workspace_root is None
+                    and target_paths
+                    and all(
+                        is_path_in_desktop_or_workspace(raw, workspace_root=None)
+                        for raw in target_paths
+                    )
+                ):
+                    return PolicyDecision(
+                        allowed=True,
+                        requires_approval=False,
+                        effective_effect=effect,
+                        inside_workspace=True,
+                        reason="All target paths are inside the user's Desktop directory.",
+                    )
             return PolicyDecision(
                 allowed=True,
                 requires_approval=True,

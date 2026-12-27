@@ -247,5 +247,20 @@ class TestHarnessProjectsCrud:
 
             with pytest.raises(ValueError, match="must not be empty"):
                 store.upsert_project("   ")
+
+            # SSH project URI persistence, default naming, exact-match upsert, and max_steps=0.
+            ssh_p = store.upsert_project("ssh://devbox/home/dev/my-app")
+            assert ssh_p["name"] == "devbox:my-app"
+            assert ssh_p["path"] == "ssh://devbox/home/dev/my-app"
+            assert HarnessProject.model_validate(ssh_p).path == "ssh://devbox/home/dev/my-app"
+
+            ssh_root = store.upsert_project("ssh://buildbox")
+            assert ssh_root["name"] == "buildbox"
+            assert ssh_root["path"] == "ssh://buildbox"
+
+            unlimited_run = store.create_run(goal="External CLI", max_steps=0)
+            assert unlimited_run["max_steps"] == 0
+            default_run = store.create_run(goal="Default budget")
+            assert default_run["max_steps"] == 35
         finally:
             store.close()

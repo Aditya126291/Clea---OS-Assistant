@@ -1,6 +1,8 @@
 """Headless async subprocess runner and NDJSON/JSONL stream parsers for external CLI agents.
 
 Supports:
+- ``antigravity`` (Google Antigravity CLI ``agy --input-format/--output-format stream-json``)
+- ``antigravity_ssh`` (Google Antigravity CLI over OpenSSH ``ssh -T ... -- <host> ...``)
 - ``claude_code`` (Anthropic Claude Code CLI ``claude -p ... --output-format stream-json``)
 - ``codex`` (OpenAI Codex CLI ``codex exec --json ...``)
 - ``gemini_cli`` (Google Gemini CLI ``gemini -p ... --output-format stream-json``)
@@ -17,6 +19,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import shutil
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
@@ -29,13 +32,36 @@ from clea.tools.subprocess_utils import create_subprocess_hidden
 
 logger = logging.getLogger(__name__)
 
-CliAdapterId = Literal["clea_local", "claude_code", "codex", "gemini_cli", "opencode"]
-ExternalCliAdapterId = Literal["claude_code", "codex", "gemini_cli", "opencode"]
+CliAdapterId = Literal[
+    "clea_local",
+    "antigravity",
+    "antigravity_ssh",
+    "claude_code",
+    "codex",
+    "gemini_cli",
+    "opencode",
+]
+ExternalCliAdapterId = Literal[
+    "antigravity",
+    "antigravity_ssh",
+    "claude_code",
+    "codex",
+    "gemini_cli",
+    "opencode",
+]
 OutputStream = Literal["stdout", "stderr"]
 
 EXTERNAL_CLI_ADAPTERS: frozenset[str] = frozenset(
-    {"claude_code", "codex", "gemini_cli", "opencode"}
+    {
+        "antigravity",
+        "antigravity_ssh",
+        "claude_code",
+        "codex",
+        "gemini_cli",
+        "opencode",
+    }
 )
+ANTIGRAVITY_CLI_ADAPTERS: frozenset[str] = frozenset({"antigravity", "antigravity_ssh"})
 
 DEFAULT_STREAM_CHUNK_BYTES = 64 * 1024
 DEFAULT_MAX_LINE_BYTES = 8 * 1024 * 1024  # 8 MiB per NDJSON line before overflow guard
@@ -45,6 +71,22 @@ DEFAULT_ATTACHMENT_PREVIEW_CHARS = 8_000
 DEFAULT_TERMINATE_GRACE_S = 0.5
 
 _SESSION_ID_CONTROL_RE = re.compile(r"[\r\n\x00]")
+_SSH_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$")
+_SSH_CONFIG_MAX_INCLUDE_DEPTH = 3
+_SSH_CONFIG_MAX_BYTES = 256 * 1024
+_SSH_CONFIG_SKIP_FILENAMES: frozenset[str] = frozenset(
+    {
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
+        "known_hosts",
+        "known_hosts.old",
+        "authorized_keys",
+        "authorized_keys2",
+    }
+)
+_SSH_CONFIG_SKIP_SUFFIXES: frozenset[str] = frozenset({".pem", ".key", ".p12", ".pfx", ".ppk"})
 _NPM_SHIM_SCRIPT_RE = re.compile(
     r"""["']%(?:dp0|~dp0)%?\\?([^"'\r\n]+?\.(?:js|cjs|mjs))["']""",
     re.IGNORECASE,
@@ -69,6 +111,21 @@ ADAPTER_DESCRIPTORS: tuple[CliAdapterDescriptor, ...] = (
         command="clea",
         description="Built-in Clea TaskPlanner (local qwen3.5:4b / hybrid cloud router)",
         builtin=True,
+    ),
+    CliAdapterDescriptor(
+        adapter="antigravity",
+        label="Antigravity",
+        command="agy",
+        description=(
+            "Google Antigravity headless CLI "
+            "(--input-format stream-json --output-format stream-json)"
+        ),
+    ),
+    CliAdapterDescriptor(
+        adapter="antigravity_ssh",
+        label="Antigravity (SSH)",
+        command="ssh",
+        description="Google Antigravity headless CLI over OpenSSH (~/.ssh/config)",
     ),
     CliAdapterDescriptor(
         adapter="claude_code",
@@ -173,6 +230,277 @@ def get_adapter_descriptor(adapter: str) -> CliAdapterDescriptor | None:
     return _DESCRIPTOR_BY_ID.get(str(adapter or "").strip())
 
 
+def _validate_ssh_host(host: str) -> str:
+    """Validate an OpenSSH host alias/hostname against strict option-injection rules."""
+    cleaned = str(host or "").strip()
+    if not cleaned or _SSH_HOST_RE.fullmatch(cleaned) is None:
+        raise ValueError(f"Invalid SSH host alias or hostname: {host!r}")
+    return cleaned
+
+
+def _validate_remote_path(remote_path: str) -> str:
+    """Reject control characters in remote POSIX paths."""
+    if any(ch in remote_path for ch in ("\x00", "\r", "\n")):
+        raise ValueError("Remote SSH path must not contain control characters.")
+    return remote_path.strip()
+
+
+def is_ssh_workspace_uri(value: str | None) -> bool:
+    """Return True when *value* is a stripped ``ssh://`` workspace URI."""
+    return isinstance(value, str) and value.strip().startswith("ssh://")
+
+
+def parse_ssh_workspace_uri(uri: str) -> tuple[str, str]:
+    """Parse ``ssh://<host>/<remote_path>`` or ``ssh://<host>`` into ``(host, remote_path)``.
+
+    Preserves absolute POSIX paths (e.g. ``ssh://devbox/home/dev/app`` -> ``/home/dev/app``)
+    and tilde paths (e.g. ``ssh://devbox/~/app`` -> ``~/app``).
+    """
+    if not isinstance(uri, str):
+        raise ValueError("SSH workspace URI must be a string.")
+    if any(ch in uri for ch in ("\x00", "\r", "\n")):
+        raise ValueError("SSH workspace URI must not contain control characters.")
+    cleaned = uri.strip()
+    if not cleaned.startswith("ssh://"):
+        raise ValueError(f"SSH workspace URI must start with 'ssh://': {uri!r}")
+
+    remainder = cleaned[len("ssh://") :]
+    host_part, has_slash, rest = remainder.partition("/")
+    host = _validate_ssh_host(host_part)
+
+    if not has_slash or not rest:
+        return (host, "")
+    if rest == "~" or rest.startswith("~/"):
+        remote_path = rest
+    else:
+        remote_path = "/" + rest.lstrip("/")
+    return (host, _validate_remote_path(remote_path))
+
+
+def format_ssh_workspace_uri(host: str, remote_path: str | None = None) -> str:
+    """Format a validated ``(host, remote_path)`` pair as a canonical ``ssh://`` URI."""
+    valid_host = _validate_ssh_host(host)
+    if remote_path is None:
+        return f"ssh://{valid_host}"
+    cleaned_path = _validate_remote_path(remote_path)
+    if not cleaned_path:
+        return f"ssh://{valid_host}"
+    if cleaned_path.startswith("~"):
+        return f"ssh://{valid_host}/{cleaned_path}"
+    return f"ssh://{valid_host}/{cleaned_path.lstrip('/')}"
+
+
+def _is_safe_ssh_include_file(path: Path) -> bool:
+    name_lower = path.name.lower()
+    if name_lower in _SSH_CONFIG_SKIP_FILENAMES or name_lower.startswith("id_"):
+        return False
+    if path.suffix.lower() in _SSH_CONFIG_SKIP_SUFFIXES:
+        return False
+    return True
+
+
+def _split_ssh_config_directive(line: str) -> tuple[str, str] | None:
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        return None
+    # OpenSSH config accepts either whitespace or '=' between keyword and argument.
+    match = re.match(r"^([A-Za-z][A-Za-z0-9]*)(?:\s*=\s*|\s+)(.*)$", stripped)
+    if match is None:
+        return None
+    key = match.group(1).lower()
+    val = match.group(2).strip()
+    if not val:
+        return None
+    return (key, val)
+
+
+def _strip_optional_quotes(value: str) -> str:
+    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+        return value[1:-1]
+    return value
+
+
+def _expand_ssh_include_patterns(raw_value: str, base_dir: Path) -> list[Path]:
+    try:
+        tokens = shlex.split(raw_value, posix=(os.name != "nt"))
+    except ValueError:
+        tokens = raw_value.split()
+    if os.name == "nt":
+        tokens = [_strip_optional_quotes(t) for t in tokens]
+
+    resolved_files: list[Path] = []
+    for raw_pat in tokens:
+        if not raw_pat or any(ch in raw_pat for ch in ("\x00", "\r", "\n")):
+            continue
+        if raw_pat.startswith("~/"):
+            rel_pat = raw_pat[2:]
+            search_root = Path.home()
+            candidates = (
+                sorted(search_root.glob(rel_pat))
+                if any(c in rel_pat for c in ("*", "?", "["))
+                else [search_root / rel_pat]
+            )
+        elif raw_pat.startswith("~"):
+            continue
+        else:
+            pat_path = Path(raw_pat)
+            if pat_path.is_absolute():
+                if any(c in raw_pat for c in ("*", "?", "[")):
+                    anchor = Path(pat_path.anchor)
+                    rel = str(pat_path.relative_to(anchor))
+                    candidates = sorted(anchor.glob(rel))
+                else:
+                    candidates = [pat_path]
+            else:
+                if any(c in raw_pat for c in ("*", "?", "[")):
+                    candidates = sorted(base_dir.glob(raw_pat))
+                else:
+                    candidates = [base_dir / raw_pat]
+
+        for candidate in candidates:
+            try:
+                if not candidate.is_file() or not _is_safe_ssh_include_file(candidate):
+                    continue
+                resolved_files.append(candidate.resolve())
+            except OSError:
+                continue
+    return resolved_files
+
+
+def _parse_ssh_config_file(
+    config_file: Path,
+    *,
+    depth: int,
+    visited: set[Path],
+    hosts_by_alias: dict[str, dict[str, Any]],
+) -> None:
+    if depth > _SSH_CONFIG_MAX_INCLUDE_DEPTH:
+        return
+    if not _is_safe_ssh_include_file(config_file):
+        return
+    try:
+        resolved = config_file.resolve()
+        if resolved in visited or not resolved.is_file():
+            return
+        visited.add(resolved)
+        raw_text = resolved.read_bytes()[:_SSH_CONFIG_MAX_BYTES].decode("utf-8", errors="replace")
+    except OSError:
+        return
+
+    current_aliases: list[str] = []
+    for line in raw_text.splitlines():
+        parsed = _split_ssh_config_directive(line)
+        if parsed is None:
+            continue
+        key, val = parsed
+
+        if key == "include":
+            for inc_file in _expand_ssh_include_patterns(val, resolved.parent):
+                _parse_ssh_config_file(
+                    inc_file,
+                    depth=depth + 1,
+                    visited=visited,
+                    hosts_by_alias=hosts_by_alias,
+                )
+            continue
+
+        if key == "host":
+            try:
+                patterns = shlex.split(val, posix=True)
+            except ValueError:
+                patterns = val.split()
+            current_aliases = []
+            for pat in patterns:
+                if any(ch in pat for ch in ("*", "?", "!")):
+                    continue
+                if _SSH_HOST_RE.fullmatch(pat) is None:
+                    continue
+                current_aliases.append(pat)
+                hosts_by_alias.setdefault(
+                    pat,
+                    {"alias": pat, "hostname": None, "user": None, "port": None},
+                )
+            continue
+
+        if key == "match":
+            current_aliases = []
+            continue
+
+        if not current_aliases:
+            continue
+
+        # Never read or expose IdentityFile, CertificateFile, ProxyCommand, etc.
+        if key == "hostname":
+            hostname = _strip_optional_quotes(val)
+            for alias in current_aliases:
+                entry = hosts_by_alias[alias]
+                if entry["hostname"] is None and hostname:
+                    entry["hostname"] = hostname
+        elif key == "user":
+            user = _strip_optional_quotes(val)
+            for alias in current_aliases:
+                entry = hosts_by_alias[alias]
+                if entry["user"] is None and user:
+                    entry["user"] = user
+        elif key == "port":
+            try:
+                port_num = int(_strip_optional_quotes(val))
+            except ValueError:
+                continue
+            if 1 <= port_num <= 65535:
+                for alias in current_aliases:
+                    entry = hosts_by_alias[alias]
+                    if entry["port"] is None:
+                        entry["port"] = port_num
+
+
+def parse_ssh_config_hosts(config_path: Path | str | None = None) -> list[dict[str, Any]]:
+    """Read-only parser for ``~/.ssh/config`` returning safe non-secret host entries.
+
+    Captures only ``alias``, ``hostname``, ``user``, and ``port``. Never reads
+    ``IdentityFile`` or private key contents.
+    """
+    target = (
+        Path(config_path).expanduser()
+        if config_path is not None
+        else (Path.home() / ".ssh" / "config")
+    )
+    hosts_by_alias: dict[str, dict[str, Any]] = {}
+    _parse_ssh_config_file(
+        target,
+        depth=0,
+        visited=set(),
+        hosts_by_alias=hosts_by_alias,
+    )
+    return list(hosts_by_alias.values())
+
+
+def _get_adapter_env_override(adapter: str) -> str | None:
+    if adapter == "antigravity":
+        val = os.environ.get("ANTIGRAVITY_BIN", "").strip()
+        return val or None
+    if adapter == "antigravity_ssh":
+        val = os.environ.get("ANTIGRAVITY_SSH_BIN", "").strip()
+        return val or None
+    return None
+
+
+def _resolve_adapter_executable(
+    adapter: str,
+    command: str,
+    *,
+    which: WhichFn | None = None,
+    platform: str | None = None,
+) -> str | None:
+    override = _get_adapter_env_override(adapter)
+    if override is not None:
+        override_path = Path(override)
+        if override_path.is_file():
+            return str(override_path)
+        return resolve_cli_executable(override, which=which, platform=platform)
+    return resolve_cli_executable(command, which=which, platform=platform)
+
+
 def resolve_cli_executable(
     command: str,
     *,
@@ -200,16 +528,26 @@ def discover_cli_adapters(
     *,
     which: WhichFn | None = None,
     platform: str | None = None,
+    ssh_config_path: Path | str | None = None,
 ) -> list[dict[str, Any]]:
     """Fast, non-blocking CLI discovery returning ``HarnessAdapterInfo``-compatible dicts."""
     adapters: list[dict[str, Any]] = []
+    ssh_hosts: list[dict[str, Any]] | None = None
     for desc in ADAPTER_DESCRIPTORS:
         if desc.builtin:
             available = True
         else:
             available = (
-                resolve_cli_executable(desc.command, which=which, platform=platform) is not None
+                _resolve_adapter_executable(
+                    desc.adapter, desc.command, which=which, platform=platform
+                )
+                is not None
             )
+        entry_hosts: list[dict[str, Any]] = []
+        if desc.adapter == "antigravity_ssh":
+            if ssh_hosts is None:
+                ssh_hosts = parse_ssh_config_hosts(ssh_config_path)
+            entry_hosts = list(ssh_hosts)
         adapters.append(
             {
                 "adapter": desc.adapter,
@@ -218,9 +556,40 @@ def discover_cli_adapters(
                 "available": available,
                 "version": None,
                 "description": desc.description,
+                "ssh_hosts": entry_hosts,
             }
         )
     return adapters
+
+
+def build_antigravity_flags(
+    permission_mode: str = "supervised",
+    interaction_mode: str = "execute",
+    resume_session_id: str | None = None,
+) -> list[str]:
+    """Map Harness permission/interaction modes to safe ``agy`` CLI flags.
+
+    ``--dangerously-skip-permissions`` is emitted exclusively when
+    ``permission_mode == "full_access"`` and ``interaction_mode != "plan"``.
+    """
+    imode = str(interaction_mode or "execute").strip().lower()
+    pmode = str(permission_mode or "supervised").strip().lower()
+
+    if imode == "plan":
+        flags = ["--mode", "plan", "--sandbox"]
+    elif pmode == "full_access":
+        flags = ["--mode", "auto", "--dangerously-skip-permissions"]
+    elif pmode == "auto_safe":
+        flags = ["--mode", "auto", "--sandbox"]
+    elif pmode == "auto_workspace_edits":
+        flags = ["--mode", "accept-edits", "--sandbox"]
+    else:
+        flags = ["--sandbox"]
+
+    safe_resume = _sanitize_session_id(resume_session_id)
+    if safe_resume:
+        flags.extend(["--conversation", safe_resume])
+    return flags
 
 
 def map_codex_sandbox_mode(
@@ -312,6 +681,26 @@ def _sanitize_session_id(raw: Any) -> str | None:
     return cleaned
 
 
+def _resolve_ssh_target(
+    *,
+    workspace_dir: str | Path | None = None,
+    ssh_host: str | None = None,
+    remote_path: str | None = None,
+) -> tuple[str, str]:
+    """Resolve validated ``(host, remote_path)`` for ``antigravity_ssh``."""
+    if ssh_host is not None and str(ssh_host).strip():
+        host = _validate_ssh_host(str(ssh_host))
+        rpath = _validate_remote_path(remote_path) if remote_path else ""
+        return (host, rpath)
+    if workspace_dir is not None and is_ssh_workspace_uri(str(workspace_dir)):
+        host, uri_rpath = parse_ssh_workspace_uri(str(workspace_dir))
+        rpath = _validate_remote_path(remote_path) if remote_path else uri_rpath
+        return (host, rpath)
+    raise ValueError(
+        "antigravity_ssh requires a valid ssh_host or ssh://<host>/<path> workspace_dir."
+    )
+
+
 def build_adapter_command(
     adapter: ExternalCliAdapterId,
     prompt: str,
@@ -321,6 +710,9 @@ def build_adapter_command(
     interaction_mode: str = "execute",
     resume_session_id: str | None = None,
     attachments: Sequence[Any] | None = None,
+    ssh_host: str | None = None,
+    remote_path: str | None = None,
+    single_turn: bool = False,
 ) -> list[str]:
     """Build the logical argv list for an external headless CLI adapter."""
     if adapter not in EXTERNAL_CLI_ADAPTERS:
@@ -328,6 +720,52 @@ def build_adapter_command(
 
     effective_prompt = format_prompt_with_attachments(prompt, attachments)
     safe_resume = _sanitize_session_id(resume_session_id)
+
+    if adapter == "antigravity":
+        flags = build_antigravity_flags(permission_mode, interaction_mode, safe_resume)
+        if single_turn:
+            return ["agy", "-p", effective_prompt, "--output-format", "stream-json", *flags]
+        return ["agy", "--input-format", "stream-json", "--output-format", "stream-json", *flags]
+
+    if adapter == "antigravity_ssh":
+        host, rpath = _resolve_ssh_target(
+            workspace_dir=workspace_dir,
+            ssh_host=ssh_host,
+            remote_path=remote_path,
+        )
+        flags = build_antigravity_flags(permission_mode, interaction_mode, safe_resume)
+        if single_turn:
+            agy_tokens = ["agy", "-p", effective_prompt, "--output-format", "stream-json", *flags]
+        else:
+            agy_tokens = [
+                "agy",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                *flags,
+            ]
+        agy_cmd = " ".join(shlex.quote(tok) for tok in agy_tokens)
+        if rpath == "~":
+            cd_prefix = 'cd "$HOME" && '
+        elif rpath.startswith("~/"):
+            cd_prefix = f'cd "$HOME"/{shlex.quote(rpath[2:])} && '
+        elif rpath:
+            cd_prefix = f"cd {shlex.quote(rpath)} && "
+        else:
+            cd_prefix = ""
+        remote_cmd = f"{cd_prefix}{agy_cmd}"
+        return [
+            "ssh",
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=15",
+            "--",
+            host,
+            remote_cmd,
+        ]
 
     if adapter == "claude_code":
         cmd = [
@@ -483,7 +921,11 @@ def resolve_spawn_command(
     raw_prog = str(argv[0])
     rest = [str(a) for a in argv[1:]]
 
-    resolved = resolve_cli_executable(raw_prog, which=which, platform=plat)
+    resolved = (
+        raw_prog
+        if (os.path.isabs(raw_prog) and Path(raw_prog).is_file())
+        else resolve_cli_executable(raw_prog, which=which, platform=plat)
+    )
     if resolved is None:
         raise FileNotFoundError(f"CLI executable '{raw_prog}' was not found on PATH.")
 
@@ -667,12 +1109,16 @@ class CliStreamParser:
         self,
         adapter: ExternalCliAdapterId,
         callbacks: CliRunCallbacks | None = None,
+        *,
+        on_turn_result: Callable[[int, str], Awaitable[None] | None] | None = None,
     ) -> None:
         self.adapter: ExternalCliAdapterId = adapter
         self._cb = callbacks or CliRunCallbacks()
+        self._on_turn_result = on_turn_result
         self.session_id: str | None = None
         self.error: str | None = None
         self.tool_events_count: int = 0
+        self.turns_completed: int = 0
         self.usage = CliUsage()
 
         self._text_parts: list[str] = []
@@ -683,6 +1129,9 @@ class CliStreamParser:
         self._codex_cmd_out_by_item: dict[str, str] = {}
         self._opencode_text_by_part: dict[str, str] = {}
         self._gemini_streamed_deltas: bool = False
+        self._agy_turn_streamed: bool = False
+        self._agy_seen_steps: set[str] = set()
+        self._agy_prev_cum_usage = CliUsage()
         self._usage_emitted: bool = False
         self._pending_usage: CliUsage | None = None
 
@@ -772,7 +1221,9 @@ class CliStreamParser:
             await self._handle_plain_text_line(line)
             return
 
-        if self.adapter == "claude_code":
+        if self.adapter in ANTIGRAVITY_CLI_ADAPTERS:
+            await self._parse_antigravity(parsed)
+        elif self.adapter == "claude_code":
             await self._parse_claude(parsed)
         elif self.adapter == "codex":
             await self._parse_codex(parsed)
@@ -791,6 +1242,154 @@ class CliStreamParser:
         await self._emit_command_output("stdout", f"{line}\n")
         if self.adapter == "opencode":
             await self._emit_text_delta(f"{line}\n")
+
+    # ------------------------------------------------------------------ antigravity
+
+    async def _parse_antigravity(self, obj: dict[str, Any]) -> None:
+        ev_name = str(obj.get("event") or obj.get("type") or "").strip().lower()
+        top_sid = obj.get("conversation_id") or obj.get("session_id")
+        if top_sid:
+            await self._emit_session_id(top_sid)
+
+        if ev_name == "init":
+            init_obj = obj.get("init") if isinstance(obj.get("init"), dict) else {}
+            init_sid = init_obj.get("conversation_id") or init_obj.get("session_id")
+            if init_sid:
+                await self._emit_session_id(init_sid)
+            return
+
+        if ev_name == "step_update":
+            su = obj.get("step_update") if isinstance(obj.get("step_update"), dict) else obj
+            su_sid = su.get("conversation_id") or su.get("session_id")
+            if su_sid:
+                await self._emit_session_id(su_sid)
+
+            text_delta = su.get("text_delta")
+            if isinstance(text_delta, str) and text_delta:
+                self._agy_turn_streamed = True
+                await self._emit_text_delta(text_delta)
+
+            step_type = str(su.get("step_type") or "").strip().lower()
+            state = str(su.get("state") or "").strip().upper()
+            tool_info = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
+            tool_name_raw = tool_info.get("name") or su.get("tool_name") or ""
+            if step_type == "tool" or tool_info or tool_name_raw:
+                step_index = su.get("step_index")
+                if step_index is not None:
+                    call_id: str | None = f"step-{step_index}"
+                else:
+                    raw_cid = str(su.get("call_id") or tool_info.get("id") or "").strip()
+                    call_id = raw_cid or None
+                tool_name = str(tool_name_raw or "tool")
+                params = (
+                    tool_info.get("parameters")
+                    or tool_info.get("arguments")
+                    or tool_info.get("input")
+                    or su.get("parameters")
+                    or {}
+                )
+                err_obj = tool_info.get("error")
+                is_err = state == "ERROR" or bool(err_obj)
+                if err_obj:
+                    err_val = err_obj.get("message") if isinstance(err_obj, dict) else err_obj
+                    out_str = _stringify_content(err_val)
+                else:
+                    raw_out = (
+                        tool_info.get("output")
+                        if tool_info.get("output") is not None
+                        else su.get("output")
+                    )
+                    out_str = _stringify_content(raw_out)
+                seen = call_id is not None and call_id in self._agy_seen_steps
+                if call_id is not None:
+                    self._agy_seen_steps.add(call_id)
+                if is_err:
+                    phase: Literal["started", "updated", "completed", "error"] = "error"
+                elif state == "DONE":
+                    phase = "completed"
+                elif seen:
+                    phase = "updated"
+                else:
+                    phase = "started"
+                await self._emit_tool_event(
+                    CliToolEvent(
+                        phase=phase,
+                        tool_name=tool_name,
+                        call_id=call_id,
+                        title=tool_name,
+                        arguments=params if isinstance(params, dict) else {"value": params},
+                        output=out_str,
+                        is_error=is_err,
+                        raw_type="step_update.tool",
+                    )
+                )
+            return
+
+        if ev_name == "result":
+            res = obj.get("result") if isinstance(obj.get("result"), dict) else obj
+            res_sid = res.get("conversation_id") or res.get("session_id")
+            if res_sid:
+                await self._emit_session_id(res_sid)
+
+            status = str(res.get("status") or "").strip().upper()
+            err_raw = res.get("error")
+            has_err = (status not in ("SUCCESS", "")) or bool(err_raw)
+            if has_err:
+                err_text = (
+                    _stringify_content(err_raw)
+                    if err_raw
+                    else f"Antigravity CLI returned status {status}."
+                )
+                self.error = _sanitize_audit_string(err_text)
+            else:
+                resp_text = res.get("response")
+                if isinstance(resp_text, str) and resp_text and not self._agy_turn_streamed:
+                    await self._emit_text_delta(resp_text)
+
+            self._agy_turn_streamed = False
+
+            usage_raw = res.get("usage")
+            if isinstance(usage_raw, dict):
+                cum_in = _as_int(usage_raw.get("input_tokens"))
+                cum_out = _as_int(usage_raw.get("output_tokens"))
+                cum_cache = _as_int(usage_raw.get("cache_read_tokens"))
+                prev = self._agy_prev_cum_usage
+                delta_in = cum_in - prev.input_tokens if cum_in >= prev.input_tokens else cum_in
+                delta_out = (
+                    cum_out - prev.output_tokens if cum_out >= prev.output_tokens else cum_out
+                )
+                delta_cache = (
+                    cum_cache - prev.cache_read_tokens
+                    if cum_cache >= prev.cache_read_tokens
+                    else cum_cache
+                )
+                self._agy_prev_cum_usage = CliUsage(
+                    input_tokens=cum_in,
+                    output_tokens=cum_out,
+                    cache_read_tokens=cum_cache,
+                )
+                await self._emit_usage(
+                    CliUsage(
+                        input_tokens=delta_in,
+                        output_tokens=delta_out,
+                        cache_read_tokens=delta_cache,
+                    ),
+                    accumulate=True,
+                )
+
+            self.turns_completed += 1
+            await self._invoke(
+                self._on_turn_result,
+                self.turns_completed,
+                status or ("ERROR" if has_err else "SUCCESS"),
+            )
+            return
+
+        if ev_name == "error":
+            err_msg = _stringify_content(
+                obj.get("error") or obj.get("message") or "Antigravity CLI error"
+            )
+            self.error = _sanitize_audit_string(err_msg)
 
     # ------------------------------------------------------------------ claude_code
 
@@ -1269,6 +1868,96 @@ class CliStreamParser:
             self.error = _sanitize_audit_string(err_msg)
 
 
+def _format_adapter_error(
+    adapter: ExternalCliAdapterId,
+    raw_error: str | None,
+    *,
+    exit_code: int,
+    stderr_tail: str,
+    ssh_host: str | None = None,
+    had_parsed_result: bool = False,
+) -> str | None:
+    if adapter not in ANTIGRAVITY_CLI_ADAPTERS:
+        if raw_error:
+            return _sanitize_audit_string(raw_error)
+        if exit_code != 0:
+            return _sanitize_audit_string(
+                stderr_tail or f"{adapter} exited with non-zero code {exit_code}."
+            )
+        return None
+
+    if not raw_error and exit_code == 0:
+        return None
+
+    combined = f"{raw_error or ''}\n{stderr_tail or ''}".lower()
+    raw_detail = (raw_error or stderr_tail or f"{adapter} exited with code {exit_code}").strip()
+    detail = _sanitize_audit_string(raw_detail)[:500]
+    host = ssh_host or "unknown-host"
+
+    if adapter == "antigravity_ssh" and (
+        exit_code == 127 or "agy: command not found" in combined or "agy: not found" in combined
+    ):
+        return (
+            f"Antigravity CLI (`agy`) was not found on SSH host '{host}'. "
+            f"Install `agy` and run `agy login --no-browser` on '{host}'."
+        )
+
+    auth_markers = (
+        "authentication required",
+        "not logged in",
+        "unauthenticated",
+        "login required",
+        "invalid credentials",
+        "agy login",
+        "401",
+    )
+    if any(marker in combined for marker in auth_markers):
+        if adapter == "antigravity_ssh":
+            return (
+                f"Antigravity CLI on SSH host '{host}' is not authenticated. "
+                f"Run `agy login --no-browser` on '{host}' and retry. ({detail})"
+            )
+        return (
+            f"Antigravity CLI authentication failed. Run `agy login` once in a terminal "
+            f"and retry. ({detail})"
+        )
+
+    ssh_markers = (
+        "permission denied",
+        "host key verification failed",
+        "could not resolve hostname",
+        "connection refused",
+        "connection timed out",
+        "batchmode",
+    )
+    if adapter == "antigravity_ssh" and (
+        any(marker in combined for marker in ssh_markers)
+        or (exit_code == 255 and not had_parsed_result)
+    ):
+        return (
+            f"SSH connection to '{host}' failed. Verify your ssh-agent keys and "
+            f"~/.ssh/config entry (and run `agy login --no-browser` on '{host}' if needed). "
+            f"({detail})"
+        )
+
+    return detail
+
+
+def _close_proc_stdin(proc: asyncio.subprocess.Process) -> None:
+    stdin = getattr(proc, "stdin", None)
+    if stdin is None:
+        return
+    with contextlib.suppress(Exception, OSError, BrokenPipeError, ConnectionResetError):
+        can_eof = getattr(stdin, "can_write_eof", None)
+        write_eof = getattr(stdin, "write_eof", None)
+        if callable(write_eof) and (not callable(can_eof) or can_eof()):
+            write_eof()
+    with contextlib.suppress(Exception, OSError, BrokenPipeError, ConnectionResetError):
+        close = getattr(stdin, "close", None)
+        if callable(close):
+            close()
+
+
 async def run_cli_adapter(
     *,
     adapter: ExternalCliAdapterId,
@@ -1285,6 +1974,14 @@ async def run_cli_adapter(
     which: WhichFn | None = None,
     platform: str | None = None,
     terminate_grace_s: float = DEFAULT_TERMINATE_GRACE_S,
+    ssh_host: str | None = None,
+    remote_path: str | None = None,
+    follow_up_prompts: Sequence[str] | None = None,
+    next_turn_provider: Callable[
+        [],
+        Awaitable[tuple[str, Sequence[Any]] | None] | tuple[str, Sequence[Any]] | None,
+    ]
+    | None = None,
 ) -> CliRunResult:
     """Spawn a headless CLI adapter subprocess, stream normalized events, and reap cleanly."""
     if cancel_event is not None and cancel_event.is_set():
@@ -1297,6 +1994,15 @@ async def run_cli_adapter(
             cancelled=True,
         )
 
+    is_agy_streaming = adapter in ANTIGRAVITY_CLI_ADAPTERS
+    resolved_ssh_host: str | None = None
+    if adapter == "antigravity_ssh":
+        resolved_ssh_host, _ = _resolve_ssh_target(
+            workspace_dir=workspace_dir,
+            ssh_host=ssh_host,
+            remote_path=remote_path,
+        )
+
     argv = build_adapter_command(
         adapter,
         prompt,
@@ -1305,11 +2011,31 @@ async def run_cli_adapter(
         interaction_mode=interaction_mode,
         resume_session_id=resume_session_id,
         attachments=attachments,
+        ssh_host=ssh_host,
+        remote_path=remote_path,
     )
+    env_override = _get_adapter_env_override(adapter)
+    if env_override is not None:
+        resolved_override = _resolve_adapter_executable(
+            adapter, argv[0], which=which, platform=platform
+        )
+        if resolved_override is None:
+            err = _sanitize_audit_string(
+                f"adapter_unavailable: Configured executable '{env_override}' was not found."
+            )
+            return CliRunResult(
+                ok=False,
+                adapter=adapter,
+                exit_code=-1,
+                session_id=_sanitize_session_id(resume_session_id),
+                error=err,
+            )
+        argv = [resolved_override, *argv[1:]]
+
     try:
         program, args = resolve_spawn_command(argv, which=which, platform=platform)
     except FileNotFoundError as exc:
-        err = _sanitize_audit_string(str(exc))
+        err = _sanitize_audit_string(f"adapter_unavailable: {exc}")
         return CliRunResult(
             ok=False,
             adapter=adapter,
@@ -1319,20 +2045,32 @@ async def run_cli_adapter(
         )
 
     spawner = spawn_process if spawn_process is not None else create_subprocess_hidden
-    cwd_path = Path(workspace_dir).expanduser().resolve() if workspace_dir is not None else None
-    cwd_str = str(cwd_path) if (cwd_path is not None and cwd_path.is_dir()) else None
+    if adapter == "antigravity_ssh":
+        cwd_str: str | None = None
+    else:
+        cwd_path = Path(workspace_dir).expanduser().resolve() if workspace_dir is not None else None
+        cwd_str = str(cwd_path) if (cwd_path is not None and cwd_path.is_dir()) else None
 
     proc = await spawner(
         program,
         *args,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        stdin=asyncio.subprocess.DEVNULL,
+        stdin=asyncio.subprocess.PIPE if is_agy_streaming else asyncio.subprocess.DEVNULL,
         cwd=cwd_str,
         env=dict(env) if env is not None else None,
     )
 
-    parser = CliStreamParser(adapter, callbacks=callbacks)
+    turn_result_event = asyncio.Event()
+
+    def _handle_turn_result(_turn_idx: int, _status: str) -> None:
+        turn_result_event.set()
+
+    parser = CliStreamParser(
+        adapter,
+        callbacks=callbacks,
+        on_turn_result=_handle_turn_result if is_agy_streaming else None,
+    )
     if resume_session_id:
         parser.session_id = _sanitize_session_id(resume_session_id)
 
@@ -1365,6 +2103,86 @@ async def run_cli_adapter(
 
     stdout_task = asyncio.create_task(_read_stdout(), name=f"cli-stdout-{adapter}")
     stderr_task = asyncio.create_task(_read_stderr(), name=f"cli-stderr-{adapter}")
+    stdin_task: asyncio.Task[None] | None = None
+
+    if is_agy_streaming:
+        queued_prompts = [str(p) for p in (follow_up_prompts or ()) if p is not None]
+        first_prompt = format_prompt_with_attachments(prompt, attachments)
+
+        async def _stream_agy_turns() -> None:
+            stdin = getattr(proc, "stdin", None)
+            if stdin is None:
+                return
+            current_prompt = first_prompt
+            try:
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
+                    if proc.returncode is not None:
+                        break
+                    turn_result_event.clear()
+                    frame = (
+                        json.dumps(
+                            {"event": "user", "message": {"content": current_prompt}},
+                            ensure_ascii=False,
+                        )
+                        + "\n"
+                    )
+                    try:
+                        stdin.write(frame.encode("utf-8"))
+                        drain = getattr(stdin, "drain", None)
+                        if callable(drain):
+                            await drain()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        break
+
+                    # Wait strictly until this turn's `result` event arrives (or EOF/exit/cancel)
+                    # before inspecting follow-up prompts or writing the next turn frame.
+                    wait_result = asyncio.create_task(turn_result_event.wait())
+                    wait_exit = asyncio.create_task(proc.wait())
+                    waiters: set[asyncio.Task[Any]] = {wait_result, wait_exit, stdout_task}
+                    wait_cancel: asyncio.Task[Any] | None = None
+                    if cancel_event is not None:
+                        wait_cancel = asyncio.create_task(cancel_event.wait())
+                        waiters.add(wait_cancel)
+                    try:
+                        done, _ = await asyncio.wait(
+                            waiters,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    finally:
+                        for w in (wait_result, wait_exit, wait_cancel):
+                            if w is not None and not w.done():
+                                w.cancel()
+                                with contextlib.suppress(asyncio.CancelledError, Exception):
+                                    await w
+
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
+                    if not turn_result_event.is_set():
+                        break
+                    if parser.error:
+                        break
+                    if stdout_task.done() or proc.returncode is not None:
+                        break
+
+                    if queued_prompts:
+                        current_prompt = queued_prompts.pop(0)
+                    elif next_turn_provider is not None:
+                        nxt = next_turn_provider()
+                        if inspect.isawaitable(nxt):
+                            nxt = await nxt
+                        if nxt is None:
+                            break
+                        nxt_prompt, nxt_attachments = nxt
+                        current_prompt = format_prompt_with_attachments(nxt_prompt, nxt_attachments)
+                    else:
+                        break
+            finally:
+                _close_proc_stdin(proc)
+
+        stdin_task = asyncio.create_task(_stream_agy_turns(), name=f"cli-stdin-{adapter}")
+
     cancel_watch_task: asyncio.Task[bool] | None = None
     cancelled = False
 
@@ -1374,7 +2192,7 @@ async def run_cli_adapter(
                 cancel_event.wait(), name=f"cli-cancel-{adapter}"
             )
             wait_proc_task = asyncio.create_task(proc.wait(), name=f"cli-wait-{adapter}")
-            done, pending = await asyncio.wait(
+            done, _ = await asyncio.wait(
                 {wait_proc_task, cancel_watch_task},
                 return_when=asyncio.FIRST_COMPLETED,
             )
@@ -1383,6 +2201,7 @@ async def run_cli_adapter(
                 wait_proc_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await wait_proc_task
+                _close_proc_stdin(proc)
                 await terminate_process_tree(
                     proc,
                     grace_seconds=terminate_grace_s,
@@ -1398,25 +2217,35 @@ async def run_cli_adapter(
             await proc.wait()
 
         if cancelled:
-            for reader in (stdout_task, stderr_task):
-                if not reader.done():
+            for reader in (stdin_task, stdout_task, stderr_task):
+                if reader is not None and not reader.done():
                     reader.cancel()
-            await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
+            await asyncio.gather(
+                *(t for t in (stdin_task, stdout_task, stderr_task) if t is not None),
+                return_exceptions=True,
+            )
         else:
-            await asyncio.gather(stdout_task, stderr_task)
+            await asyncio.gather(
+                *(t for t in (stdin_task, stdout_task, stderr_task) if t is not None)
+            )
     except asyncio.CancelledError:
         cancelled = True
+        _close_proc_stdin(proc)
         await terminate_process_tree(
             proc,
             grace_seconds=terminate_grace_s,
             platform=platform,
             spawn_process=spawn_process,
         )
-        for task in (cancel_watch_task, stdout_task, stderr_task):
+        for task in (cancel_watch_task, stdin_task, stdout_task, stderr_task):
             if task is not None and not task.done():
                 task.cancel()
         await asyncio.gather(
-            *(t for t in (cancel_watch_task, stdout_task, stderr_task) if t is not None),
+            *(
+                t
+                for t in (cancel_watch_task, stdin_task, stdout_task, stderr_task)
+                if t is not None
+            ),
             return_exceptions=True,
         )
         raise
@@ -1425,12 +2254,13 @@ async def run_cli_adapter(
             cancel_watch_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await cancel_watch_task
-        for reader in (stdout_task, stderr_task):
-            if not reader.done():
+        for reader in (stdin_task, stdout_task, stderr_task):
+            if reader is not None and not reader.done():
                 reader.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await reader
         if proc.returncode is None:
+            _close_proc_stdin(proc)
             await terminate_process_tree(
                 proc,
                 grace_seconds=terminate_grace_s,
@@ -1458,9 +2288,14 @@ async def run_cli_adapter(
             stderr_tail=stderr_tail,
         )
 
-    err_msg = parser.error
-    if exit_code != 0 and not err_msg:
-        err_msg = stderr_tail or f"{adapter} exited with non-zero code {exit_code}."
+    err_msg = _format_adapter_error(
+        adapter,
+        parser.error,
+        exit_code=exit_code,
+        stderr_tail=stderr_tail,
+        ssh_host=resolved_ssh_host,
+        had_parsed_result=parser.turns_completed > 0,
+    )
 
     ok = exit_code == 0 and err_msg is None
     return CliRunResult(
@@ -1469,7 +2304,7 @@ async def run_cli_adapter(
         exit_code=exit_code,
         session_id=parser.session_id,
         final_text=parser.final_text,
-        error=_sanitize_audit_string(err_msg) if err_msg else None,
+        error=err_msg,
         cancelled=False,
         usage=parser.usage,
         tool_events_count=parser.tool_events_count,
@@ -1479,6 +2314,7 @@ async def run_cli_adapter(
 
 __all__ = [
     "ADAPTER_DESCRIPTORS",
+    "ANTIGRAVITY_CLI_ADAPTERS",
     "CliAdapterDescriptor",
     "CliAdapterId",
     "CliRunCallbacks",
@@ -1489,12 +2325,17 @@ __all__ = [
     "EXTERNAL_CLI_ADAPTERS",
     "ExternalCliAdapterId",
     "build_adapter_command",
+    "build_antigravity_flags",
     "discover_cli_adapters",
     "format_prompt_with_attachments",
+    "format_ssh_workspace_uri",
     "get_adapter_descriptor",
     "is_external_cli_adapter",
+    "is_ssh_workspace_uri",
     "iter_stream_lines",
     "map_codex_sandbox_mode",
+    "parse_ssh_config_hosts",
+    "parse_ssh_workspace_uri",
     "resolve_cli_executable",
     "resolve_spawn_command",
     "run_cli_adapter",

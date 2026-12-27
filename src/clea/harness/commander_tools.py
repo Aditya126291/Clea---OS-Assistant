@@ -24,11 +24,20 @@ if TYPE_CHECKING:
 
 _VALID_ADAPTERS: tuple[str, ...] = (
     "clea_local",
+    "antigravity",
+    "antigravity_ssh",
     "claude_code",
     "codex",
     "gemini_cli",
     "opencode",
 )
+_ADAPTER_ALIASES: dict[str, str] = {
+    "agy": "antigravity",
+    "antigravity-ssh": "antigravity_ssh",
+    "agy_ssh": "antigravity_ssh",
+    "claude": "claude_code",
+    "gemini": "gemini_cli",
+}
 _VALID_PERMISSION_MODES: tuple[str, ...] = (
     "supervised",
     "auto_workspace_edits",
@@ -242,6 +251,8 @@ def register_harness_commander_tools(
         title: str | None = None,
         adapter: str = "clea_local",
         workspace_path: str | None = None,
+        ssh_host: str | None = None,
+        remote_path: str | None = None,
         permission_mode: str = "supervised",
         model_route: str = "auto",
         interaction_mode: str = "execute",
@@ -260,7 +271,8 @@ def register_harness_commander_tools(
                 "error": "Goal must not be empty.",
             }
 
-        clean_adapter = (adapter or "clea_local").strip() or "clea_local"
+        raw_adapter = (adapter or "clea_local").strip().lower() or "clea_local"
+        clean_adapter = _ADAPTER_ALIASES.get(raw_adapter, raw_adapter)
         if clean_adapter not in _VALID_ADAPTERS:
             return {
                 "ok": False,
@@ -324,10 +336,18 @@ def register_harness_commander_tools(
                 ),
             }
 
+        clean_ssh_host = (
+            ssh_host.strip() if isinstance(ssh_host, str) and ssh_host.strip() else None
+        )
+        clean_remote_path = (
+            remote_path.strip() if isinstance(remote_path, str) and remote_path.strip() else None
+        )
         clean_workspace: str | None = None
         if isinstance(workspace_path, str) and workspace_path.strip():
             clean_workspace = workspace_path.strip()
-            if is_protected_path(clean_workspace):
+            if not clean_workspace.lower().startswith("ssh://") and is_protected_path(
+                clean_workspace
+            ):
                 return {
                     "ok": False,
                     "run_id": "",
@@ -361,10 +381,40 @@ def register_harness_commander_tools(
             else None
         )
 
+        # Pre-flight adapter availability check for external CLI adapters.
+        if clean_adapter != "clea_local":
+            list_adapters_fn = getattr(harness_engine, "list_adapters", None)
+            if callable(list_adapters_fn):
+                try:
+                    adapter_infos = list(list_adapters_fn() or [])
+                except Exception:
+                    adapter_infos = []
+                for info in adapter_infos:
+                    info_id = str(_extract_attr(info, "adapter", "") or "").strip()
+                    if info_id == clean_adapter and not bool(
+                        _extract_attr(info, "available", True)
+                    ):
+                        return {
+                            "ok": False,
+                            "run_id": "",
+                            "title": clean_title or "",
+                            "adapter": clean_adapter,
+                            "status": "adapter_unavailable",
+                            "error": "adapter_unavailable",
+                            "reason": "adapter_unavailable",
+                            "summary": "",
+                            "message": (
+                                f"Adapter '{clean_adapter}' is unavailable on this machine. "
+                                "Install/configure it or choose another healthy adapter."
+                            ),
+                        }
+
         params = HarnessRunCreateParams(
             goal=_sanitize_audit_string(clean_goal)[:4000],
             title=clean_title,
             workspace_path=clean_workspace,
+            ssh_host=clean_ssh_host,
+            remote_path=clean_remote_path,
             adapter=clean_adapter,  # type: ignore[arg-type]
             attachments=parsed_attachments,
             interaction_mode=clean_imode,  # type: ignore[arg-type]
@@ -616,8 +666,9 @@ def register_harness_commander_tools(
             "harness_spawn_agent",
             (
                 "Spawn a headless Harness CLI or local Clea agent tile for a coding or "
-                "workspace goal, optionally targeting a workspace directory, CLI adapter "
-                "('clea_local', 'claude_code', 'codex', 'gemini_cli', 'opencode'), and "
+                "workspace goal, optionally targeting a workspace directory (or SSH URI / "
+                "ssh_host + remote_path), CLI adapter ('clea_local', 'antigravity', "
+                "'antigravity_ssh', 'claude_code', 'codex', 'gemini_cli', 'opencode'), and "
                 "file attachments."
             ),
             {
@@ -636,13 +687,30 @@ def register_harness_commander_tools(
                         "enum": list(_VALID_ADAPTERS),
                         "default": "clea_local",
                         "description": (
-                            "CLI backend adapter: 'clea_local', 'claude_code', 'codex', "
-                            "'gemini_cli', or 'opencode'."
+                            "CLI backend adapter: 'clea_local', 'antigravity', "
+                            "'antigravity_ssh', 'claude_code', 'codex', 'gemini_cli', "
+                            "or 'opencode' (aliases: 'agy', 'agy_ssh', 'claude', 'gemini')."
                         ),
                     },
                     "workspace_path": {
                         "type": "string",
-                        "description": "Optional local repository/folder path for the agent.",
+                        "description": (
+                            "Optional local repository/folder path or ssh://<host>/<path> URI "
+                            "for the agent."
+                        ),
+                    },
+                    "ssh_host": {
+                        "type": "string",
+                        "description": (
+                            "Optional SSH host alias from ~/.ssh/config for remote "
+                            "'antigravity_ssh' runs."
+                        ),
+                    },
+                    "remote_path": {
+                        "type": "string",
+                        "description": (
+                            "Optional remote POSIX workspace path for 'antigravity_ssh' runs."
+                        ),
                     },
                     "permission_mode": {
                         "type": "string",
@@ -687,7 +755,8 @@ def register_harness_commander_tools(
             "harness_message_agent",
             (
                 "Send a follow-up prompt or mid-flight steering instruction (with optional "
-                "file attachments) to an existing Harness agent tile by run_id."
+                "file attachments) to an active, paused, or resumable Harness agent tile "
+                "by run_id."
             ),
             {
                 "type": "object",

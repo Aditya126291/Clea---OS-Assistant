@@ -101,6 +101,8 @@ export const HarnessSidebar = memo(function HarnessSidebar() {
     }
   };
 
+  const hasFolderPicker = Boolean(typeof window !== "undefined" && window.cleaDesktop?.pickFolder);
+
   const isConnected = connectionState === "connected";
 
   return (
@@ -164,16 +166,29 @@ export const HarnessSidebar = memo(function HarnessSidebar() {
           <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-subtle)]">
             Projects
           </span>
-          <button
-            type="button"
-            onClick={() => void handleAddProjectClick()}
-            aria-label="Add project"
-            title="Add project folder"
-            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[var(--text-muted)] transition-colors hover:bg-[var(--surface)] hover:text-[var(--text)] cursor-pointer"
-          >
-            <Plus className="h-3 w-3" aria-hidden="true" />
-            <span>Add Project</span>
-          </button>
+          <div className="flex items-center gap-0.5">
+            {hasFolderPicker && (
+              <button
+                type="button"
+                onClick={() => setAddingInline((prev) => !prev)}
+                aria-label="Add SSH project"
+                title="Add SSH project URI"
+                className="rounded px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-subtle)] transition-colors hover:bg-[var(--surface)] hover:text-[var(--text)] cursor-pointer"
+              >
+                SSH
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void handleAddProjectClick()}
+              aria-label="Add project"
+              title="Add project folder"
+              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[var(--text-muted)] transition-colors hover:bg-[var(--surface)] hover:text-[var(--text)] cursor-pointer"
+            >
+              <Plus className="h-3 w-3" aria-hidden="true" />
+              <span>Add Project</span>
+            </button>
+          </div>
         </div>
 
         {addingInline && (
@@ -189,8 +204,8 @@ export const HarnessSidebar = memo(function HarnessSidebar() {
                   setInlinePath("");
                 }
               }}
-              placeholder="Local folder path…"
-              aria-label="Project folder path"
+              placeholder="Local folder or ssh://host/path…"
+              aria-label="Project folder or SSH URI"
               className="h-7 w-full rounded border border-[var(--border-strong)] bg-[var(--bg)] px-2 font-mono text-[11px] text-[var(--text)] placeholder:text-[var(--text-subtle)] focus:outline-none"
             />
             <div className="flex items-center justify-end gap-1">

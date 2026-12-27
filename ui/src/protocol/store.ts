@@ -7,6 +7,7 @@ import type {
   CallState,
   ChatImageAttachment,
   ChatMessage,
+  ChatSource,
   CleaEvent,
   ConnectionState,
   ConversationSummary,
@@ -112,11 +113,11 @@ export interface CleaStoreState {
   postToActiveChat: (content: string, label?: string) => Promise<boolean>;
   clearError: () => void;
 
-  newSession: (options?: { preserveView?: boolean }) => Promise<void>;
+  newSession: (options?: { preserveView?: boolean; clearVoice?: boolean }) => Promise<void>;
   sendMessage: (
     text: string,
     image?: ChatImageAttachment,
-    options?: { preserveView?: boolean },
+    options?: { preserveView?: boolean; source?: ChatSource },
   ) => Promise<void>;
   respondApproval: (approvalId: string, decision: ApprovalDecision) => Promise<void>;
 
@@ -785,6 +786,7 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
       resumeLoading: false,
       resumeError: null,
       activeView: options?.preserveView ? state.activeView : "chat",
+      ...(options?.clearVoice ? { voiceTranscripts: [] } : {}),
       sending: false,
       lastError: null,
     }));
@@ -804,7 +806,7 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
   sendMessage: async (
     rawText: string,
     image?: ChatImageAttachment,
-    options?: { preserveView?: boolean },
+    options?: { preserveView?: boolean; source?: ChatSource },
   ) => {
     const text = rawText.trim();
     if ((!text && !image) || get().sending || !activeClient?.isConnected) return;
@@ -861,7 +863,12 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
 
     try {
       // chat.send may wait for tool calls and user approvals; give it a generous timeout (10m)
-      const res = await activeClient.request("chat.send", image ? { text, image } : { text }, {
+      const params = {
+        text,
+        ...(image ? { image } : {}),
+        ...(options?.source ? { source: options.source } : {}),
+      };
+      const res = await activeClient.request("chat.send", params, {
         id: requestId,
         sessionId,
         timeoutMs: 600_000,

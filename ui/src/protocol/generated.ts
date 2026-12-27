@@ -86,6 +86,8 @@ export type Request =
   | HarnessRunCreateRequest
   | HarnessRunSteerRequest
   | HarnessRunCancelRequest
+  | HarnessRunDeleteRequest
+  | HarnessRunsClearRequest
   | HarnessRunSetModeRequest
   | HarnessRunApproveRequest
   | HarnessCheckpointDiffRequest
@@ -112,6 +114,7 @@ export type MimeType = string;
 export type Name = string | null;
 export type Width = number | null;
 export type Height = number | null;
+export type Source = "chat" | "harness_commander";
 export type FrameType3 = "request";
 export type Id3 = string;
 export type SessionId3 = string | null;
@@ -730,7 +733,8 @@ export type Method77 = "harness.run_create";
 export type Goal1 = string;
 export type Title4 = string | null;
 export type WorkspacePath = string | null;
-export type Adapter = "clea_local" | "claude_code" | "codex" | "gemini_cli" | "opencode";
+export type Adapter =
+  "clea_local" | "antigravity" | "antigravity_ssh" | "claude_code" | "codex" | "gemini_cli" | "opencode";
 export type Name2 = string;
 export type Path = string | null;
 export type MimeType1 = string;
@@ -741,8 +745,10 @@ export type InteractionMode = "plan" | "execute";
 export type PermissionMode = "supervised" | "auto_workspace_edits" | "auto_safe" | "full_access";
 export type ModelRoute = "auto" | "local_only" | "cloud";
 export type SourceChatSessionId = string | null;
-export type MaxSteps1 = number;
+export type MaxSteps1 = number | null;
 export type RunId2 = string | null;
+export type SshHost = string | null;
+export type RemotePath = string | null;
 export type FrameType78 = "request";
 export type Id79 = string;
 export type SessionId88 = string | null;
@@ -759,57 +765,67 @@ export type Reason3 = string;
 export type FrameType80 = "request";
 export type Id81 = string;
 export type SessionId90 = string | null;
-export type Method80 = "harness.run_set_mode";
+export type Method80 = "harness.run_delete";
 export type RunId5 = string;
-export type InteractionMode1 = ("plan" | "execute") | null;
-export type PermissionMode1 = ("supervised" | "auto_workspace_edits" | "auto_safe" | "full_access") | null;
-export type ModelRoute1 = ("auto" | "local_only" | "cloud") | null;
 export type FrameType81 = "request";
 export type Id82 = string;
 export type SessionId91 = string | null;
-export type Method81 = "harness.run_approve";
-export type RunId6 = string;
-export type ApprovalId1 = string;
-export type Decision1 = "allow" | "deny";
-export type Scope = "once" | "session_workspace";
+export type Method81 = "harness.runs_clear";
+export type IncludeActive = boolean;
 export type FrameType82 = "request";
 export type Id83 = string;
 export type SessionId92 = string | null;
-export type Method82 = "harness.checkpoint_diff";
-export type RunId7 = string;
-export type CheckpointId = string | null;
-export type MaxLines = number;
+export type Method82 = "harness.run_set_mode";
+export type RunId6 = string;
+export type InteractionMode1 = ("plan" | "execute") | null;
+export type PermissionMode1 = ("supervised" | "auto_workspace_edits" | "auto_safe" | "full_access") | null;
+export type ModelRoute1 = ("auto" | "local_only" | "cloud") | null;
 export type FrameType83 = "request";
 export type Id84 = string;
 export type SessionId93 = string | null;
-export type Method83 = "harness.checkpoint_rollback";
-export type RunId8 = string;
-export type CheckpointId1 = string;
-export type Confirm = boolean;
-export type ExpectedCurrentRef = string | null;
+export type Method83 = "harness.run_approve";
+export type RunId7 = string;
+export type ApprovalId1 = string;
+export type Decision1 = "allow" | "deny";
+export type Scope = "once" | "session_workspace";
 export type FrameType84 = "request";
 export type Id85 = string;
 export type SessionId94 = string | null;
-export type Method84 = "harness.projects_list";
+export type Method84 = "harness.checkpoint_diff";
+export type RunId8 = string;
+export type CheckpointId = string | null;
+export type MaxLines = number;
 export type FrameType85 = "request";
 export type Id86 = string;
 export type SessionId95 = string | null;
-export type Method85 = "harness.project_add";
-export type Path1 = string;
-export type Name3 = string | null;
+export type Method85 = "harness.checkpoint_rollback";
+export type RunId9 = string;
+export type CheckpointId1 = string;
+export type Confirm = boolean;
+export type ExpectedCurrentRef = string | null;
 export type FrameType86 = "request";
 export type Id87 = string;
 export type SessionId96 = string | null;
-export type Method86 = "harness.project_remove";
-export type ProjectId = string;
+export type Method86 = "harness.projects_list";
 export type FrameType87 = "request";
 export type Id88 = string;
 export type SessionId97 = string | null;
-export type Method87 = "harness.adapters_list";
-export type FrameType88 = "response";
+export type Method87 = "harness.project_add";
+export type Path1 = string;
+export type Name3 = string | null;
+export type FrameType88 = "request";
 export type Id89 = string;
-export type Ok = boolean;
 export type SessionId98 = string | null;
+export type Method88 = "harness.project_remove";
+export type ProjectId = string;
+export type FrameType89 = "request";
+export type Id90 = string;
+export type SessionId99 = string | null;
+export type Method89 = "harness.adapters_list";
+export type FrameType90 = "response";
+export type Id91 = string;
+export type Ok = boolean;
+export type SessionId100 = string | null;
 export type Error = string | null;
 export type Event =
   | AssistantTokenEvent
@@ -834,27 +850,28 @@ export type Event =
   | ReminderFiredEvent
   | TaskProgressEvent
   | HarnessRunUpdatedEvent
+  | HarnessRunDeletedEvent
   | HarnessItemDeltaEvent
   | HarnessItemUpdatedEvent
   | HarnessCommandOutputEvent
   | HarnessApprovalRequestedEvent
   | HarnessApprovalResolvedEvent
   | HarnessCheckpointCapturedEvent;
-export type FrameType89 = "event";
+export type FrameType91 = "event";
 export type RequestId = string | null;
-export type SessionId99 = string | null;
+export type SessionId101 = string | null;
 export type Event1 = "assistant_token";
 export type Text4 = string;
-export type FrameType90 = "event";
+export type FrameType92 = "event";
 export type RequestId1 = string | null;
-export type SessionId100 = string | null;
+export type SessionId102 = string | null;
 export type Event2 = "tool_call_started";
 export type CallId3 = string;
 export type Name4 = string;
 export type RiskLevel = "read_only" | "reversible" | "destructive";
-export type FrameType91 = "event";
+export type FrameType93 = "event";
 export type RequestId2 = string | null;
-export type SessionId101 = string | null;
+export type SessionId103 = string | null;
 export type Event3 = "tool_call_finished";
 export type CallId4 = string;
 export type Name5 = string;
@@ -864,25 +881,25 @@ export type Output = string;
  * Execution time, excluding time spent awaiting approval
  */
 export type DurationMs = number;
-export type FrameType92 = "event";
+export type FrameType94 = "event";
 export type RequestId3 = string | null;
-export type SessionId102 = string | null;
+export type SessionId104 = string | null;
 export type Event4 = "approval_requested";
 export type ApprovalId2 = string;
 export type CallId5 = string | null;
 export type Tool = string;
 export type RiskLevel1 = "read_only" | "reversible" | "destructive";
 export type TimeoutSeconds = number;
-export type FrameType93 = "event";
+export type FrameType95 = "event";
 export type RequestId4 = string | null;
-export type SessionId103 = string | null;
+export type SessionId105 = string | null;
 export type Event5 = "approval_resolved";
 export type ApprovalId3 = string;
 export type Decision2 = "allow" | "deny";
 export type Reason4 = "user" | "timeout";
-export type FrameType94 = "event";
+export type FrameType96 = "event";
 export type RequestId5 = string | null;
-export type SessionId104 = string | null;
+export type SessionId106 = string | null;
 export type Event6 = "task_status";
 export type TaskId4 = string;
 export type Title5 = string;
@@ -892,46 +909,46 @@ export type Kind = "chat_turn" | "background_task" | "scheduled" | "agent_run";
 export type FinishedAt = string | null;
 export type NextRunAt = string | null;
 export type Detail = string | null;
-export type FrameType95 = "event";
+export type FrameType97 = "event";
 export type RequestId6 = string | null;
-export type SessionId105 = string | null;
+export type SessionId107 = string | null;
 export type Event7 = "voice_state";
 export type State = "idle" | "listening" | "thinking" | "speaking" | "reconnecting" | "error";
 export type Error1 = string | null;
-export type FrameType96 = "event";
+export type FrameType98 = "event";
 export type RequestId7 = string | null;
-export type SessionId106 = string | null;
+export type SessionId108 = string | null;
 export type Event8 = "call_started";
 export type CallId6 = string;
 export type CallState = "idle" | "connecting" | "active" | "ending";
 export type StartedAt1 = string | null;
-export type FrameType97 = "event";
+export type FrameType99 = "event";
 export type RequestId8 = string | null;
-export type SessionId107 = string | null;
+export type SessionId109 = string | null;
 export type Event9 = "call_ended";
 export type CallId7 = string;
 export type CallState1 = "idle" | "connecting" | "active" | "ending";
 export type Reason5 = string | null;
 export type DurationSeconds = number | null;
-export type FrameType98 = "event";
+export type FrameType100 = "event";
 export type RequestId9 = string | null;
-export type SessionId108 = string | null;
+export type SessionId110 = string | null;
 export type Event10 = "transcript";
 export type Role = "user" | "assistant";
 export type Text5 = string;
 export type Final = boolean;
 export type CallId8 = string | null;
 export type Timestamp = string | null;
-export type FrameType99 = "event";
+export type FrameType101 = "event";
 export type RequestId10 = string | null;
-export type SessionId109 = string | null;
+export type SessionId111 = string | null;
 export type Event11 = "screen_capture_state";
 export type Active = boolean;
 export type Target2 = ("active_window" | "full_screen") | null;
 export type CallId9 = string | null;
-export type FrameType100 = "event";
+export type FrameType102 = "event";
 export type RequestId11 = string | null;
-export type SessionId110 = string | null;
+export type SessionId112 = string | null;
 export type Event12 = "usage";
 export type CallId10 = string | null;
 export type InputTokens = number;
@@ -939,17 +956,17 @@ export type OutputTokens = number;
 export type TotalTokens = number;
 export type CachedTokens = number | null;
 export type ThoughtTokens = number | null;
-export type FrameType101 = "event";
+export type FrameType103 = "event";
 export type RequestId12 = string | null;
-export type SessionId111 = string | null;
+export type SessionId113 = string | null;
 export type Event13 = "error";
 export type Message = string;
 export type Code = string | null;
-export type FrameType102 = "event";
+export type FrameType104 = "event";
 export type RequestId13 = string | null;
-export type SessionId112 = string | null;
+export type SessionId114 = string | null;
 export type Event14 = "conversation_updated";
-export type SessionId113 = string;
+export type SessionId115 = string;
 export type Title6 = string | null;
 export type Pinned1 = boolean | null;
 export type UpdatedAt = string | null;
@@ -962,33 +979,33 @@ export type ToolCalls =
   | null;
 export type Turns = number | null;
 export type RequestId14 = string | null;
-export type FrameType103 = "event";
+export type FrameType105 = "event";
 export type RequestId15 = string | null;
-export type SessionId114 = string | null;
+export type SessionId116 = string | null;
 export type Event15 = "conversation_deleted";
 export type SessionIds = string[];
 export type All = boolean;
-export type FrameType104 = "event";
+export type FrameType106 = "event";
 export type RequestId16 = string | null;
-export type SessionId115 = string | null;
+export type SessionId117 = string | null;
 export type Event16 = "ui.navigate";
 export type View1 = "chat" | "harness" | "voice" | "activity" | "memory" | "settings";
 export type ConversationId5 = string | null;
 export type OpenCommandPalette1 = boolean;
-export type FrameType105 = "event";
+export type FrameType107 = "event";
 export type RequestId17 = string | null;
-export type SessionId116 = string | null;
+export type SessionId118 = string | null;
 export type Event17 = "conversation_created";
-export type SessionId117 = string;
+export type SessionId119 = string;
 export type Title7 = string;
 export type StartedAt2 = string;
 export type UpdatedAt1 = string;
 export type Turns1 = number;
 export type InitialMessage = string | null;
 export type OpenInUi1 = boolean;
-export type FrameType106 = "event";
+export type FrameType108 = "event";
 export type RequestId18 = string | null;
-export type SessionId118 = string | null;
+export type SessionId120 = string | null;
 export type Event18 = "memory.updated";
 export type Action8 = "added" | "deleted" | "updated";
 export type FactId1 = string | null;
@@ -996,26 +1013,26 @@ export type Section = string | null;
 export type Text6 = string | null;
 export type RemovedCount = number;
 export type RemovedIds = string[];
-export type FrameType107 = "event";
+export type FrameType109 = "event";
 export type RequestId19 = string | null;
-export type SessionId119 = string | null;
+export type SessionId121 = string | null;
 export type Event19 = "timer.fired";
 export type TimerId = string;
 export type Label2 = string;
 export type DurationSeconds1 = number;
 export type FiresAt = string;
 export type FiredAt = string;
-export type FrameType108 = "event";
+export type FrameType110 = "event";
 export type RequestId20 = string | null;
-export type SessionId120 = string | null;
+export type SessionId122 = string | null;
 export type Event20 = "reminder.fired";
 export type ReminderId = string;
 export type Message1 = string;
 export type DueAt = string;
 export type FiredAt1 = string;
-export type FrameType109 = "event";
+export type FrameType111 = "event";
 export type RequestId21 = string | null;
-export type SessionId121 = string | null;
+export type SessionId123 = string | null;
 export type Event21 = "task.progress";
 export type TaskId5 = string;
 export type Status2 = "queued" | "running" | "succeeded" | "failed" | "cancelled";
@@ -1025,15 +1042,16 @@ export type Tier = string | null;
 export type Tool1 = string | null;
 export type Summary = string;
 export type GoalVerified = boolean | null;
-export type FrameType110 = "event";
+export type FrameType112 = "event";
 export type RequestId22 = string | null;
-export type SessionId122 = string | null;
+export type SessionId124 = string | null;
 export type Event22 = "harness.run_updated";
-export type RunId9 = string;
+export type RunId10 = string;
 export type Seq = number;
 export type Status3 =
-  "queued" | "running" | "awaiting_approval" | "awaiting_plan" | "succeeded" | "failed" | "cancelled";
-export type Adapter1 = ("clea_local" | "claude_code" | "codex" | "gemini_cli" | "opencode") | null;
+  "queued" | "running" | "awaiting_approval" | "awaiting_plan" | "paused" | "succeeded" | "failed" | "cancelled";
+export type Adapter1 =
+  ("clea_local" | "antigravity" | "antigravity_ssh" | "claude_code" | "codex" | "gemini_cli" | "opencode") | null;
 export type CliSessionId = string | null;
 export type InteractionMode2 = "plan" | "execute";
 export type PermissionMode2 = "supervised" | "auto_workspace_edits" | "auto_safe" | "full_access";
@@ -1059,20 +1077,25 @@ export type VerificationScope =
 export type Summary1 = string;
 export type Error2 = string | null;
 export type UpdatedAt2 = string;
-export type FrameType111 = "event";
+export type FrameType113 = "event";
 export type RequestId23 = string | null;
-export type SessionId123 = string | null;
-export type Event23 = "harness.item_delta";
-export type RunId10 = string;
+export type SessionId125 = string | null;
+export type Event23 = "harness.run_deleted";
+export type RunId11 = string;
+export type FrameType114 = "event";
+export type RequestId24 = string | null;
+export type SessionId126 = string | null;
+export type Event24 = "harness.item_delta";
+export type RunId12 = string;
 export type Seq1 = number;
 export type ItemId = string;
 export type Field = string;
 export type Delta2 = string;
-export type FrameType112 = "event";
-export type RequestId24 = string | null;
-export type SessionId124 = string | null;
-export type Event24 = "harness.item_updated";
-export type RunId11 = string;
+export type FrameType115 = "event";
+export type RequestId25 = string | null;
+export type SessionId127 = string | null;
+export type Event25 = "harness.item_updated";
+export type RunId13 = string;
 export type Seq2 = number;
 export type ItemId1 = string;
 export type Kind1 =
@@ -1120,20 +1143,20 @@ export type Decision3 = ("allow" | "deny") | null;
 export type Scope1 = ("once" | "session_workspace") | null;
 export type CreatedAt = string;
 export type UpdatedAt3 = string;
-export type FrameType113 = "event";
-export type RequestId25 = string | null;
-export type SessionId125 = string | null;
-export type Event25 = "harness.command_output";
-export type RunId12 = string;
+export type FrameType116 = "event";
+export type RequestId26 = string | null;
+export type SessionId128 = string | null;
+export type Event26 = "harness.command_output";
+export type RunId14 = string;
 export type ItemId2 = string;
 export type Stream = "stdout" | "stderr";
 export type Chunk = string;
 export type Truncated = boolean;
-export type FrameType114 = "event";
-export type RequestId26 = string | null;
-export type SessionId126 = string | null;
-export type Event26 = "harness.approval_requested";
-export type RunId13 = string;
+export type FrameType117 = "event";
+export type RequestId27 = string | null;
+export type SessionId129 = string | null;
+export type Event27 = "harness.approval_requested";
+export type RunId15 = string;
 export type Seq4 = number;
 export type ApprovalId5 = string;
 export type ItemId3 = string | null;
@@ -1141,25 +1164,25 @@ export type Tool3 = string;
 export type RiskLevel3 = "read_only" | "reversible" | "destructive";
 export type TimeoutSeconds1 = number;
 export type Reason6 = string;
-export type FrameType115 = "event";
-export type RequestId27 = string | null;
-export type SessionId127 = string | null;
-export type Event27 = "harness.approval_resolved";
-export type RunId14 = string;
+export type FrameType118 = "event";
+export type RequestId28 = string | null;
+export type SessionId130 = string | null;
+export type Event28 = "harness.approval_resolved";
+export type RunId16 = string;
 export type Seq5 = number;
 export type ApprovalId6 = string;
 export type ItemId4 = string | null;
 export type Decision4 = "allow" | "deny";
 export type Scope2 = "once" | "session_workspace";
 export type Reason7 = "user" | "timeout";
-export type FrameType116 = "event";
-export type RequestId28 = string | null;
-export type SessionId128 = string | null;
-export type Event28 = "harness.checkpoint_captured";
-export type RunId15 = string;
+export type FrameType119 = "event";
+export type RequestId29 = string | null;
+export type SessionId131 = string | null;
+export type Event29 = "harness.checkpoint_captured";
+export type RunId17 = string;
 export type Seq6 = number;
 export type CheckpointId2 = string;
-export type RunId16 = string;
+export type RunId18 = string;
 export type TurnIndex = number;
 export type FromRef = string;
 export type ToRef = string;
@@ -1167,7 +1190,7 @@ export type DiffStat = string;
 export type ChangedFiles = string[];
 export type CreatedAt1 = string;
 export type Status5 = "ok";
-export type SessionId129 = string;
+export type SessionId132 = string;
 export type Text8 = string;
 export type ToolCalls1 =
   | {
@@ -1187,30 +1210,30 @@ export type FailedConsolidation = string | null;
 export type Date2 = string;
 export type Content2 = string;
 export type Date3 = string;
-export type SessionId130 = string;
+export type SessionId133 = string;
 export type Time = string;
 export type Summary2 = string;
 export type Trivial = boolean;
 export type Episodes = EpisodeItem[];
 export type Name6 = string;
-export type Id90 = string;
+export type Id92 = string;
 export type Date4 = string;
-export type Source = string;
+export type Source1 = string;
 export type Text9 = string;
 export type Entries = MemoryFactItem[];
 export type Sections = MemorySectionItem[];
 export type LastConsolidated1 = string | null;
 export type FailedConsolidation1 = string | null;
-export type Id91 = string;
+export type Id93 = string;
 export type Date5 = string;
-export type Source1 = string;
+export type Source2 = string;
 export type Text10 = string;
 export type ArchivedAt = string | null;
 export type Reason8 = string | null;
 export type Entries1 = MemoryArchiveItem[];
 export type Raw = string;
 export type LastConsolidatedAt = string | null;
-export type SessionId131 = string;
+export type SessionId134 = string;
 export type Status6 = string;
 export type RetryCount = number;
 export type Error3 = string | null;
@@ -1219,19 +1242,19 @@ export type NextRetryAt = string | null;
 export type Pending = ConsolidationSessionStatus[];
 export type Failed = ConsolidationSessionStatus[];
 export type CompletedCount = number;
-export type SessionId132 = string;
+export type SessionId135 = string;
 export type Ok1 = boolean;
 export type Status7 = string;
 export type Error4 = string | null;
 export type Ok2 = boolean;
 export type RemovedCount1 = number;
 export type RemovedIds1 = string[];
-export type SessionId133 = string;
+export type SessionId136 = string;
 export type StartedAt3 = string;
 export type Title9 = string;
 export type MessageCount = number;
 export type Transcripts = TranscriptSummaryItem[];
-export type SessionId134 = string;
+export type SessionId137 = string;
 export type StartedAt4 = string;
 export type Title10 = string;
 export type Role1 = string;
@@ -1243,7 +1266,7 @@ export type ToolCalls2 = {
 export type Messages = TranscriptMessageItem[];
 export type Status8 = "ok";
 export type Date6 = string;
-export type SessionId135 = string;
+export type SessionId138 = string;
 export type ConversationId6 = string;
 export type Title11 = string;
 export type Turns2 = number;
@@ -1254,12 +1277,12 @@ export type UpdatedAt4 = string;
 export type EpisodeSummary = string;
 export type Conversations = ConversationSummary[];
 export type Date7 = string;
-export type SessionId136 = string;
+export type SessionId139 = string;
 export type Time1 = string;
 export type User = string;
 export type Assistant = string;
 export type Turns3 = ConversationTurn[];
-export type SessionId137 = string;
+export type SessionId140 = string;
 export type Title12 = string;
 export type Pinned3 = boolean;
 export type Role2 = "user" | "assistant";
@@ -1269,15 +1292,15 @@ export type ToolCalls3 = {
   [k: string]: unknown | undefined;
 }[];
 export type Messages1 = ConversationResumeMessage[];
-export type SessionId138 = string;
+export type SessionId141 = string;
 export type Title13 = string;
-export type SessionId139 = string;
+export type SessionId142 = string;
 export type Pinned4 = boolean;
-export type SessionId140 = string;
+export type SessionId143 = string;
 export type Title14 = string;
 export type Filename1 = string;
 export type Content3 = string;
-export type SessionId141 = string;
+export type SessionId144 = string;
 export type Deleted = boolean;
 export type UndoWindowSeconds = number;
 export type DeletedCount = number;
@@ -1311,14 +1334,14 @@ export type ScreenCaptureTarget = ("active_window" | "full_screen") | null;
 export type TaskId6 = string;
 export type Status9 = "queued" | "running" | "succeeded" | "failed" | "cancelled";
 export type Output1 = string;
-export type SessionId142 = string;
+export type SessionId145 = string;
 export type Role3 = "user" | "assistant";
 export type Text13 = string;
 export type Timestamp3 = string;
 export type CallId14 = string | null;
 export type Messages2 = VoiceHistoryMessageItem[];
 export type ConversationId7 = string;
-export type SessionId143 = string;
+export type SessionId146 = string;
 export type Title15 = string;
 export type UpdatedAt5 = string;
 export type TurnCount1 = number;
@@ -1328,7 +1351,7 @@ export type Date8 = string;
 export type LastTime1 = string;
 export type Pinned5 = boolean;
 export type Conversations1 = VoiceConversationListItem[];
-export type SessionId144 = string;
+export type SessionId147 = string;
 export type ConversationId8 = string;
 export type Title16 = string;
 export type UpdatedAt6 = string;
@@ -1344,12 +1367,12 @@ export type LexicalScore = number;
 export type Role5 = string;
 export type Timestamp5 = string;
 export type Snippet1 = string;
-export type Source2 = string;
+export type Source3 = string;
 export type CallId15 = string | null;
 export type Results = ConversationSearchHit[];
 export type Found = boolean;
 export type ConversationId9 = string;
-export type SessionId145 = string;
+export type SessionId148 = string;
 export type Title17 = string;
 export type UpdatedAt7 = string;
 export type EpisodeSummary3 = string;
@@ -1364,8 +1387,8 @@ export type Kind2 = "fact" | "episode";
 export type ItemId5 = string;
 export type Section1 = string;
 export type Date9 = string;
-export type Source3 = string;
-export type SessionId146 = string;
+export type Source4 = string;
+export type SessionId149 = string;
 export type ConversationId10 = string;
 export type Text14 = string;
 export type Score1 = number;
@@ -1373,7 +1396,7 @@ export type SemanticScore1 = number | null;
 export type LexicalScore1 = number;
 export type Results1 = MemorySearchHit[];
 export type Ok3 = boolean;
-export type SessionId147 = string | null;
+export type SessionId150 = string | null;
 export type Title18 = string | null;
 export type Message3 = string;
 export type Ok4 = boolean;
@@ -1381,20 +1404,20 @@ export type View2 = "chat" | "harness" | "voice" | "activity" | "memory" | "sett
 export type ActiveConversationId1 = string | null;
 export type OpenCommandPalette2 = boolean;
 export type Ok5 = boolean;
-export type SessionId148 = string;
+export type SessionId151 = string;
 export type Title19 = string;
 export type Message4 = string;
 export type OpenInUi2 = boolean;
 export type Ok6 = boolean;
-export type SessionId149 = string;
+export type SessionId152 = string;
 export type Title20 = string;
-export type RequestId29 = string;
+export type RequestId30 = string;
 export type Status10 = string;
 export type Ok7 = boolean;
-export type SessionId150 = string;
+export type SessionId153 = string;
 export type Title21 = string;
 export type Ok8 = boolean;
-export type SessionId151 = string;
+export type SessionId154 = string;
 export type Deleted1 = boolean;
 export type RequiresConfirmation = boolean;
 export type EpisodesRemoved = number;
@@ -1404,7 +1427,7 @@ export type Section2 = string;
 export type Ok10 = boolean;
 export type RemovedCount2 = number;
 export type RemovedIds2 = string[];
-export type SessionId152 = string;
+export type SessionId155 = string;
 export type Surface1 = "chat" | "voice";
 export type Timestamp7 = string;
 export type Title22 = string;
@@ -1415,7 +1438,7 @@ export type Score2 = number;
 export type Results2 = EpisodicSessionHit[];
 export type Ok11 = boolean;
 export type Operation = "add" | "update" | "delete" | "noop";
-export type Id92 = string;
+export type Id94 = string;
 export type Category3 = "preference" | "environment" | "project" | "workflow" | "identity" | "constraint";
 export type FactKey1 = string;
 export type FactText1 = string;
@@ -1506,7 +1529,7 @@ export type HasImageFiles = boolean;
 export type HistoryEnabled = boolean;
 export type TotalItems = number;
 export type Index1 = number;
-export type Id93 = string;
+export type Id95 = string;
 export type Timestamp8 = string;
 export type Kind4 = string;
 export type Text16 = string | null;
@@ -1629,7 +1652,7 @@ export type Filename3 = string | null;
 export type Error8 = string | null;
 export type Ok23 = boolean;
 export type Status22 = "ok" | "minimized" | "not_found" | "empty" | "error" | "non_interactive_desktop";
-export type Source4 = string | null;
+export type Source5 = string | null;
 export type Hwnd3 = number | null;
 export type CaptureId1 = string | null;
 export type CaptureBounds1 = number[] | null;
@@ -1654,7 +1677,7 @@ export type ImageBase64 = string | null;
 export type ImageMimeType = string | null;
 export type Ok24 = boolean;
 export type Status23 = string | null;
-export type Source5 = string | null;
+export type Source6 = string | null;
 export type Transport1 = ("mv3_extension" | "cdp") | null;
 export type CdpAvailable = boolean | null;
 export type AccessibilityCoverage = ("chrome_only" | "sparse" | "rich") | null;
@@ -1677,7 +1700,7 @@ export type Name9 = string;
 export type ControlType2 = string;
 export type X3 = number;
 export type Y3 = number;
-export type Method88 = string;
+export type Method90 = string;
 export type CdpAvailable1 = boolean | null;
 export type Hint1 = string | null;
 export type Message14 = string | null;
@@ -1701,10 +1724,10 @@ export type Reason11 = string | null;
 export type Error10 = string | null;
 export type Ok26 = boolean;
 export type Status25 = string;
-export type Source6 = string | null;
+export type Source7 = string | null;
 export type Transport2 = ("mv3_extension" | "cdp") | null;
 export type Action12 = string;
-export type Method89 = string | null;
+export type Method91 = string | null;
 export type Direction = string | null;
 export type X4 = number | null;
 export type Y4 = number | null;
@@ -1756,7 +1779,7 @@ export type Reason12 = string | null;
 export type Error11 = string | null;
 export type Ok27 = boolean;
 export type Status26 = string | null;
-export type Source7 = string | null;
+export type Source8 = string | null;
 export type Transport3 = ("mv3_extension" | "cdp") | null;
 export type SnapshotId = string;
 export type Hwnd4 = number | null;
@@ -1794,14 +1817,14 @@ export type Focused = boolean;
 export type Elements1 = UiSnapshotElement[];
 export type Ok28 = boolean;
 export type Status27 = string;
-export type Source8 = string | null;
+export type Source9 = string | null;
 export type Transport4 = ("mv3_extension" | "cdp") | null;
 export type SnapshotId1 = string;
 export type Action13 = string;
 export type Ref5 = string;
 export type Role8 = string;
 export type Name11 = string;
-export type Method90 = string;
+export type Method92 = string;
 export type X6 = number | null;
 export type Y6 = number | null;
 export type CharCount4 = number | null;
@@ -1922,7 +1945,7 @@ export type ExpectedBounds1 = number[] | null;
 export type ActualBounds1 = number[] | null;
 export type SomUsed = boolean | null;
 export type SomLegend = string | null;
-export type Method91 = string | null;
+export type Method93 = string | null;
 export type SnapshotId2 = string | null;
 export type Role10 = string | null;
 export type Name13 = string | null;
@@ -2013,11 +2036,12 @@ export type Servers = McpServerItem[];
 export type TotalTools = number;
 export type Ok37 = boolean;
 export type GlobalSeq = number;
-export type RunId17 = string;
+export type RunId19 = string;
 export type Title27 = string;
 export type Status33 =
-  "queued" | "running" | "awaiting_approval" | "awaiting_plan" | "succeeded" | "failed" | "cancelled";
-export type Adapter2 = "clea_local" | "claude_code" | "codex" | "gemini_cli" | "opencode";
+  "queued" | "running" | "awaiting_approval" | "awaiting_plan" | "paused" | "succeeded" | "failed" | "cancelled";
+export type Adapter2 =
+  "clea_local" | "antigravity" | "antigravity_ssh" | "claude_code" | "codex" | "gemini_cli" | "opencode";
 export type CliSessionId1 = string | null;
 export type Attachments2 = HarnessAttachment[];
 export type InteractionMode3 = "plan" | "execute";
@@ -2056,12 +2080,18 @@ export type Path4 = string;
 export type LastOpenedAt = string;
 export type CreatedAt4 = string;
 export type Projects = HarnessProject[];
-export type Adapter3 = "clea_local" | "claude_code" | "codex" | "gemini_cli" | "opencode";
+export type Adapter3 =
+  "clea_local" | "antigravity" | "antigravity_ssh" | "claude_code" | "codex" | "gemini_cli" | "opencode";
 export type Label3 = string;
 export type Command = string;
 export type Available = boolean;
 export type Version = string | null;
 export type Description2 = string;
+export type Alias = string;
+export type Hostname = string | null;
+export type User1 = string | null;
+export type Port1 = number | null;
+export type SshHosts = HarnessSshHost[];
 export type Adapters = HarnessAdapterInfo[];
 export type Ok38 = boolean;
 export type Items1 = HarnessTimelineItem[];
@@ -2073,29 +2103,35 @@ export type PendingApprovals = {
 }[];
 export type Checkpoints = HarnessCheckpointItem[];
 export type Ok39 = boolean;
-export type RunId18 = string;
+export type RunId20 = string;
 export type Items2 = HarnessTimelineItem[];
 export type HasOlder1 = boolean;
 export type NextBeforeSeq1 = number | null;
 export type Ok40 = boolean;
 export type Ok41 = boolean;
-export type RunId19 = string;
+export type RunId21 = string;
 export type Accepted1 = boolean;
 export type Message21 = string;
 export type Ok42 = boolean;
-export type RunId20 = string;
+export type RunId22 = string;
 export type Cancelled6 = boolean;
 export type Status34 = string;
 export type Message22 = string;
 export type Ok43 = boolean;
+export type RunId23 = string;
+export type Deleted2 = boolean;
 export type Ok44 = boolean;
-export type RunId21 = string;
+export type DeletedIds = string[];
+export type DeletedCount1 = number;
+export type Ok45 = boolean;
+export type Ok46 = boolean;
+export type RunId24 = string;
 export type ApprovalId8 = string;
 export type Decision6 = "allow" | "deny";
 export type Scope3 = "once" | "session_workspace";
 export type Resolved = boolean;
-export type Ok45 = boolean;
-export type RunId22 = string;
+export type Ok47 = boolean;
+export type RunId25 = string;
 export type CheckpointId3 = string | null;
 export type FromRef1 = string;
 export type ToRef1 = string;
@@ -2105,8 +2141,8 @@ export type ChangedFiles1 = string[];
 export type TotalLines = number;
 export type Truncated5 = boolean;
 export type Error19 = string | null;
-export type Ok46 = boolean;
-export type RunId23 = string;
+export type Ok48 = boolean;
+export type RunId26 = string;
 export type CheckpointId4 = string;
 export type FromRef2 = string;
 export type ToRef2 = string;
@@ -2114,13 +2150,13 @@ export type RolledBack = boolean;
 export type RestoredFiles = string[];
 export type Message23 = string;
 export type Error20 = string | null;
-export type Ok47 = boolean;
-export type Projects1 = HarnessProject[];
-export type Ok48 = boolean;
 export type Ok49 = boolean;
+export type Projects1 = HarnessProject[];
+export type Ok50 = boolean;
+export type Ok51 = boolean;
 export type ProjectId2 = string;
 export type Removed = boolean;
-export type Ok50 = boolean;
+export type Ok52 = boolean;
 export type Adapters1 = HarnessAdapterInfo[];
 export type RiskTier = "read_only" | "reversible" | "destructive";
 export type ApprovalDecision = "allow" | "deny";
@@ -2130,9 +2166,10 @@ export type TaskKind = "chat_turn" | "background_task" | "scheduled" | "agent_ru
 export type HarnessInteractionMode = "plan" | "execute";
 export type HarnessPermissionMode = "supervised" | "auto_workspace_edits" | "auto_safe" | "full_access";
 export type HarnessModelRoute = "auto" | "local_only" | "cloud";
-export type HarnessAdapterId = "clea_local" | "claude_code" | "codex" | "gemini_cli" | "opencode";
+export type HarnessAdapterId =
+  "clea_local" | "antigravity" | "antigravity_ssh" | "claude_code" | "codex" | "gemini_cli" | "opencode";
 export type HarnessRunStatus =
-  "queued" | "running" | "awaiting_approval" | "awaiting_plan" | "succeeded" | "failed" | "cancelled";
+  "queued" | "running" | "awaiting_approval" | "awaiting_plan" | "paused" | "succeeded" | "failed" | "cancelled";
 export type HarnessApprovalScope = "once" | "session_workspace";
 export type HarnessCommandStream = "stdout" | "stderr";
 export type HarnessItemKind =
@@ -2392,6 +2429,7 @@ export interface ChatSendRequest {
 export interface ChatSendParams {
   text?: Text;
   image?: ChatImageAttachment | null;
+  source?: Source;
 }
 export interface ChatImageAttachment {
   data_base64: DataBase64;
@@ -3283,6 +3321,8 @@ export interface HarnessRunCreateParams {
   source_chat_session_id?: SourceChatSessionId;
   max_steps?: MaxSteps1;
   run_id?: RunId2;
+  ssh_host?: SshHost;
+  remote_path?: RemotePath;
 }
 export interface HarnessAttachment {
   name: Name2;
@@ -3314,69 +3354,89 @@ export interface HarnessRunCancelParams {
   run_id: RunId4;
   reason?: Reason3;
 }
-export interface HarnessRunSetModeRequest {
+export interface HarnessRunDeleteRequest {
   frame_type?: FrameType80;
   id?: Id81;
   session_id?: SessionId90;
   method?: Method80;
+  params: HarnessRunDeleteParams;
+}
+export interface HarnessRunDeleteParams {
+  run_id: RunId5;
+}
+export interface HarnessRunsClearRequest {
+  frame_type?: FrameType81;
+  id?: Id82;
+  session_id?: SessionId91;
+  method?: Method81;
+  params?: HarnessRunsClearParams;
+}
+export interface HarnessRunsClearParams {
+  include_active?: IncludeActive;
+}
+export interface HarnessRunSetModeRequest {
+  frame_type?: FrameType82;
+  id?: Id83;
+  session_id?: SessionId92;
+  method?: Method82;
   params: HarnessRunSetModeParams;
 }
 export interface HarnessRunSetModeParams {
-  run_id: RunId5;
+  run_id: RunId6;
   interaction_mode?: InteractionMode1;
   permission_mode?: PermissionMode1;
   model_route?: ModelRoute1;
 }
 export interface HarnessRunApproveRequest {
-  frame_type?: FrameType81;
-  id?: Id82;
-  session_id?: SessionId91;
-  method?: Method81;
+  frame_type?: FrameType83;
+  id?: Id84;
+  session_id?: SessionId93;
+  method?: Method83;
   params: HarnessRunApproveParams;
 }
 export interface HarnessRunApproveParams {
-  run_id: RunId6;
+  run_id: RunId7;
   approval_id: ApprovalId1;
   decision: Decision1;
   scope?: Scope;
 }
 export interface HarnessCheckpointDiffRequest {
-  frame_type?: FrameType82;
-  id?: Id83;
-  session_id?: SessionId92;
-  method?: Method82;
+  frame_type?: FrameType84;
+  id?: Id85;
+  session_id?: SessionId94;
+  method?: Method84;
   params: HarnessCheckpointDiffParams;
 }
 export interface HarnessCheckpointDiffParams {
-  run_id: RunId7;
+  run_id: RunId8;
   checkpoint_id?: CheckpointId;
   max_lines?: MaxLines;
 }
 export interface HarnessCheckpointRollbackRequest {
-  frame_type?: FrameType83;
-  id?: Id84;
-  session_id?: SessionId93;
-  method?: Method83;
+  frame_type?: FrameType85;
+  id?: Id86;
+  session_id?: SessionId95;
+  method?: Method85;
   params: HarnessCheckpointRollbackParams;
 }
 export interface HarnessCheckpointRollbackParams {
-  run_id: RunId8;
+  run_id: RunId9;
   checkpoint_id: CheckpointId1;
   confirm?: Confirm;
   expected_current_ref?: ExpectedCurrentRef;
 }
 export interface HarnessProjectsListRequest {
-  frame_type?: FrameType84;
-  id?: Id85;
-  session_id?: SessionId94;
-  method?: Method84;
+  frame_type?: FrameType86;
+  id?: Id87;
+  session_id?: SessionId96;
+  method?: Method86;
   params?: _EmptyParams;
 }
 export interface HarnessProjectAddRequest {
-  frame_type?: FrameType85;
-  id?: Id86;
-  session_id?: SessionId95;
-  method?: Method85;
+  frame_type?: FrameType87;
+  id?: Id88;
+  session_id?: SessionId97;
+  method?: Method87;
   params: HarnessProjectAddParams;
 }
 export interface HarnessProjectAddParams {
@@ -3384,30 +3444,30 @@ export interface HarnessProjectAddParams {
   name?: Name3;
 }
 export interface HarnessProjectRemoveRequest {
-  frame_type?: FrameType86;
-  id?: Id87;
-  session_id?: SessionId96;
-  method?: Method86;
+  frame_type?: FrameType88;
+  id?: Id89;
+  session_id?: SessionId98;
+  method?: Method88;
   params: HarnessProjectRemoveParams;
 }
 export interface HarnessProjectRemoveParams {
   project_id: ProjectId;
 }
 export interface HarnessAdaptersListRequest {
-  frame_type?: FrameType87;
-  id?: Id88;
-  session_id?: SessionId97;
-  method?: Method87;
+  frame_type?: FrameType89;
+  id?: Id90;
+  session_id?: SessionId99;
+  method?: Method89;
   params?: _EmptyParams;
 }
 /**
  * Daemon-to-client response paired with a request ID.
  */
 export interface ResponseFrame {
-  frame_type?: FrameType88;
-  id: Id89;
+  frame_type?: FrameType90;
+  id: Id91;
   ok?: Ok;
-  session_id?: SessionId98;
+  session_id?: SessionId100;
   result?: Result;
   error?: Error;
 }
@@ -3415,9 +3475,9 @@ export interface Result {
   [k: string]: unknown | undefined;
 }
 export interface AssistantTokenEvent {
-  frame_type?: FrameType89;
+  frame_type?: FrameType91;
   request_id?: RequestId;
-  session_id?: SessionId99;
+  session_id?: SessionId101;
   event?: Event1;
   data: AssistantTokenData;
 }
@@ -3425,9 +3485,9 @@ export interface AssistantTokenData {
   text: Text4;
 }
 export interface ToolCallStartedEvent {
-  frame_type?: FrameType90;
+  frame_type?: FrameType92;
   request_id?: RequestId1;
-  session_id?: SessionId100;
+  session_id?: SessionId102;
   event?: Event2;
   data: ToolCallStartedData;
 }
@@ -3441,9 +3501,9 @@ export interface Arguments {
   [k: string]: unknown | undefined;
 }
 export interface ToolCallFinishedEvent {
-  frame_type?: FrameType91;
+  frame_type?: FrameType93;
   request_id?: RequestId2;
-  session_id?: SessionId101;
+  session_id?: SessionId103;
   event?: Event3;
   data: ToolCallFinishedData;
 }
@@ -3455,9 +3515,9 @@ export interface ToolCallFinishedData {
   duration_ms: DurationMs;
 }
 export interface ApprovalRequestedEvent {
-  frame_type?: FrameType92;
+  frame_type?: FrameType94;
   request_id?: RequestId3;
-  session_id?: SessionId102;
+  session_id?: SessionId104;
   event?: Event4;
   data: ApprovalRequestedData;
 }
@@ -3473,9 +3533,9 @@ export interface Arguments1 {
   [k: string]: unknown | undefined;
 }
 export interface ApprovalResolvedEvent {
-  frame_type?: FrameType93;
+  frame_type?: FrameType95;
   request_id?: RequestId4;
-  session_id?: SessionId103;
+  session_id?: SessionId105;
   event?: Event5;
   data: ApprovalResolvedData;
 }
@@ -3485,9 +3545,9 @@ export interface ApprovalResolvedData {
   reason: Reason4;
 }
 export interface TaskStatusEvent {
-  frame_type?: FrameType94;
+  frame_type?: FrameType96;
   request_id?: RequestId5;
-  session_id?: SessionId104;
+  session_id?: SessionId106;
   event?: Event6;
   data: TaskStatusData;
 }
@@ -3502,9 +3562,9 @@ export interface TaskStatusData {
   detail?: Detail;
 }
 export interface VoiceStateEvent {
-  frame_type?: FrameType95;
+  frame_type?: FrameType97;
   request_id?: RequestId6;
-  session_id?: SessionId105;
+  session_id?: SessionId107;
   event?: Event7;
   data: VoiceStateData;
 }
@@ -3513,9 +3573,9 @@ export interface VoiceStateData {
   error?: Error1;
 }
 export interface CallStartedEvent {
-  frame_type?: FrameType96;
+  frame_type?: FrameType98;
   request_id?: RequestId7;
-  session_id?: SessionId106;
+  session_id?: SessionId108;
   event?: Event8;
   data: CallStartedData;
 }
@@ -3525,9 +3585,9 @@ export interface CallStartedData {
   started_at?: StartedAt1;
 }
 export interface CallEndedEvent {
-  frame_type?: FrameType97;
+  frame_type?: FrameType99;
   request_id?: RequestId8;
-  session_id?: SessionId107;
+  session_id?: SessionId109;
   event?: Event9;
   data: CallEndedData;
 }
@@ -3538,9 +3598,9 @@ export interface CallEndedData {
   duration_seconds?: DurationSeconds;
 }
 export interface TranscriptEvent {
-  frame_type?: FrameType98;
+  frame_type?: FrameType100;
   request_id?: RequestId9;
-  session_id?: SessionId108;
+  session_id?: SessionId110;
   event?: Event10;
   data: TranscriptData;
 }
@@ -3552,9 +3612,9 @@ export interface TranscriptData {
   timestamp?: Timestamp;
 }
 export interface ScreenCaptureStateEvent {
-  frame_type?: FrameType99;
+  frame_type?: FrameType101;
   request_id?: RequestId10;
-  session_id?: SessionId109;
+  session_id?: SessionId111;
   event?: Event11;
   data: ScreenCaptureStateData;
 }
@@ -3564,9 +3624,9 @@ export interface ScreenCaptureStateData {
   call_id?: CallId9;
 }
 export interface UsageEvent {
-  frame_type?: FrameType100;
+  frame_type?: FrameType102;
   request_id?: RequestId11;
-  session_id?: SessionId110;
+  session_id?: SessionId112;
   event?: Event12;
   data: UsageData;
 }
@@ -3579,9 +3639,9 @@ export interface UsageData {
   thought_tokens?: ThoughtTokens;
 }
 export interface ErrorEvent {
-  frame_type?: FrameType101;
+  frame_type?: FrameType103;
   request_id?: RequestId12;
-  session_id?: SessionId111;
+  session_id?: SessionId113;
   event?: Event13;
   data: ErrorData;
 }
@@ -3590,14 +3650,14 @@ export interface ErrorData {
   code?: Code;
 }
 export interface ConversationUpdatedEvent {
-  frame_type?: FrameType102;
+  frame_type?: FrameType104;
   request_id?: RequestId13;
-  session_id?: SessionId112;
+  session_id?: SessionId114;
   event?: Event14;
   data: ConversationUpdatedData;
 }
 export interface ConversationUpdatedData {
-  session_id: SessionId113;
+  session_id: SessionId115;
   title?: Title6;
   pinned?: Pinned1;
   updated_at?: UpdatedAt;
@@ -3608,9 +3668,9 @@ export interface ConversationUpdatedData {
   request_id?: RequestId14;
 }
 export interface ConversationDeletedEvent {
-  frame_type?: FrameType103;
+  frame_type?: FrameType105;
   request_id?: RequestId15;
-  session_id?: SessionId114;
+  session_id?: SessionId116;
   event?: Event15;
   data: ConversationDeletedData;
 }
@@ -3619,9 +3679,9 @@ export interface ConversationDeletedData {
   all?: All;
 }
 export interface UiNavigateEvent {
-  frame_type?: FrameType104;
+  frame_type?: FrameType106;
   request_id?: RequestId16;
-  session_id?: SessionId115;
+  session_id?: SessionId117;
   event?: Event16;
   data: UiNavigateData;
 }
@@ -3631,14 +3691,14 @@ export interface UiNavigateData {
   open_command_palette?: OpenCommandPalette1;
 }
 export interface ConversationCreatedEvent {
-  frame_type?: FrameType105;
+  frame_type?: FrameType107;
   request_id?: RequestId17;
-  session_id?: SessionId116;
+  session_id?: SessionId118;
   event?: Event17;
   data: ConversationCreatedData;
 }
 export interface ConversationCreatedData {
-  session_id: SessionId117;
+  session_id: SessionId119;
   title: Title7;
   started_at?: StartedAt2;
   updated_at?: UpdatedAt1;
@@ -3647,9 +3707,9 @@ export interface ConversationCreatedData {
   open_in_ui?: OpenInUi1;
 }
 export interface MemoryUpdatedEvent {
-  frame_type?: FrameType106;
+  frame_type?: FrameType108;
   request_id?: RequestId18;
-  session_id?: SessionId118;
+  session_id?: SessionId120;
   event?: Event18;
   data: MemoryUpdatedData;
 }
@@ -3662,9 +3722,9 @@ export interface MemoryUpdatedData {
   removed_ids?: RemovedIds;
 }
 export interface TimerFiredEvent {
-  frame_type?: FrameType107;
+  frame_type?: FrameType109;
   request_id?: RequestId19;
-  session_id?: SessionId119;
+  session_id?: SessionId121;
   event?: Event19;
   data: TimerFiredData;
 }
@@ -3676,9 +3736,9 @@ export interface TimerFiredData {
   fired_at: FiredAt;
 }
 export interface ReminderFiredEvent {
-  frame_type?: FrameType108;
+  frame_type?: FrameType110;
   request_id?: RequestId20;
-  session_id?: SessionId120;
+  session_id?: SessionId122;
   event?: Event20;
   data: ReminderFiredData;
 }
@@ -3689,9 +3749,9 @@ export interface ReminderFiredData {
   fired_at: FiredAt1;
 }
 export interface TaskProgressEvent {
-  frame_type?: FrameType109;
+  frame_type?: FrameType111;
   request_id?: RequestId21;
-  session_id?: SessionId121;
+  session_id?: SessionId123;
   event?: Event21;
   data: TaskProgressData;
 }
@@ -3706,14 +3766,14 @@ export interface TaskProgressData {
   goal_verified?: GoalVerified;
 }
 export interface HarnessRunUpdatedEvent {
-  frame_type?: FrameType110;
+  frame_type?: FrameType112;
   request_id?: RequestId22;
-  session_id?: SessionId122;
+  session_id?: SessionId124;
   event?: Event22;
   data: HarnessRunUpdatedData;
 }
 export interface HarnessRunUpdatedData {
-  run_id: RunId9;
+  run_id: RunId10;
   seq?: Seq;
   status?: Status3;
   adapter?: Adapter1;
@@ -3738,29 +3798,39 @@ export interface HarnessTokenBudget {
   local_ceiling_tokens?: LocalCeilingTokens;
   local_context_window?: LocalContextWindow;
 }
-export interface HarnessItemDeltaEvent {
-  frame_type?: FrameType111;
+export interface HarnessRunDeletedEvent {
+  frame_type?: FrameType113;
   request_id?: RequestId23;
-  session_id?: SessionId123;
+  session_id?: SessionId125;
   event?: Event23;
+  data: HarnessRunDeletedData;
+}
+export interface HarnessRunDeletedData {
+  run_id: RunId11;
+}
+export interface HarnessItemDeltaEvent {
+  frame_type?: FrameType114;
+  request_id?: RequestId24;
+  session_id?: SessionId126;
+  event?: Event24;
   data: HarnessItemDeltaData;
 }
 export interface HarnessItemDeltaData {
-  run_id: RunId10;
+  run_id: RunId12;
   seq?: Seq1;
   item_id: ItemId;
   field?: Field;
   delta?: Delta2;
 }
 export interface HarnessItemUpdatedEvent {
-  frame_type?: FrameType112;
-  request_id?: RequestId24;
-  session_id?: SessionId124;
-  event?: Event24;
+  frame_type?: FrameType115;
+  request_id?: RequestId25;
+  session_id?: SessionId127;
+  event?: Event25;
   data: HarnessItemUpdatedData;
 }
 export interface HarnessItemUpdatedData {
-  run_id: RunId11;
+  run_id: RunId13;
   seq?: Seq2;
   item: HarnessTimelineItem;
 }
@@ -3789,28 +3859,28 @@ export interface Arguments2 {
   [k: string]: unknown | undefined;
 }
 export interface HarnessCommandOutputEvent {
-  frame_type?: FrameType113;
-  request_id?: RequestId25;
-  session_id?: SessionId125;
-  event?: Event25;
+  frame_type?: FrameType116;
+  request_id?: RequestId26;
+  session_id?: SessionId128;
+  event?: Event26;
   data: HarnessCommandOutputData;
 }
 export interface HarnessCommandOutputData {
-  run_id: RunId12;
+  run_id: RunId14;
   item_id: ItemId2;
   stream?: Stream;
   chunk?: Chunk;
   truncated?: Truncated;
 }
 export interface HarnessApprovalRequestedEvent {
-  frame_type?: FrameType114;
-  request_id?: RequestId26;
-  session_id?: SessionId126;
-  event?: Event26;
+  frame_type?: FrameType117;
+  request_id?: RequestId27;
+  session_id?: SessionId129;
+  event?: Event27;
   data: HarnessApprovalRequestedData;
 }
 export interface HarnessApprovalRequestedData {
-  run_id: RunId13;
+  run_id: RunId15;
   seq?: Seq4;
   approval_id: ApprovalId5;
   item_id?: ItemId3;
@@ -3824,14 +3894,14 @@ export interface Arguments3 {
   [k: string]: unknown | undefined;
 }
 export interface HarnessApprovalResolvedEvent {
-  frame_type?: FrameType115;
-  request_id?: RequestId27;
-  session_id?: SessionId127;
-  event?: Event27;
+  frame_type?: FrameType118;
+  request_id?: RequestId28;
+  session_id?: SessionId130;
+  event?: Event28;
   data: HarnessApprovalResolvedData;
 }
 export interface HarnessApprovalResolvedData {
-  run_id: RunId14;
+  run_id: RunId16;
   seq?: Seq5;
   approval_id: ApprovalId6;
   item_id?: ItemId4;
@@ -3840,20 +3910,20 @@ export interface HarnessApprovalResolvedData {
   reason?: Reason7;
 }
 export interface HarnessCheckpointCapturedEvent {
-  frame_type?: FrameType116;
-  request_id?: RequestId28;
-  session_id?: SessionId128;
-  event?: Event28;
+  frame_type?: FrameType119;
+  request_id?: RequestId29;
+  session_id?: SessionId131;
+  event?: Event29;
   data: HarnessCheckpointCapturedData;
 }
 export interface HarnessCheckpointCapturedData {
-  run_id: RunId15;
+  run_id: RunId17;
   seq?: Seq6;
   checkpoint: HarnessCheckpointItem;
 }
 export interface HarnessCheckpointItem {
   checkpoint_id: CheckpointId2;
-  run_id: RunId16;
+  run_id: RunId18;
   turn_index?: TurnIndex;
   from_ref: FromRef;
   to_ref: ToRef;
@@ -3942,6 +4012,8 @@ export interface MethodResults {
   harness_run_create: HarnessRunCreateResult;
   harness_run_steer: HarnessRunSteerResult;
   harness_run_cancel: HarnessRunCancelResult;
+  harness_run_delete: HarnessRunDeleteResult;
+  harness_runs_clear: HarnessRunsClearResult;
   harness_run_set_mode: HarnessRunSetModeResult;
   harness_run_approve: HarnessRunApproveResult;
   harness_checkpoint_diff: HarnessCheckpointDiffResult;
@@ -3955,7 +4027,7 @@ export interface HealthPingResult {
   status?: Status5;
 }
 export interface SessionNewResult {
-  session_id: SessionId129;
+  session_id: SessionId132;
 }
 export interface ChatSendResult {
   text: Text8;
@@ -3983,7 +4055,7 @@ export interface MemoryEpisodesResult {
 }
 export interface EpisodeItem {
   date: Date3;
-  session_id: SessionId130;
+  session_id: SessionId133;
   time: Time;
   summary: Summary2;
   trivial?: Trivial;
@@ -3998,9 +4070,9 @@ export interface MemorySectionItem {
   entries?: Entries;
 }
 export interface MemoryFactItem {
-  id: Id90;
+  id: Id92;
   date: Date4;
-  source: Source;
+  source: Source1;
   text: Text9;
 }
 export interface MemoryArchiveResult {
@@ -4008,9 +4080,9 @@ export interface MemoryArchiveResult {
   raw?: Raw;
 }
 export interface MemoryArchiveItem {
-  id: Id91;
+  id: Id93;
   date: Date5;
-  source: Source1;
+  source: Source2;
   text: Text10;
   archived_at?: ArchivedAt;
   reason?: Reason8;
@@ -4022,7 +4094,7 @@ export interface MemoryStatusResult {
   completed_count?: CompletedCount;
 }
 export interface ConsolidationSessionStatus {
-  session_id: SessionId131;
+  session_id: SessionId134;
   status: Status6;
   retry_count: RetryCount;
   error?: Error3;
@@ -4030,7 +4102,7 @@ export interface ConsolidationSessionStatus {
   next_retry_at?: NextRetryAt;
 }
 export interface MemoryReconsolidateResult {
-  session_id: SessionId132;
+  session_id: SessionId135;
   ok: Ok1;
   status: Status7;
   error?: Error4;
@@ -4044,13 +4116,13 @@ export interface TranscriptsListResult {
   transcripts: Transcripts;
 }
 export interface TranscriptSummaryItem {
-  session_id: SessionId133;
+  session_id: SessionId136;
   started_at: StartedAt3;
   title: Title9;
   message_count: MessageCount;
 }
 export interface TranscriptsGetResult {
-  session_id: SessionId134;
+  session_id: SessionId137;
   started_at: StartedAt4;
   title: Title10;
   messages: Messages;
@@ -4069,7 +4141,7 @@ export interface ConversationsListResult {
 }
 export interface ConversationSummary {
   date: Date6;
-  session_id: SessionId135;
+  session_id: SessionId138;
   conversation_id?: ConversationId6;
   title: Title11;
   turns: Turns2;
@@ -4081,7 +4153,7 @@ export interface ConversationSummary {
 }
 export interface ConversationsGetResult {
   date: Date7;
-  session_id: SessionId136;
+  session_id: SessionId139;
   turns: Turns3;
 }
 export interface ConversationTurn {
@@ -4090,7 +4162,7 @@ export interface ConversationTurn {
   assistant: Assistant;
 }
 export interface ConversationResumeResult {
-  session_id: SessionId137;
+  session_id: SessionId140;
   title: Title12;
   pinned?: Pinned3;
   messages: Messages1;
@@ -4102,21 +4174,21 @@ export interface ConversationResumeMessage {
   tool_calls?: ToolCalls3;
 }
 export interface ConversationRenameResult {
-  session_id: SessionId138;
+  session_id: SessionId141;
   title: Title13;
 }
 export interface ConversationPinResult {
-  session_id: SessionId139;
+  session_id: SessionId142;
   pinned: Pinned4;
 }
 export interface ConversationExportResult {
-  session_id: SessionId140;
+  session_id: SessionId143;
   title: Title14;
   filename: Filename1;
   content: Content3;
 }
 export interface ConversationDeleteResult {
-  session_id: SessionId141;
+  session_id: SessionId144;
   deleted: Deleted;
   undo_window_seconds?: UndoWindowSeconds;
 }
@@ -4173,7 +4245,7 @@ export interface VoiceDelegateTaskResult {
   output?: Output1;
 }
 export interface VoiceHistoryResult {
-  session_id?: SessionId142;
+  session_id?: SessionId145;
   messages?: Messages2;
 }
 export interface VoiceHistoryMessageItem {
@@ -4187,7 +4259,7 @@ export interface VoiceListConversationsResult {
 }
 export interface VoiceConversationListItem {
   conversation_id?: ConversationId7;
-  session_id?: SessionId143;
+  session_id?: SessionId146;
   title: Title15;
   updated_at?: UpdatedAt5;
   turn_count?: TurnCount1;
@@ -4201,7 +4273,7 @@ export interface VoiceSearchConversationsResult {
   results?: Results;
 }
 export interface ConversationSearchHit {
-  session_id?: SessionId144;
+  session_id?: SessionId147;
   conversation_id?: ConversationId8;
   title: Title16;
   updated_at?: UpdatedAt6;
@@ -4213,7 +4285,7 @@ export interface ConversationSearchHit {
   role?: Role5;
   timestamp?: Timestamp5;
   snippet?: Snippet1;
-  source?: Source2;
+  source?: Source3;
   call_id?: CallId15;
 }
 export interface ConversationSearchSnippet {
@@ -4225,7 +4297,7 @@ export interface ConversationSearchSnippet {
 export interface VoiceReadConversationResult {
   found?: Found;
   conversation_id?: ConversationId9;
-  session_id?: SessionId145;
+  session_id?: SessionId148;
   title?: Title17;
   updated_at?: UpdatedAt7;
   episode_summary?: EpisodeSummary3;
@@ -4247,8 +4319,8 @@ export interface MemorySearchHit {
   item_id: ItemId5;
   section?: Section1;
   date?: Date9;
-  source?: Source3;
-  session_id?: SessionId146;
+  source?: Source4;
+  session_id?: SessionId149;
   conversation_id?: ConversationId10;
   text: Text14;
   score?: Score1;
@@ -4257,7 +4329,7 @@ export interface MemorySearchHit {
 }
 export interface VoicePostToActiveChatResult {
   ok: Ok3;
-  session_id?: SessionId147;
+  session_id?: SessionId150;
   title?: Title18;
   message?: Message3;
 }
@@ -4269,26 +4341,26 @@ export interface UiNavigateResult {
 }
 export interface ChatCreateAndOpenResult {
   ok?: Ok5;
-  session_id: SessionId148;
+  session_id: SessionId151;
   title: Title19;
   message?: Message4;
   open_in_ui?: OpenInUi2;
 }
 export interface ChatSendFromVoiceResult {
   ok?: Ok6;
-  session_id: SessionId149;
+  session_id: SessionId152;
   title?: Title20;
-  request_id?: RequestId29;
+  request_id?: RequestId30;
   status?: Status10;
 }
 export interface ChatRenameResult {
   ok?: Ok7;
-  session_id: SessionId150;
+  session_id: SessionId153;
   title: Title21;
 }
 export interface ChatDeleteResult {
   ok?: Ok8;
-  session_id: SessionId151;
+  session_id: SessionId154;
   deleted?: Deleted1;
   requires_confirmation?: RequiresConfirmation;
   episodes_removed?: EpisodesRemoved;
@@ -4308,7 +4380,7 @@ export interface MemorySearchEpisodicResult {
   results?: Results2;
 }
 export interface EpisodicSessionHit {
-  session_id: SessionId152;
+  session_id: SessionId155;
   surface?: Surface1;
   timestamp?: Timestamp7;
   title?: Title22;
@@ -4326,7 +4398,7 @@ export interface MemoryManageFactResult {
   message?: Message6;
 }
 export interface MemoryBankFactItem {
-  id: Id92;
+  id: Id94;
   category: Category3;
   fact_key: FactKey1;
   fact_text: FactText1;
@@ -4400,7 +4472,7 @@ export interface OsReadClipboardResult {
 }
 export interface ClipboardItem {
   index?: Index1;
-  id?: Id93;
+  id?: Id95;
   timestamp?: Timestamp8;
   kind?: Kind4;
   text?: Text16;
@@ -4512,7 +4584,7 @@ export interface OsOpenPathOrUrlResult {
 export interface OsInspectScreenResult {
   ok?: Ok23;
   status?: Status22;
-  source?: Source4;
+  source?: Source5;
   hwnd?: Hwnd3;
   capture_id?: CaptureId1;
   capture_bounds?: CaptureBounds1;
@@ -4539,7 +4611,7 @@ export interface OsInspectScreenResult {
 export interface OsInspectUiElementsResult {
   ok?: Ok24;
   status?: Status23;
-  source?: Source5;
+  source?: Source6;
   transport?: Transport1;
   cdp_available?: CdpAvailable;
   accessibility_coverage?: AccessibilityCoverage;
@@ -4566,7 +4638,7 @@ export interface OsClickUiElementResult {
   control_type?: ControlType2;
   x?: X3;
   y?: Y3;
-  method?: Method88;
+  method?: Method90;
   cdp_available?: CdpAvailable1;
   hint?: Hint1;
   message?: Message14;
@@ -4580,10 +4652,10 @@ export interface OsClickUiElementResult {
 export interface OsGuiActionResult {
   ok?: Ok26;
   status?: Status25;
-  source?: Source6;
+  source?: Source7;
   transport?: Transport2;
   action?: Action12;
-  method?: Method89;
+  method?: Method91;
   direction?: Direction;
   x?: X4;
   y?: Y4;
@@ -4625,7 +4697,7 @@ export interface OsGuiActionResult {
 export interface OsUiSnapshotResult {
   ok?: Ok27;
   status?: Status26;
-  source?: Source7;
+  source?: Source8;
   transport?: Transport3;
   snapshot_id?: SnapshotId;
   hwnd?: Hwnd4;
@@ -4667,14 +4739,14 @@ export interface UiSnapshotElement {
 export interface OsUiActResult {
   ok?: Ok28;
   status?: Status27;
-  source?: Source8;
+  source?: Source9;
   transport?: Transport4;
   snapshot_id?: SnapshotId1;
   action?: Action13;
   ref?: Ref5;
   role?: Role8;
   name?: Name11;
-  method?: Method90;
+  method?: Method92;
   x?: X6;
   y?: Y6;
   char_count?: CharCount4;
@@ -4778,7 +4850,7 @@ export interface OsLocateVisualTargetResult {
   actual_bounds?: ActualBounds1;
   som_used?: SomUsed;
   som_legend?: SomLegend;
-  method?: Method91;
+  method?: Method93;
   snapshot_id?: SnapshotId2;
   role?: Role10;
   name?: Name13;
@@ -4875,7 +4947,7 @@ export interface HarnessShellSnapshotResult {
   adapters?: Adapters;
 }
 export interface HarnessRunSummary {
-  run_id: RunId17;
+  run_id: RunId19;
   title: Title27;
   status?: Status33;
   adapter?: Adapter2;
@@ -4917,6 +4989,13 @@ export interface HarnessAdapterInfo {
   available: Available;
   version?: Version;
   description?: Description2;
+  ssh_hosts?: SshHosts;
+}
+export interface HarnessSshHost {
+  alias: Alias;
+  hostname?: Hostname;
+  user?: User1;
+  port?: Port1;
 }
 export interface HarnessRunSnapshotResult {
   ok?: Ok38;
@@ -4935,7 +5014,7 @@ export interface Artifacts {
 }
 export interface HarnessRunHistoryPageResult {
   ok?: Ok39;
-  run_id: RunId18;
+  run_id: RunId20;
   items?: Items2;
   has_older?: HasOlder1;
   next_before_seq?: NextBeforeSeq1;
@@ -4946,32 +5025,42 @@ export interface HarnessRunCreateResult {
 }
 export interface HarnessRunSteerResult {
   ok?: Ok41;
-  run_id: RunId19;
+  run_id: RunId21;
   accepted?: Accepted1;
   message?: Message21;
 }
 export interface HarnessRunCancelResult {
   ok?: Ok42;
-  run_id: RunId20;
+  run_id: RunId22;
   cancelled?: Cancelled6;
   status?: Status34;
   message?: Message22;
 }
-export interface HarnessRunSetModeResult {
+export interface HarnessRunDeleteResult {
   ok?: Ok43;
+  run_id: RunId23;
+  deleted?: Deleted2;
+}
+export interface HarnessRunsClearResult {
+  ok?: Ok44;
+  deleted_ids?: DeletedIds;
+  deleted_count?: DeletedCount1;
+}
+export interface HarnessRunSetModeResult {
+  ok?: Ok45;
   run: HarnessRunSummary;
 }
 export interface HarnessRunApproveResult {
-  ok?: Ok44;
-  run_id: RunId21;
+  ok?: Ok46;
+  run_id: RunId24;
   approval_id: ApprovalId8;
   decision: Decision6;
   scope?: Scope3;
   resolved?: Resolved;
 }
 export interface HarnessCheckpointDiffResult {
-  ok?: Ok45;
-  run_id: RunId22;
+  ok?: Ok47;
+  run_id: RunId25;
   checkpoint_id?: CheckpointId3;
   from_ref?: FromRef1;
   to_ref?: ToRef1;
@@ -4983,8 +5072,8 @@ export interface HarnessCheckpointDiffResult {
   error?: Error19;
 }
 export interface HarnessCheckpointRollbackResult {
-  ok: Ok46;
-  run_id: RunId23;
+  ok: Ok48;
+  run_id: RunId26;
   checkpoint_id: CheckpointId4;
   from_ref?: FromRef2;
   to_ref?: ToRef2;
@@ -4994,19 +5083,19 @@ export interface HarnessCheckpointRollbackResult {
   error?: Error20;
 }
 export interface HarnessProjectsListResult {
-  ok?: Ok47;
+  ok?: Ok49;
   projects?: Projects1;
 }
 export interface HarnessProjectAddResult {
-  ok?: Ok48;
+  ok?: Ok50;
   project: HarnessProject;
 }
 export interface HarnessProjectRemoveResult {
-  ok?: Ok49;
+  ok?: Ok51;
   project_id: ProjectId2;
   removed: Removed;
 }
 export interface HarnessAdaptersListResult {
-  ok?: Ok50;
+  ok?: Ok52;
   adapters?: Adapters1;
 }

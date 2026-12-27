@@ -90,6 +90,8 @@ class _FakeSubprocess:
 
 def test_discover_cli_adapters_with_mocked_which() -> None:
     mapping = {
+        "agy.cmd": r"C:\Users\dev\AppData\Local\Programs\Antigravity\agy.cmd",
+        "ssh.exe": r"C:\Windows\System32\OpenSSH\ssh.exe",
         "claude": r"C:\Users\dev\AppData\Roaming\npm\claude.cmd",
         "codex.exe": r"C:\tools\codex.exe",
         "gemini": None,
@@ -102,8 +104,18 @@ def test_discover_cli_adapters_with_mocked_which() -> None:
     discovered = discover_cli_adapters(which=_fake_which, platform="win32")
     by_id = {d["adapter"]: d for d in discovered}
 
-    assert set(by_id) == {"clea_local", "claude_code", "codex", "gemini_cli", "opencode"}
+    assert set(by_id) == {
+        "clea_local",
+        "antigravity",
+        "antigravity_ssh",
+        "claude_code",
+        "codex",
+        "gemini_cli",
+        "opencode",
+    }
     assert by_id["clea_local"]["available"] is True
+    assert by_id["antigravity"]["available"] is True
+    assert by_id["antigravity_ssh"]["available"] is True
     assert by_id["claude_code"]["available"] is True
     assert by_id["claude_code"]["label"] == "Claude Code"
     assert by_id["codex"]["available"] is True
@@ -118,6 +130,7 @@ def test_discover_cli_adapters_with_mocked_which() -> None:
             "available",
             "version",
             "description",
+            "ssh_hosts",
         }
 
     assert is_external_cli_adapter("claude_code") is True
@@ -1403,7 +1416,7 @@ def test_projects_and_adapters_rpcs_and_shell_snapshot(tmp_path: Path) -> None:
             assert err_snap is None
             assert len(res_snap.projects) == 1
             assert res_snap.projects[0].project_id == pid
-            assert len(res_snap.adapters) == 5
+            assert len(res_snap.adapters) == 7
 
             # 5. project_remove deletes it cleanly
             assert (

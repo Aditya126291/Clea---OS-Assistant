@@ -2,6 +2,8 @@ import type { HarnessAdapterId, HarnessAdapterInfo, HarnessAttachment } from "@/
 
 export const ADAPTER_LABELS: Record<HarnessAdapterId, string> = {
   clea_local: "Clea Local",
+  antigravity: "Antigravity",
+  antigravity_ssh: "Antigravity (SSH)",
   claude_code: "Claude Code",
   codex: "Codex",
   gemini_cli: "Gemini CLI",
@@ -15,6 +17,21 @@ export const FALLBACK_ADAPTERS: HarnessAdapterInfo[] = [
     command: "qwen3.5:4b",
     available: true,
     description: "Built-in local TaskPlanner with desktop, browser, and workspace tools.",
+  },
+  {
+    adapter: "antigravity",
+    label: "Antigravity",
+    command: "agy",
+    available: false,
+    description: "Google Antigravity headless CLI.",
+  },
+  {
+    adapter: "antigravity_ssh",
+    label: "Antigravity (SSH)",
+    command: "ssh",
+    available: false,
+    description: "Google Antigravity headless CLI over OpenSSH (~/.ssh/config).",
+    ssh_hosts: [],
   },
   {
     adapter: "claude_code",
@@ -51,8 +68,52 @@ export function formatAdapterLabel(adapter: HarnessAdapterId | string | undefine
   return ADAPTER_LABELS[adapter as HarnessAdapterId] ?? adapter;
 }
 
+export function isSshWorkspaceUri(value: string | null | undefined): boolean {
+  return parseSshWorkspaceUri(value ?? "") !== null;
+}
+
+export function parseSshWorkspaceUri(uri: string): { host: string; remotePath: string } | null {
+  const trimmed = uri.trim();
+  if (!/^ssh:\/\//i.test(trimmed)) return null;
+  const rest = trimmed.slice("ssh://".length);
+  if (!rest) return null;
+  const slashIdx = rest.indexOf("/");
+  if (slashIdx === -1) {
+    const host = rest.trim();
+    return host ? { host, remotePath: "" } : null;
+  }
+  const host = rest.slice(0, slashIdx).trim();
+  if (!host) return null;
+  const rawPath = rest.slice(slashIdx);
+  if (!rawPath || rawPath === "/") {
+    return { host, remotePath: "" };
+  }
+  const remotePath = rawPath.startsWith("/~/") || rawPath === "/~" ? rawPath.slice(1) : rawPath;
+  return { host, remotePath };
+}
+
+export function formatSshWorkspaceUri(host: string, remotePath?: string): string {
+  const trimmedHost = host
+    .trim()
+    .replace(/^ssh:\/\//i, "")
+    .replace(/\/+$/, "");
+  if (!trimmedHost) return "";
+  const trimmedPath = (remotePath ?? "").trim();
+  if (!trimmedPath || trimmedPath === "/") return `ssh://${trimmedHost}`;
+  const normalizedPath = trimmedPath.startsWith("/") ? trimmedPath : `/${trimmedPath}`;
+  return `ssh://${trimmedHost}${normalizedPath}`;
+}
+
 export function workspaceBasename(workspacePath: string | null | undefined): string | null {
   if (!workspacePath || !workspacePath.trim()) return null;
+  const ssh = parseSshWorkspaceUri(workspacePath);
+  if (ssh) {
+    if (!ssh.remotePath) return ssh.host;
+    const cleaned = ssh.remotePath.replace(/[\\/]+$/, "");
+    const parts = cleaned.split(/[\\/]/).filter(Boolean);
+    const base = parts[parts.length - 1];
+    return base ? `${ssh.host}:${base}` : ssh.host;
+  }
   const normalized = workspacePath.trim().replace(/[\\/]+$/, "");
   const parts = normalized.split(/[\\/]/);
   return parts[parts.length - 1] || normalized;

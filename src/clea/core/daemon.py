@@ -202,6 +202,7 @@ from clea.tools.windows_os import (
     ui_snapshot,
     write_clipboard,
 )
+from clea.tools.workspace_tools import register_workspace_tools
 
 logger = logging.getLogger(__name__)
 
@@ -591,6 +592,7 @@ class CleaDaemon:
             approval_timeout=self.approval_timeout,
         )
         register_harness_commander_tools(self.agent.registry, self.harness_engine)
+        self.agent._harness_engine = self.harness_engine
 
     async def _run_memory_io(self, func: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
         """Run blocking memory/storage I/O on the store's managed thread pool."""
@@ -2077,6 +2079,7 @@ class CleaDaemon:
                         f"Please inspect this image.\n"
                         f"[Attached image: {img_name} · {img_w}×{img_h}]"
                     )
+            source = getattr(req.params, "source", "chat") or "chat"
             conn.spawn(
                 self._run_chat(
                     conn,
@@ -2084,6 +2087,7 @@ class CleaDaemon:
                     text,
                     image_bytes=image_bytes,
                     image_mime_type=image_mime_type,
+                    source=source,
                 )
             )
         elif method == "chat.focus":
@@ -5666,6 +5670,7 @@ class CleaDaemon:
         *,
         image_bytes: bytes | None = None,
         image_mime_type: str | None = None,
+        source: str = "chat",
     ) -> None:
         """Run one chat turn as its own task so the connection keeps reading (approvals)."""
         with contextlib.suppress(ConnectionClosed):
@@ -5675,6 +5680,7 @@ class CleaDaemon:
                 text,
                 image_bytes=image_bytes,
                 image_mime_type=image_mime_type,
+                source=source,
             )
 
     def _release_busy_session(self, session_id: str, token: str | None = None) -> None:
@@ -5719,6 +5725,7 @@ class CleaDaemon:
         *,
         image_bytes: bytes | None = None,
         image_mime_type: str | None = None,
+        source: str = "chat",
     ) -> None:
         ws = conn.ws
         session_id = req.session_id
@@ -5759,6 +5766,7 @@ class CleaDaemon:
             notify_turn_start=True,
             image_bytes=image_bytes,
             image_mime_type=image_mime_type,
+            source=source,
         )
 
     async def _execute_chat_turn(
@@ -5775,6 +5783,7 @@ class CleaDaemon:
         busy_already_acquired: bool = False,
         image_bytes: bytes | None = None,
         image_mime_type: str | None = None,
+        source: str = "chat",
     ) -> None:
         ws = conn.ws if conn is not None else None
         if not busy_already_acquired:
@@ -5978,6 +5987,7 @@ class CleaDaemon:
                     on_tool_start=on_tool_start,
                     on_tool_end=on_tool_end,
                     confirm=confirm,
+                    source=source,
                 )
             except asyncio.CancelledError:
                 if request_id not in self._cancelled_task_ids:
@@ -6333,6 +6343,7 @@ def build_daemon(
         resolved_registry.get("search_files")
     except KeyError:
         register_file_tools(resolved_registry)
+    register_workspace_tools(resolved_registry)
     try:
         resolved_registry.get("set_timer")
     except KeyError:

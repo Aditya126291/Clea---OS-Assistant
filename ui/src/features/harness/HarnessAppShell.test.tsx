@@ -3,7 +3,12 @@ import { Profiler } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "@/App";
 import { ThemeProvider } from "@/lib/theme";
-import { flushCommandOutputQueue, useHarnessStore } from "@/protocol/harnessStore";
+import {
+  canSteerHarnessRun,
+  flushCommandOutputQueue,
+  isTerminalHarnessStatus,
+  useHarnessStore,
+} from "@/protocol/harnessStore";
 import { useCleaStore } from "@/protocol/store";
 import type {
   HarnessAdapterInfo,
@@ -544,7 +549,7 @@ describe("HarnessAppShell full-window 3-panel shell", () => {
     expect(screen.getByLabelText("Message Local Done")).toBeDisabled();
 
     // Open NewAgentModal and launch a Codex agent
-    fireEvent.click(screen.getByRole("button", { name: /New Agent/i }));
+    fireEvent.click(screen.getAllByRole("button", { name: /New Agent/i })[0]!);
     const modal = screen.getByTestId("new-agent-modal");
     fireEvent.click(within(modal).getByRole("radio", { name: /Codex/i }));
     fireEvent.change(within(modal).getByLabelText(/Agent Name/i), {
@@ -604,5 +609,251 @@ describe("HarnessAppShell full-window 3-panel shell", () => {
     await waitFor(() => {
       expect(screen.getByText("Harness Defaults")).toBeInTheDocument();
     });
+  });
+
+  it("shows Antigravity and Antigravity (SSH) in NewAgentModal and submits ssh:// workspace_path, ssh_host, and remote_path", async () => {
+    const createRunSpy = vi
+      .fn()
+      .mockResolvedValue(
+        makeRun({ run_id: "run-ssh", title: "Remote Agent", adapter: "antigravity_ssh" }),
+      );
+    const adaptersWithSsh: HarnessAdapterInfo[] = [
+      {
+        adapter: "clea_local",
+        label: "Clea Local",
+        command: "qwen3.5:4b",
+        available: true,
+        description: "Built-in local TaskPlanner",
+      },
+      {
+        adapter: "antigravity",
+        label: "Antigravity",
+        command: "agy",
+        available: true,
+        description: "Google Antigravity headless CLI",
+      },
+      {
+        adapter: "antigravity_ssh",
+        label: "Antigravity (SSH)",
+        command: "ssh",
+        available: true,
+        description: "Google Antigravity over OpenSSH",
+        ssh_hosts: [
+          { alias: "devbox", hostname: "10.0.0.10", user: "dev", port: 22 },
+          { alias: "gpu-node", hostname: "10.0.0.20", user: "runner" },
+        ],
+      },
+    ];
+
+    useHarnessStore.setState({
+      shellLoaded: true,
+      projects: SAMPLE_PROJECTS,
+      adapters: adaptersWithSsh,
+      activeProjectPath: "/workspace/clea",
+      createRun: createRunSpy,
+    });
+
+    render(
+      <ThemeProvider>
+        <HarnessAppShell />
+      </ThemeProvider>,
+    );
+
+    fireEvent.click(screen.getAllByRole("button", { name: /New Agent/i })[0]!);
+    const modal = screen.getByTestId("new-agent-modal");
+    expect(within(modal).getByRole("radio", { name: /^Antigravity\b/i })).toBeInTheDocument();
+    const sshRadio = within(modal).getByRole("radio", { name: /Antigravity \(SSH\)/i });
+    expect(sshRadio).toBeInTheDocument();
+
+    fireEvent.click(sshRadio);
+    const hostSelect = within(modal).getByLabelText("SSH host");
+    expect(hostSelect).toHaveValue("devbox");
+    fireEvent.change(hostSelect, { target: { value: "gpu-node" } });
+    fireEvent.change(within(modal).getByLabelText("Remote workspace path"), {
+      target: { value: "/home/runner/repo" },
+    });
+    fireEvent.change(within(modal).getByLabelText(/Initial Prompt/i), {
+      target: { value: "Run remote benchmarks" },
+    });
+
+    await act(async () => {
+      fireEvent.click(within(modal).getByRole("button", { name: /Launch Agent/i }));
+      await Promise.resolve();
+    });
+
+    expect(createRunSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        adapter: "antigravity_ssh",
+        goal: "Run remote benchmarks",
+        workspace_path: "ssh://gpu-node/home/runner/repo",
+        ssh_host: "gpu-node",
+        remote_path: "/home/runner/repo",
+      }),
+    );
+    expect(createRunSpy.mock.calls[0]?.[0]?.max_steps).toBeUndefined();
+  });
+
+  it("sends source harness_commander when submitting from VoiceCommanderPanel", async () => {
+    const sendMessageSpy = vi.fn().mockResolvedValue(undefined);
+    useCleaStore.setState({ sendMessage: sendMessageSpy });
+
+    render(
+      <ThemeProvider>
+        <VoiceCommanderPanel
+          width={DEFAULT_COMMANDER_WIDTH}
+          activeWorkspacePath="/workspace/clea"
+          onFocusAgent={() => {}}
+        />
+      </ThemeProvider>,
+    );
+
+    fireEvent.change(screen.getByLabelText("Ask Clea or command agents"), {
+      target: { value: "Launch an audit agent" },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /Send command/i }));
+      await Promise.resolve();
+    });
+
+    expect(sendMessageSpy).toHaveBeenCalledWith(
+      expect.stringContaining("Launch an audit agent"),
+      undefined,
+      { preserveView: true, source: "harness_commander" },
+    );
+  });
+
+  it("keeps paused clea_local runs steerable with Paused (step limit) label and prompt", () => {
+    const pausedRun = makeRun({
+      run_id: "run-paused",
+      title: "Paused Local",
+      adapter: "clea_local",
+      status: "paused",
+      steps_taken: 35,
+      max_steps: 35,
+    });
+    expect(isTerminalHarnessStatus("paused")).toBe(false);
+    expect(canSteerHarnessRun(pausedRun)).toBe(true);
+
+    useHarnessStore.setState({
+      shellLoaded: true,
+      runsById: { "run-paused": pausedRun },
+      runOrder: ["run-paused"],
+    });
+
+    render(
+      <ThemeProvider>
+        <AgentCard
+          runId="run-paused"
+          isFocused={false}
+          onToggleFocus={() => {}}
+          onInspect={() => {}}
+        />
+      </ThemeProvider>,
+    );
+
+    expect(screen.getByText("Paused (step limit)")).toBeInTheDocument();
+    const input = screen.getByLabelText("Message Paused Local");
+    expect(input).not.toBeDisabled();
+    expect(input).toHaveAttribute("placeholder", "Step limit reached — message to continue…");
+  });
+
+  it("wires Refresh, Clear/Clear All, AgentCard Remove, and AgentsSubView Remove actions", async () => {
+    const deleteRunSpy = vi.fn().mockResolvedValue(true);
+    const clearRunsSpy = vi.fn().mockResolvedValue(1);
+    const loadShellSnapshotSpy = vi.fn().mockResolvedValue(undefined);
+    const loadAdaptersSpy = vi.fn().mockResolvedValue(undefined);
+
+    useHarnessStore.setState({
+      shellLoaded: true,
+      shellLoading: false,
+      projects: SAMPLE_PROJECTS,
+      adapters: SAMPLE_ADAPTERS,
+      activeProjectPath: "/workspace/clea",
+      runsById: {
+        "run-done": makeRun({
+          run_id: "run-done",
+          title: "Finished CLI",
+          adapter: "claude_code",
+          status: "succeeded",
+        }),
+        "run-live": makeRun({
+          run_id: "run-live",
+          title: "Active CLI",
+          adapter: "codex",
+          status: "running",
+        }),
+      },
+      runOrder: ["run-done", "run-live"],
+      deleteRun: deleteRunSpy,
+      clearRuns: clearRunsSpy,
+      loadShellSnapshot: loadShellSnapshotSpy,
+      loadAdapters: loadAdaptersSpy,
+    });
+
+    render(
+      <ThemeProvider>
+        <HarnessAppShell />
+      </ThemeProvider>,
+    );
+
+    // Refresh button reloads shell snapshot and adapters
+    fireEvent.click(screen.getByTestId("harness-refresh-agents"));
+    expect(loadShellSnapshotSpy).toHaveBeenCalledTimes(1);
+    expect(loadAdaptersSpy).toHaveBeenCalledTimes(1);
+
+    // Clear button clears finished runs when completed > 0
+    const clearBtn = screen.getByTestId("harness-clear-agents");
+    expect(clearBtn).toHaveAttribute("aria-label", "Clear finished agents");
+    expect(clearBtn).toHaveTextContent("Clear");
+    fireEvent.click(clearBtn);
+    expect(clearRunsSpy).toHaveBeenCalledWith(false);
+
+    // AgentCard Remove button calls deleteRun with exact runId and status-aware title
+    const removeDoneBtn = screen.getByTestId("agent-card-remove-run-done");
+    expect(removeDoneBtn).toHaveAttribute("title", "Remove agent");
+    fireEvent.click(removeDoneBtn);
+    expect(deleteRunSpy).toHaveBeenCalledWith("run-done");
+
+    const removeLiveBtn = screen.getByTestId("agent-card-remove-run-live");
+    expect(removeLiveBtn).toHaveAttribute("title", "Stop and remove agent");
+    fireEvent.click(removeLiveBtn);
+    expect(deleteRunSpy).toHaveBeenCalledWith("run-live");
+
+    // When only active runs remain, Clear becomes Clear All and passes includeActive=true
+    act(() => {
+      useHarnessStore.setState({
+        runsById: {
+          "run-live": makeRun({
+            run_id: "run-live",
+            title: "Active CLI",
+            adapter: "codex",
+            status: "running",
+          }),
+        },
+        runOrder: ["run-live"],
+      });
+    });
+    const clearAllBtn = screen.getByTestId("harness-clear-agents");
+    expect(clearAllBtn).toHaveAttribute("aria-label", "Clear all agents");
+    expect(clearAllBtn).toHaveTextContent("Clear All");
+    fireEvent.click(clearAllBtn);
+    expect(clearRunsSpy).toHaveBeenCalledWith(true);
+
+    // Agents sub-view Run History table Remove button calls deleteRun
+    fireEvent.click(
+      within(screen.getByTestId("harness-sidebar")).getByRole("button", { name: /^Agents$/i }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Remove Active CLI" }));
+    expect(deleteRunSpy).toHaveBeenCalledWith("run-live");
+
+    // When no runs exist, Clear button is hidden
+    act(() => {
+      useHarnessStore.setState({
+        selectedNav: "workspace",
+        runsById: {},
+        runOrder: [],
+      });
+    });
+    expect(screen.queryByTestId("harness-clear-agents")).toBeNull();
   });
 });

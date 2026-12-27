@@ -158,6 +158,8 @@ export interface HarnessStoreState {
     attachments?: HarnessAttachment[],
   ) => Promise<boolean>;
   cancelRun: (runId: string, reason?: string) => Promise<boolean>;
+  deleteRun: (runId: string) => Promise<boolean>;
+  clearRuns: (includeActive?: boolean) => Promise<number>;
   setRunMode: (
     runId: string,
     patch: {
@@ -210,7 +212,7 @@ const DEFAULT_DRAFT: HarnessDraftConfig = {
   workspacePath: "",
   adapter: "clea_local",
   attachments: EMPTY_ATTACHMENTS,
-  maxSteps: 12,
+  maxSteps: 35,
   interactionMode: "execute",
   permissionMode: "supervised",
   modelRoute: "auto",
@@ -596,6 +598,90 @@ function mergeRunSnapshotIntoState(
   };
 }
 
+function omitKeys<T>(record: Record<string, T>, keys: Set<string>): Record<string, T> {
+  let changed = false;
+  const next: Record<string, T> = {};
+  for (const [k, v] of Object.entries(record)) {
+    if (keys.has(k)) {
+      changed = true;
+    } else {
+      next[k] = v;
+    }
+  }
+  return changed ? next : record;
+}
+
+function pruneRunsFromState(
+  state: HarnessStoreState,
+  deletedIds: string[],
+): Partial<HarnessStoreState> {
+  const uniqueIds = new Set(deletedIds.filter((id) => Boolean(id)));
+  if (uniqueIds.size === 0) return state;
+
+  const deletedItemIds = new Set<string>();
+  for (const id of uniqueIds) {
+    hydratedSnapshotRuns.delete(id);
+    inflightSnapshotRuns.delete(id);
+    delete historyEpochByRun[id];
+    delete checkpointDiffEpochByRun[id];
+    for (const itemId of state.itemIdsByRun[id] ?? EMPTY_STRING_ARRAY) {
+      deletedItemIds.add(itemId);
+    }
+  }
+
+  pendingCommandQueue = pendingCommandQueue.filter(
+    (entry) => !uniqueIds.has(entry.runId) && !deletedItemIds.has(entry.itemId),
+  );
+
+  const deletedChunkIds = new Set<string>();
+  for (const [itemId, buf] of Object.entries(state.commandChunksByItem)) {
+    if (uniqueIds.has(buf.runId) || deletedItemIds.has(itemId)) {
+      deletedChunkIds.add(itemId);
+    }
+  }
+
+  const nextRunOrder = state.runOrder.filter((id) => !uniqueIds.has(id));
+  const focusedDeleted = Boolean(state.focusedRunId && uniqueIds.has(state.focusedRunId));
+  const activeDeleted = Boolean(state.activeRunId && uniqueIds.has(state.activeRunId));
+  const selectedItemDeleted = Boolean(
+    state.selectedItemId && deletedItemIds.has(state.selectedItemId),
+  );
+
+  return {
+    runsById: omitKeys(state.runsById, uniqueIds),
+    runOrder: nextRunOrder.length === state.runOrder.length ? state.runOrder : nextRunOrder,
+    itemIdsByRun: omitKeys(state.itemIdsByRun, uniqueIds),
+    itemsById:
+      deletedItemIds.size > 0 ? omitKeys(state.itemsById, deletedItemIds) : state.itemsById,
+    commandChunksByItem:
+      deletedChunkIds.size > 0
+        ? omitKeys(state.commandChunksByItem, deletedChunkIds)
+        : state.commandChunksByItem,
+    pendingApprovalsByRun: omitKeys(state.pendingApprovalsByRun, uniqueIds),
+    lastSeqByRun: omitKeys(state.lastSeqByRun, uniqueIds),
+    resyncAfterSeqByRun: omitKeys(state.resyncAfterSeqByRun, uniqueIds),
+    tokenBudgetByRun: omitKeys(state.tokenBudgetByRun, uniqueIds),
+    artifactsByRun: omitKeys(state.artifactsByRun, uniqueIds),
+    checkpointsByRun: omitKeys(state.checkpointsByRun, uniqueIds),
+    checkpointDiffByRun: omitKeys(state.checkpointDiffByRun, uniqueIds),
+    checkpointDiffLoadingByRun: omitKeys(state.checkpointDiffLoadingByRun, uniqueIds),
+    checkpointDiffLoadingIdByRun: omitKeys(state.checkpointDiffLoadingIdByRun, uniqueIds),
+    checkpointDiffErrorByRun: omitKeys(state.checkpointDiffErrorByRun, uniqueIds),
+    checkpointRollbackPendingByRun: omitKeys(state.checkpointRollbackPendingByRun, uniqueIds),
+    checkpointRollbackErrorByRun: omitKeys(state.checkpointRollbackErrorByRun, uniqueIds),
+    hasOlderByRun: omitKeys(state.hasOlderByRun, uniqueIds),
+    nextBeforeSeqByRun: omitKeys(state.nextBeforeSeqByRun, uniqueIds),
+    historyStatusByRun: omitKeys(state.historyStatusByRun, uniqueIds),
+    historyErrorByRun: omitKeys(state.historyErrorByRun, uniqueIds),
+    steerStatusByRun: omitKeys(state.steerStatusByRun, uniqueIds),
+    modeUpdatingByRun: omitKeys(state.modeUpdatingByRun, uniqueIds),
+    latestCommandItemIdByRun: omitKeys(state.latestCommandItemIdByRun, uniqueIds),
+    focusedRunId: focusedDeleted ? null : state.focusedRunId,
+    activeRunId: activeDeleted ? null : state.activeRunId,
+    selectedItemId: activeDeleted || selectedItemDeleted ? null : state.selectedItemId,
+  };
+}
+
 function makeInitialState() {
   return {
     runsById: {} as Record<string, HarnessRunSummary>,
@@ -974,9 +1060,9 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
     const resolvedMaxSteps =
       overrideParams?.max_steps !== undefined
         ? overrideParams.max_steps
-        : draft.maxSteps !== 12
-          ? draft.maxSteps
-          : undefined;
+        : isExternalCliAdapter(resolvedAdapter)
+          ? undefined
+          : draft.maxSteps;
 
     const payload: HarnessRunCreateParams = {
       goal,
@@ -993,7 +1079,9 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
         overrideParams?.source_chat_session_id !== undefined
           ? overrideParams.source_chat_session_id
           : draft.sourceChatSessionId,
-      max_steps: resolvedMaxSteps,
+      ...(resolvedMaxSteps !== undefined ? { max_steps: resolvedMaxSteps } : {}),
+      ...(overrideParams?.ssh_host ? { ssh_host: overrideParams.ssh_host } : {}),
+      ...(overrideParams?.remote_path ? { remote_path: overrideParams.remote_path } : {}),
       run_id: overrideParams?.run_id,
     };
 
@@ -1092,6 +1180,42 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
     } catch (err) {
       set({ actionError: err instanceof Error ? err.message : String(err) });
       return false;
+    }
+  },
+
+  deleteRun: async (runId) => {
+    const client = boundClient;
+    if (!client?.isConnected) return false;
+    set({ actionError: null });
+    try {
+      const res = await client.request("harness.run_delete", { run_id: runId });
+      if (res.deleted) {
+        set((state) => pruneRunsFromState(state, [runId]));
+        return true;
+      }
+      return false;
+    } catch (err) {
+      set({ actionError: err instanceof Error ? err.message : String(err) });
+      return false;
+    }
+  },
+
+  clearRuns: async (includeActive = false) => {
+    const client = boundClient;
+    if (!client?.isConnected) return 0;
+    set({ actionError: null });
+    try {
+      const res = await client.request("harness.runs_clear", {
+        include_active: Boolean(includeActive),
+      });
+      const deletedIds = res.deleted_ids ?? [];
+      if (deletedIds.length > 0) {
+        set((state) => pruneRunsFromState(state, deletedIds));
+      }
+      return res.deleted_count ?? 0;
+    } catch (err) {
+      set({ actionError: err instanceof Error ? err.message : String(err) });
+      return 0;
     }
   },
 
@@ -1391,6 +1515,14 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
               : state.pendingApprovalsByRun,
           };
         });
+        break;
+      }
+
+      case "harness.run_deleted": {
+        const runId = event.data.run_id;
+        if (runId) {
+          set((state) => pruneRunsFromState(state, [runId]));
+        }
         break;
       }
 

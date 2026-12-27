@@ -209,6 +209,7 @@ import type {
   HarnessItemKind,
   HarnessAttachment,
   HarnessProject,
+  HarnessSshHost,
   HarnessAdapterInfo,
   HarnessTokenBudget,
   HarnessRunSummary,
@@ -225,6 +226,10 @@ import type {
   HarnessRunSteerResult,
   HarnessRunCancelParams,
   HarnessRunCancelResult,
+  HarnessRunDeleteParams,
+  HarnessRunDeleteResult,
+  HarnessRunsClearParams,
+  HarnessRunsClearResult,
   HarnessRunSetModeParams,
   HarnessRunSetModeResult,
   HarnessRunApproveParams,
@@ -242,11 +247,13 @@ import type {
   HarnessAdaptersListResult,
   HarnessCheckpointCapturedData,
   HarnessRunUpdatedData,
+  HarnessRunDeletedData,
   HarnessItemDeltaData,
   HarnessItemUpdatedData,
   HarnessCommandOutputData,
   HarnessApprovalRequestedData,
   HarnessApprovalResolvedData,
+  Source as ChatSource,
 } from "./generated";
 
 export type {
@@ -460,6 +467,7 @@ export type {
   HarnessItemKind,
   HarnessAttachment,
   HarnessProject,
+  HarnessSshHost,
   HarnessAdapterInfo,
   HarnessTokenBudget,
   HarnessRunSummary,
@@ -476,6 +484,10 @@ export type {
   HarnessRunSteerResult,
   HarnessRunCancelParams,
   HarnessRunCancelResult,
+  HarnessRunDeleteParams,
+  HarnessRunDeleteResult,
+  HarnessRunsClearParams,
+  HarnessRunsClearResult,
   HarnessRunSetModeParams,
   HarnessRunSetModeResult,
   HarnessRunApproveParams,
@@ -493,11 +505,13 @@ export type {
   HarnessAdaptersListResult,
   HarnessCheckpointCapturedData,
   HarnessRunUpdatedData,
+  HarnessRunDeletedData,
   HarnessItemDeltaData,
   HarnessItemUpdatedData,
   HarnessCommandOutputData,
   HarnessApprovalRequestedData,
   HarnessApprovalResolvedData,
+  ChatSource,
 };
 
 export type CleaMethod = NonNullable<Request["method"]>;
@@ -583,6 +597,8 @@ export interface MethodParamsMap {
   "harness.run_create": HarnessRunCreateParams;
   "harness.run_steer": HarnessRunSteerParams;
   "harness.run_cancel": HarnessRunCancelParams;
+  "harness.run_delete": HarnessRunDeleteParams;
+  "harness.runs_clear": HarnessRunsClearParams;
   "harness.run_set_mode": HarnessRunSetModeParams;
   "harness.run_approve": HarnessRunApproveParams;
   "harness.checkpoint_diff": HarnessCheckpointDiffParams;
@@ -674,6 +690,8 @@ export interface MethodResultMap {
   "harness.run_create": HarnessRunCreateResult;
   "harness.run_steer": HarnessRunSteerResult;
   "harness.run_cancel": HarnessRunCancelResult;
+  "harness.run_delete": HarnessRunDeleteResult;
+  "harness.runs_clear": HarnessRunsClearResult;
   "harness.run_set_mode": HarnessRunSetModeResult;
   "harness.run_approve": HarnessRunApproveResult;
   "harness.checkpoint_diff": HarnessCheckpointDiffResult;
