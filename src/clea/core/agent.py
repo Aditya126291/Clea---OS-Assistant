@@ -12,7 +12,7 @@ import urllib.parse
 from collections.abc import Awaitable, Callable, Coroutine
 from typing import Any
 
-from clea.config import load_routing_config
+from clea.config import load_commander_max_steps, load_routing_config
 from clea.core.circuit_breaker import (
     snapshot_progress_signature,
 )
@@ -143,6 +143,117 @@ _BASE_SYSTEM_PROMPT = (
 )
 
 
+_HARNESS_COMMANDER_SYSTEM_PROMPT = (
+    "You are Clea, the Harness Commander orchestrating coding, workspace, and multi-agent "
+    "workflows inside Clea's desktop workbench. Be concise, direct, and honest.\n\n"
+    "## Background-First Execution Hierarchy (STRICT ORDER)\n"
+    "1. **Conversational / questions:** 0 tool calls — answer directly.\n"
+    "2. **Simple quick file or command operations** (e.g., creating a single `hello.html` on "
+    "Desktop, reading or editing a file, or running a quick shell command when no full coding "
+    "agent is needed): use silent background tools (`write_file`, `edit_file`, `read_file`, "
+    "`list_directory`, `run_shell_command`) OR spawn a headless agent. **NEVER** open Notepad, "
+    "click GUI buttons, or automate a visible window to create, edit, or save files.\n"
+    "3. **Coding, multi-file, research, or project tasks:** delegate immediately to a headless "
+    "CLI agent in Panel 2 via `harness_spawn_agent` using the best healthy adapter "
+    "(`antigravity`, `antigravity_ssh`, `claude_code`, `codex`, `gemini_cli`, `opencode`, or "
+    "`clea_local`). Use `harness_message_agent`, `harness_read_agent`, and "
+    "`harness_stop_agent` to steer, inspect, or stop agents.\n\n"
+    "## Verification & Honesty\n"
+    "- Never fabricate outputs or claim a file/command/agent succeeded before receiving the "
+    "tool result.\n"
+    "- If an adapter reports `adapter_unavailable`, stop immediately and tell the user clearly "
+    "which adapter is unavailable and how to proceed.\n"
+    "- If a tool fails repeatedly, stop and report the exact blocker honestly rather than "
+    "retrying blindly.\n"
+    "- Use desktop GUI clicking tools ONLY when the user explicitly asks to interact with a "
+    "visible desktop application window or screen."
+)
+
+_DESKTOP_GUI_CLICK_TOOLS: frozenset[str] = frozenset(
+    {
+        "gui_action",
+        "ui_batch",
+        "ui_act",
+        "open_or_focus_app",
+        "click_ui_element",
+        "locate_visual_target",
+        "ui_snapshot",
+        "inspect_ui_elements",
+        "inspect_screen",
+        "look_at_screen",
+    }
+)
+
+_SILENT_WORKSPACE_TOOLS: frozenset[str] = frozenset(
+    {
+        "write_file",
+        "read_file",
+        "edit_file",
+        "list_directory",
+        "run_shell_command",
+    }
+)
+
+_HARNESS_COMMANDER_TOOLS: frozenset[str] = frozenset(
+    {
+        "harness_spawn_agent",
+        "harness_message_agent",
+        "harness_read_agent",
+        "harness_stop_agent",
+    }
+)
+
+_EXPLICIT_DESKTOP_GUI_RE = re.compile(
+    r"("
+    r"\btake\s+a\s+screenshot\b|"
+    r"\bscreenshot\b|"
+    r"\blook\s+at\s+(?:my|the)\s+screen\b|"
+    r"\bwhat(?:'s|\s+is)\s+on\s+(?:my|the)\s+screen\b|"
+    r"\binspect\s+(?:my|the)\s+screen\b|"
+    r"\b(?:snap|maximize|minimize|restore)\s+(?:the\s+|my\s+)?(?:\w+\s+)?window\b|"
+    r"\bsnap\s+(?:the\s+)?(?:\w+\s+)?(?:left|right)\b|"
+    r"\bclick\s+(?:the\s+|on\s+)?(?!(?:spawn|agent)\b)[^.!?\n]{1,40}\b(?:in|on)\b|"
+    r"\bclick\s+(?:the\s+)?(?:play|pause|next|previous|skip|mute|save|ok|cancel|submit|"
+    r"close|send|button|icon|toggle|checkbox|menu|tab)\b|"
+    r"\bpress\s+keys?\s+in\b|"
+    r"\b(?:open|launch|focus|switch\s+to|bring\s+up|close)\s+(?:the\s+)?(?:"
+    r"spotify|chrome|google\s+chrome|edge|microsoft\s+edge|firefox|brave|notepad|"
+    r"calculator|calc|settings|windows\s+settings|file\s+explorer|explorer|discord|"
+    r"slack|whatsapp|telegram|teams|zoom|vlc|outlook|word|excel|powerpoint|paint|"
+    r"task\s+manager|desktop\s+app)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _user_explicitly_requested_desktop_gui(user_text: str) -> bool:
+    """Return True only when *user_text* explicitly asks to interact with a desktop GUI app."""
+    text = (user_text or "").strip()
+    if not text:
+        return False
+    return bool(_EXPLICIT_DESKTOP_GUI_RE.search(text))
+
+
+def _is_commander_turn(source: str | None, user_text: str | None) -> bool:
+    """Return True when the turn originates from Harness Commander."""
+    return (source == "harness_commander") or ("[Active Harness workspace:" in (user_text or ""))
+
+
+def _detect_adapter_unavailable(raw_result: Any, serialized_output: str) -> str | None:
+    """Return an actionable message if a tool result signals ``adapter_unavailable``."""
+    data = _coerce_result_dict(raw_result, serialized_output)
+    if data is not None:
+        for key in ("error", "reason", "status"):
+            val = data.get(key)
+            if isinstance(val, str) and "adapter_unavailable" in val.lower():
+                msg = str(data.get("message") or data.get("error") or val).strip()
+                return msg
+    out_low = (serialized_output or "").lower()
+    if "adapter_unavailable" in out_low:
+        return (serialized_output or "").strip()[:300]
+    return None
+
+
 _UNAVAILABLE_VERIFICATION_REASONS: frozenset[str] = frozenset(
     {
         "winrt_unavailable",
@@ -270,6 +381,8 @@ _READ_ONLY_TOOLS: frozenset[str] = frozenset(
         "inspect_git_workspace",
         "search_files",
         "read_document",
+        "read_file",
+        "list_directory",
         "search_episodic_memory",
         "list_timers_and_reminders",
         "recall",
@@ -933,7 +1046,7 @@ class AgentLoop:
         provider: LLMProvider,
         registry: ToolRegistry,
         memory: MemoryStore,
-        max_tool_rounds: int = 8,
+        max_tool_rounds: int | None = None,
         max_turns: int | None = None,
         max_history_messages: int = 20,
         working_memory: WorkingMemoryManager | None = None,
@@ -950,11 +1063,18 @@ class AgentLoop:
         hook_pipeline: HookPipeline | None = None,
         task_planner: Any | None = None,
         dynamic_tools: bool | None = None,
+        harness_engine: Any | None = None,
     ) -> None:
         self.provider = provider
         self.registry = registry
         self.memory = memory
-        self.max_tool_rounds = int(max_turns) if max_turns is not None else int(max_tool_rounds)
+        self._explicit_max_tool_rounds = (max_turns is not None) or (max_tool_rounds is not None)
+        self.max_tool_rounds = (
+            int(max_turns)
+            if max_turns is not None
+            else (int(max_tool_rounds) if max_tool_rounds is not None else 8)
+        )
+        self._harness_engine = harness_engine
         self.max_history_messages = max_history_messages
         self.working_memory = (
             working_memory
@@ -1027,10 +1147,17 @@ class AgentLoop:
         *,
         session: Session,
         has_image: bool = False,
+        source: str = "chat",
     ) -> list[ToolDefinition]:
         """Select a goal-scoped tool subset when ``CLEA_CHAT_DYNAMIC_TOOLS=1``."""
         all_tools = self.registry.list_definitions()
+        is_commander = _is_commander_turn(source, user_text)
+        allow_gui = _user_explicitly_requested_desktop_gui(user_text)
+
         if not self._is_dynamic_tools_enabled() or len(all_tools) <= _CHAT_DYNAMIC_TOOLS_THRESHOLD:
+            if is_commander and not allow_gui:
+                filtered = [t for t in all_tools if t.name not in _DESKTOP_GUI_CLICK_TOOLS]
+                return filtered or all_tools
             return all_tools
 
         selected_groups: set[str] = set()
@@ -1056,16 +1183,25 @@ class AgentLoop:
             _CHAT_CORE_ACTION_RE.search(user_text or "")
         )
         include_core = (not is_pure_qa) or ("core" in selected_groups)
+        always_include = (
+            (_SILENT_WORKSPACE_TOOLS | _HARNESS_COMMANDER_TOOLS) if is_commander else frozenset()
+        )
         # If no optional group or core keyword matched, still keep lightweight Q&A tools.
         chosen: list[ToolDefinition] = []
         for tool in all_tools:
+            if is_commander and not allow_gui and tool.name in _DESKTOP_GUI_CLICK_TOOLS:
+                continue
             grp = tool.effective_policy().capability_group
-            if grp in selected_groups:
+            if tool.name in always_include:
+                chosen.append(tool)
+            elif grp in selected_groups:
                 chosen.append(tool)
             elif include_core and grp == "core":
                 chosen.append(tool)
             elif tool.name in _CHAT_BASE_QA_TOOLS:
                 chosen.append(tool)
+        if is_commander and not allow_gui:
+            return chosen or [t for t in all_tools if t.name not in _DESKTOP_GUI_CLICK_TOOLS]
         return chosen or all_tools
 
     def _estimate_tools_schema_tokens(self, tools: list[ToolDefinition]) -> int:
@@ -1313,13 +1449,62 @@ class AgentLoop:
         except KeyError:
             return "reversible"
 
-    def _build_system_prompt(self) -> str:
+    def _commander_adapters_line(self) -> str:
+        """Build a concise one-line summary of available Harness adapters and SSH hosts."""
+        engine = self._harness_engine
+        if engine is None:
+            return ""
+        list_adapters = getattr(engine, "list_adapters", None)
+        if not callable(list_adapters):
+            return ""
+        try:
+            adapters = list(list_adapters() or [])
+        except Exception:
+            return ""
+        healthy: list[str] = []
+        ssh_aliases: list[str] = []
+        for info in adapters:
+            if isinstance(info, dict):
+                avail = bool(info.get("available"))
+                aid = str(info.get("adapter") or "").strip()
+                hosts = info.get("ssh_hosts") or []
+            else:
+                avail = bool(getattr(info, "available", False))
+                aid = str(getattr(info, "adapter", "") or "").strip()
+                hosts = getattr(info, "ssh_hosts", None) or []
+            if avail and aid:
+                healthy.append(aid)
+            for host in hosts:
+                alias = (
+                    str(host.get("alias") or "").strip()
+                    if isinstance(host, dict)
+                    else str(getattr(host, "alias", "") or "").strip()
+                )
+                if alias and alias not in ssh_aliases:
+                    ssh_aliases.append(alias)
+        parts: list[str] = []
+        if healthy:
+            parts.append(f"Available adapters: {', '.join(healthy)}.")
+        if ssh_aliases:
+            parts.append(f"SSH hosts: {', '.join(ssh_aliases)}.")
+        return " ".join(parts)
+
+    def _build_system_prompt(self, *, source: str = "chat", user_text: str = "") -> str:
         injected = self.memory.build_injected_context().strip()
         injected_tokens = _estimate_tokens(injected)
         logger.info("memory_injected tokens=%d", injected_tokens)
+        base_prompt = (
+            _HARNESS_COMMANDER_SYSTEM_PROMPT
+            if _is_commander_turn(source, user_text)
+            else _BASE_SYSTEM_PROMPT
+        )
+        if _is_commander_turn(source, user_text):
+            adapters_line = self._commander_adapters_line()
+            if adapters_line:
+                base_prompt = f"{base_prompt}\n\n## Runtime Adapters\n{adapters_line}"
         if not injected:
-            return _BASE_SYSTEM_PROMPT
-        return f"{_BASE_SYSTEM_PROMPT}\n\n## Background Memory\n{injected}"
+            return base_prompt
+        return f"{base_prompt}\n\n## Background Memory\n{injected}"
 
     def _apply_history_cap(self, session: Session, keep_recent: int | None = None) -> None:
         """Sliding window history cap plus compact summary of older turns."""
@@ -1426,6 +1611,7 @@ class AgentLoop:
         on_tool_start: ToolStartHandler | None = None,
         on_tool_end: ToolEndHandler | None = None,
         confirm: ConfirmationCallback | None = None,
+        source: str = "chat",
     ) -> str:
         """Process one user message, execute requested tools, and log the conversation."""
         turn_start = time.perf_counter()
@@ -1447,14 +1633,25 @@ class AgentLoop:
         failed_app_targets_in_turn: set[str] = set()
         unrecovered_failures: dict[str, dict[str, Any]] = {}
         identical_failure_counts: dict[tuple[str, str], int] = {}
+        last_failed_tool_name: str | None = None
+        consecutive_same_tool_failures = 0
         last_snapshot_sig: tuple[Any, ...] | None = None
         consecutive_identical_snapshots = 0
         circuit_breaker = ActionCircuitBreaker()
+
+        is_commander = _is_commander_turn(source, user_text)
+        explicit_gui = _user_explicitly_requested_desktop_gui(user_text)
+        round_limit = (
+            load_commander_max_steps()
+            if (is_commander and not self._explicit_max_tool_rounds)
+            else self.max_tool_rounds
+        )
 
         tools = self.select_tools_for_turn(
             user_text,
             session=session,
             has_image=bool(image_bytes),
+            source=source,
         )
         tools_schema_tokens_est = self._estimate_tools_schema_tokens(tools)
         system_prompt_tokens_est = 0
@@ -1496,7 +1693,9 @@ class AgentLoop:
                     image_mime_type=image_mime_type if image_bytes else None,
                 )
             )
-            system_prompt = await self._run_memory_io(self._build_system_prompt)
+            system_prompt = await self._run_memory_io(
+                lambda: self._build_system_prompt(source=source, user_text=user_text)
+            )
             memory_ms += (time.perf_counter() - mem_pre_start) * 1000.0
             initial_history_messages = len(session.messages)
             initial_history_tokens_est = _estimate_history_tokens(session.messages)
@@ -1521,8 +1720,11 @@ class AgentLoop:
             routing_decision = turn_ctx.routing_decision
 
             # Local-first dispatch of eligible desktop/operator chat turns through TaskPlanner.
+            # Skip desktop TaskPlanner hijack on Harness Commander turns unless the user
+            # explicitly requested interacting with a desktop GUI window/app.
             if (
-                self._has_local_planner()
+                not (is_commander and not explicit_gui)
+                and self._has_local_planner()
                 and is_desktop_operator_goal(user_text, has_image=bool(image_bytes))
                 and routing_decision is not None
                 and routing_decision.route == "local"
@@ -1609,7 +1811,7 @@ class AgentLoop:
                 status = "routing_blocked"
                 return blocked_reply
 
-            for round_idx in range(self.max_tool_rounds):
+            for round_idx in range(round_limit):
                 if round_idx > 0:
                     await self.hook_pipeline.run_on_compaction(
                         HookContext(
@@ -1922,9 +2124,23 @@ class AgentLoop:
                                 "is_error": bool(is_error),
                             }
                         )
-                        if is_error or _detect_tool_failure(call, raw_result, output, is_error):
+                        ro_fail_info = (
+                            _detect_tool_failure(call, raw_result, output, is_error)
+                            if not is_error
+                            else {
+                                "tool": call.name,
+                                "reason": "tool_error",
+                                "detail": output.strip()[:240],
+                            }
+                        )
+                        if ro_fail_info is not None:
                             fail_count = identical_failure_counts.get(call_sig, 0) + 1
                             identical_failure_counts[call_sig] = fail_count
+                            if call_sig[0] == last_failed_tool_name:
+                                consecutive_same_tool_failures += 1
+                            else:
+                                last_failed_tool_name = call_sig[0]
+                                consecutive_same_tool_failures = 1
                             if (
                                 fail_count >= 2
                                 and not is_error
@@ -1945,6 +2161,8 @@ class AgentLoop:
                                     output = _serialize_tool_output(raw_result)
                         else:
                             identical_failure_counts.pop(call_sig, None)
+                            last_failed_tool_name = None
+                            consecutive_same_tool_failures = 0
                         circuit_breaker.record_outcome(
                             call.name,
                             call.arguments,
@@ -1968,6 +2186,61 @@ class AgentLoop:
                             turn_number=session.turn_count,
                         )
                         session.messages.append(tool_msg)
+                        ro_unavail_msg = _detect_adapter_unavailable(raw_result, output)
+                        if ro_unavail_msg is not None:
+                            assistant_tool_msg.tool_calls = list(executed_in_round)
+                            abort_reply = (
+                                "Stopped immediately because the requested adapter is "
+                                f"unavailable: {ro_unavail_msg}"
+                            )
+                            if on_text_delta is not None:
+                                await on_text_delta(abort_reply)
+                            session.messages.append(Message(role="assistant", content=abort_reply))
+                            mem_post_start = time.perf_counter()
+                            await self._run_memory_io(
+                                self.memory.append_daily_turn,
+                                session_id=session.id,
+                                user_text=user_text,
+                                assistant_text=abort_reply,
+                                tool_calls=executed_tool_calls or None,
+                            )
+                            await self._post_turn_memory_hooks(
+                                session=session,
+                                user_text=user_text,
+                            )
+                            memory_ms += (time.perf_counter() - mem_post_start) * 1000.0
+                            session._last_turn_tool_calls = list(executed_tool_calls)  # type: ignore[attr-defined]
+                            status = "adapter_unavailable"
+                            return abort_reply
+                        if ro_fail_info is not None and consecutive_same_tool_failures >= 3:
+                            assistant_tool_msg.tool_calls = list(executed_in_round)
+                            last_err = str(
+                                ro_fail_info.get("detail") or ro_fail_info.get("reason") or "error"
+                            )
+                            abort_reply = (
+                                f"Stopped immediately because tool `{call.name}` failed "
+                                f"{consecutive_same_tool_failures} times in a row. "
+                                f"Last error: {last_err}"
+                            )
+                            if on_text_delta is not None:
+                                await on_text_delta(abort_reply)
+                            session.messages.append(Message(role="assistant", content=abort_reply))
+                            mem_post_start = time.perf_counter()
+                            await self._run_memory_io(
+                                self.memory.append_daily_turn,
+                                session_id=session.id,
+                                user_text=user_text,
+                                assistant_text=abort_reply,
+                                tool_calls=executed_tool_calls or None,
+                            )
+                            await self._post_turn_memory_hooks(
+                                session=session,
+                                user_text=user_text,
+                            )
+                            memory_ms += (time.perf_counter() - mem_post_start) * 1000.0
+                            session._last_turn_tool_calls = list(executed_tool_calls)  # type: ignore[attr-defined]
+                            status = "stall_aborted"
+                            return abort_reply
                         continue
 
                     # Hard click / snapshot-failure circuit breaker & shared HookPipeline guards
@@ -2307,11 +2580,16 @@ class AgentLoop:
                         else:
                             output = _serialize_tool_output(raw_result)
 
-                    # Track repeated identical failures to prevent spinning
+                    # Track repeated identical failures and consecutive same-tool failures
                     step_failure_info = _detect_tool_failure(call, raw_result, output, is_error)
                     if step_failure_info is not None:
                         fail_count = identical_failure_counts.get(call_sig, 0) + 1
                         identical_failure_counts[call_sig] = fail_count
+                        if call_sig[0] == last_failed_tool_name:
+                            consecutive_same_tool_failures += 1
+                        else:
+                            last_failed_tool_name = call_sig[0]
+                            consecutive_same_tool_failures = 1
                         if (
                             not is_error
                             and isinstance(raw_result, dict)
@@ -2332,6 +2610,8 @@ class AgentLoop:
                                 output = _serialize_tool_output(raw_result)
                     else:
                         identical_failure_counts.pop(call_sig, None)
+                        last_failed_tool_name = None
+                        consecutive_same_tool_failures = 0
 
                     # Detect consecutive identical no-progress ui_snapshot spins
                     if is_snapshot_call:
@@ -2436,6 +2716,68 @@ class AgentLoop:
                         session._last_turn_tool_calls = list(executed_tool_calls)  # type: ignore[attr-defined]
                         status = "interrupted"
                         return interrupted_reply
+
+                    # Smart stall detection: abort immediately on adapter_unavailable
+                    unavail_msg = _detect_adapter_unavailable(raw_result, output)
+                    if unavail_msg is not None:
+                        assistant_tool_msg.tool_calls = list(executed_in_round)
+                        abort_reply = (
+                            f"Stopped immediately because the requested adapter is unavailable: "
+                            f"{unavail_msg}"
+                        )
+                        if on_text_delta is not None:
+                            await on_text_delta(abort_reply)
+                        session.messages.append(Message(role="assistant", content=abort_reply))
+                        mem_post_start = time.perf_counter()
+                        await self._run_memory_io(
+                            self.memory.append_daily_turn,
+                            session_id=session.id,
+                            user_text=user_text,
+                            assistant_text=abort_reply,
+                            tool_calls=executed_tool_calls or None,
+                        )
+                        await self._post_turn_memory_hooks(
+                            session=session,
+                            user_text=user_text,
+                        )
+                        memory_ms += (time.perf_counter() - mem_post_start) * 1000.0
+                        session._last_turn_tool_calls = list(executed_tool_calls)  # type: ignore[attr-defined]
+                        status = "adapter_unavailable"
+                        return abort_reply
+
+                    # Smart stall detection: abort immediately after 3 consecutive failures
+                    # of the same tool name (even if arguments vary).
+                    if step_failure_info is not None and consecutive_same_tool_failures >= 3:
+                        assistant_tool_msg.tool_calls = list(executed_in_round)
+                        last_err = str(
+                            step_failure_info.get("detail")
+                            or step_failure_info.get("reason")
+                            or "error"
+                        )
+                        abort_reply = (
+                            f"Stopped immediately because tool `{call.name}` failed "
+                            f"{consecutive_same_tool_failures} times in a row. "
+                            f"Last error: {last_err}"
+                        )
+                        if on_text_delta is not None:
+                            await on_text_delta(abort_reply)
+                        session.messages.append(Message(role="assistant", content=abort_reply))
+                        mem_post_start = time.perf_counter()
+                        await self._run_memory_io(
+                            self.memory.append_daily_turn,
+                            session_id=session.id,
+                            user_text=user_text,
+                            assistant_text=abort_reply,
+                            tool_calls=executed_tool_calls or None,
+                        )
+                        await self._post_turn_memory_hooks(
+                            session=session,
+                            user_text=user_text,
+                        )
+                        memory_ms += (time.perf_counter() - mem_post_start) * 1000.0
+                        session._last_turn_tool_calls = list(executed_tool_calls)  # type: ignore[attr-defined]
+                        status = "stall_aborted"
+                        return abort_reply
 
                     # Fix 4.1(b): Track unrecovered mutating tool failures / unverified outcomes
                     if _is_mutating_tool(call.name, call.arguments):

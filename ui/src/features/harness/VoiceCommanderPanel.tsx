@@ -1,4 +1,4 @@
-import { ArrowUp, Folder, Mic, MicOff, Paperclip, Radio } from "lucide-react";
+import { ArrowUp, Folder, Mic, MicOff, Paperclip, Radio, Trash2 } from "lucide-react";
 import {
   memo,
   useCallback,
@@ -126,6 +126,8 @@ export const VoiceCommanderPanel = memo(function VoiceCommanderPanel({
   const messages = useCleaStore((s) => s.messages);
   const sending = useCleaStore((s) => s.sending);
   const sendMessage = useCleaStore((s) => s.sendMessage);
+  const sessionId = useCleaStore((s) => s.sessionId);
+  const newSession = useCleaStore((s) => s.newSession);
 
   const {
     mode,
@@ -172,7 +174,7 @@ export const VoiceCommanderPanel = memo(function VoiceCommanderPanel({
 
     setDraft("");
     setAttachments([]);
-    void sendMessage(prompt, image, { preserveView: true });
+    void sendMessage(prompt, image, { preserveView: true, source: "harness_commander" });
   }, [sending, draft, attachments, activeWorkspacePath, sendMessage]);
 
   const handleSpawnWithAttachments = useCallback(() => {
@@ -273,39 +275,59 @@ export const VoiceCommanderPanel = memo(function VoiceCommanderPanel({
           </span>
         </div>
 
-        <div
-          role="group"
-          aria-label="Voice input mode"
-          className="inline-flex shrink-0 items-center rounded-md border border-[var(--border)] bg-[var(--bg-subtle)] p-0.5"
-        >
-          <button
+        <div className="flex shrink-0 items-center gap-1.5">
+          <Button
             type="button"
-            aria-pressed={mode === "ptt"}
-            onClick={() => setMode("ptt")}
-            data-testid="commander-mode-ptt"
-            className={cn(
-              "rounded px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer",
-              mode === "ptt"
-                ? "bg-[var(--surface-elevated)] text-[var(--text)] shadow-2xs"
-                : "text-[var(--text-subtle)] hover:text-[var(--text)]",
-            )}
+            variant="ghost"
+            size="icon"
+            disabled={sending || (!hasFeedItems && !sessionId)}
+            onClick={() => {
+              setDraft("");
+              setAttachments([]);
+              void newSession({ preserveView: true, clearVoice: true });
+            }}
+            aria-label="Clear commander chat"
+            title="Clear chat and start a new session"
+            data-testid="commander-clear-chat"
+            className="h-6.5 w-6.5 text-[var(--text-muted)] hover:text-[var(--danger)]"
           >
-            PTT
-          </button>
-          <button
-            type="button"
-            aria-pressed={mode === "always_on"}
-            onClick={() => setMode("always_on")}
-            data-testid="commander-mode-always-on"
-            className={cn(
-              "rounded px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer",
-              mode === "always_on"
-                ? "bg-[var(--surface-elevated)] text-[var(--text)] shadow-2xs"
-                : "text-[var(--text-subtle)] hover:text-[var(--text)]",
-            )}
+            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+          </Button>
+
+          <div
+            role="group"
+            aria-label="Voice input mode"
+            className="inline-flex shrink-0 items-center rounded-md border border-[var(--border)] bg-[var(--bg-subtle)] p-0.5"
           >
-            Always-On
-          </button>
+            <button
+              type="button"
+              aria-pressed={mode === "ptt"}
+              onClick={() => setMode("ptt")}
+              data-testid="commander-mode-ptt"
+              className={cn(
+                "rounded px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer",
+                mode === "ptt"
+                  ? "bg-[var(--surface-elevated)] text-[var(--text)] shadow-2xs"
+                  : "text-[var(--text-subtle)] hover:text-[var(--text)]",
+              )}
+            >
+              PTT
+            </button>
+            <button
+              type="button"
+              aria-pressed={mode === "always_on"}
+              onClick={() => setMode("always_on")}
+              data-testid="commander-mode-always-on"
+              className={cn(
+                "rounded px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer",
+                mode === "always_on"
+                  ? "bg-[var(--surface-elevated)] text-[var(--text)] shadow-2xs"
+                  : "text-[var(--text-subtle)] hover:text-[var(--text)]",
+              )}
+            >
+              Always-On
+            </button>
+          </div>
         </div>
       </header>
 

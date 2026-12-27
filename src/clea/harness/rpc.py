@@ -15,6 +15,8 @@ from clea.core.protocol import (
     HarnessRunApproveResult,
     HarnessRunCancelResult,
     HarnessRunCreateResult,
+    HarnessRunDeleteResult,
+    HarnessRunsClearResult,
     HarnessRunSetModeResult,
     HarnessRunSteerResult,
 )
@@ -35,6 +37,8 @@ HARNESS_METHODS: frozenset[str] = HARNESS_READONLY_METHODS | frozenset(
         "harness.run_create",
         "harness.run_steer",
         "harness.run_cancel",
+        "harness.run_delete",
+        "harness.runs_clear",
         "harness.run_set_mode",
         "harness.run_approve",
         "harness.checkpoint_rollback",
@@ -122,6 +126,30 @@ async def _handle_run_cancel(daemon: Any, conn: Any, req: Any) -> None:
         reason=req.params.reason,
     )
     await daemon._respond(conn.ws, req, HarnessRunCancelResult.model_validate(out))
+
+
+async def _handle_run_delete(daemon: Any, conn: Any, req: Any) -> None:
+    out = await daemon.harness_engine.delete_run(req.params.run_id)
+    daemon._audit_log(
+        "harness_run_delete",
+        run_id=req.params.run_id,
+        deleted=bool(out.get("deleted")),
+    )
+    result_model = METHOD_RESULTS.get("harness.run_delete", HarnessRunDeleteResult)
+    await daemon._respond(conn.ws, req, result_model.model_validate(out))
+
+
+async def _handle_runs_clear(daemon: Any, conn: Any, req: Any) -> None:
+    out = await daemon.harness_engine.clear_runs(
+        include_active=bool(req.params.include_active),
+    )
+    daemon._audit_log(
+        "harness_runs_clear",
+        include_active=bool(req.params.include_active),
+        deleted_count=int(out.get("deleted_count", 0)),
+    )
+    result_model = METHOD_RESULTS.get("harness.runs_clear", HarnessRunsClearResult)
+    await daemon._respond(conn.ws, req, result_model.model_validate(out))
 
 
 async def _handle_run_set_mode(daemon: Any, conn: Any, req: Any) -> None:
@@ -277,6 +305,8 @@ _HANDLERS = {
     "harness.run_create": _handle_run_create,
     "harness.run_steer": _handle_run_steer,
     "harness.run_cancel": _handle_run_cancel,
+    "harness.run_delete": _handle_run_delete,
+    "harness.runs_clear": _handle_runs_clear,
     "harness.run_set_mode": _handle_run_set_mode,
     "harness.run_approve": _handle_run_approve,
     "harness.checkpoint_diff": _handle_checkpoint_diff,

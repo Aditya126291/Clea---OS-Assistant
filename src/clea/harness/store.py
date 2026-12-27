@@ -20,6 +20,11 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from clea.harness.cli_runner import (
+    format_ssh_workspace_uri,
+    is_ssh_workspace_uri,
+    parse_ssh_workspace_uri,
+)
 from clea.paths import default_data_dir
 from clea.tools.registry import (
     _sanitize_audit_arguments,
@@ -137,6 +142,9 @@ def _normalize_project_path(raw_path: str) -> str:
     cleaned = raw_path.strip()
     if not cleaned:
         raise ValueError("Project path must not be empty")
+    if is_ssh_workspace_uri(cleaned):
+        host, remote_path = parse_ssh_workspace_uri(cleaned)
+        return format_ssh_workspace_uri(host, remote_path)
     return str(Path(cleaned).expanduser().resolve(strict=False))
 
 
@@ -320,7 +328,7 @@ class HarnessEventStore:
                         source_chat_session_id TEXT,
                         goal TEXT NOT NULL,
                         steps_taken INTEGER NOT NULL DEFAULT 0,
-                        max_steps INTEGER NOT NULL DEFAULT 12,
+                        max_steps INTEGER NOT NULL DEFAULT 35,
                         goal_verified INTEGER,
                         verification_scope TEXT NOT NULL DEFAULT 'dispatch_only',
                         input_tokens INTEGER NOT NULL DEFAULT 0,
@@ -435,7 +443,7 @@ class HarnessEventStore:
         workspace_path: str | None = None,
         branch_name: str | None = None,
         source_chat_session_id: str | None = None,
-        max_steps: int = 12,
+        max_steps: int = 35,
     ) -> dict[str, Any]:
         """Insert a new ``harness_runs`` row and return its projection dict."""
         self.ensure_schema()
@@ -479,7 +487,7 @@ class HarnessEventStore:
                     provider_route,
                     source_chat_session_id,
                     safe_goal,
-                    max(1, int(max_steps)),
+                    max(0, int(max_steps)),
                     now,
                     now,
                 ),
@@ -495,6 +503,43 @@ class HarnessEventStore:
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM harness_runs WHERE run_id = ?", (run_id,)).fetchone()
         return _row_to_run_dict(row) if row is not None else None
+
+    def delete_run(self, run_id: str) -> bool:
+        """Delete one ``harness_runs`` row (cascading events and checkpoints)."""
+        self.ensure_schema()
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM harness_runs WHERE run_id = ?", (run_id,))
+            if cur.rowcount <= 0:
+                return False
+            self._bump_global_seq_locked(conn)
+            return True
+
+    def clear_runs(self, *, include_active: bool = False) -> list[str]:
+        """Delete terminal runs (or all runs when ``include_active=True``).
+
+        Returns the list of deleted ``run_id`` values.
+        """
+        self.ensure_schema()
+        with self._connect() as conn:
+            if include_active:
+                rows = conn.execute("SELECT run_id FROM harness_runs").fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT run_id FROM harness_runs
+                    WHERE status IN ('succeeded', 'failed', 'cancelled')
+                    """
+                ).fetchall()
+            deleted_ids = [str(r["run_id"]) for r in rows]
+            if not deleted_ids:
+                return []
+            placeholders = ", ".join("?" for _ in deleted_ids)
+            conn.execute(
+                f"DELETE FROM harness_runs WHERE run_id IN ({placeholders})",  # noqa: S608
+                deleted_ids,
+            )
+            self._bump_global_seq_locked(conn)
+            return deleted_ids
 
     def list_runs(self, *, limit: int = 50) -> tuple[list[dict[str, Any]], int]:
         """Return ``(runs, global_seq)`` ordered by most recently updated first."""
@@ -901,17 +946,25 @@ class HarnessEventStore:
         explicit_name = (
             _sanitize_audit_string(name.strip()) if isinstance(name, str) and name.strip() else None
         )
-        default_name = _sanitize_audit_string(Path(norm_path).name or norm_path)
+        if is_ssh_workspace_uri(norm_path):
+            host, remote_path = parse_ssh_workspace_uri(norm_path)
+            if remote_path and remote_path not in ("/", "~"):
+                base = remote_path.rstrip("/").rsplit("/", 1)[-1]
+                default_name = _sanitize_audit_string(f"{host}:{base}" if base else host)
+            else:
+                default_name = _sanitize_audit_string(host)
+        else:
+            default_name = _sanitize_audit_string(Path(norm_path).name or norm_path)
         now = _utc_now_iso()
         with self._connect() as conn:
-            if os.name == "nt":
+            if is_ssh_workspace_uri(norm_path) or os.name != "nt":
                 existing = conn.execute(
-                    "SELECT * FROM harness_projects WHERE LOWER(path) = LOWER(?)",
+                    "SELECT * FROM harness_projects WHERE path = ?",
                     (norm_path,),
                 ).fetchone()
             else:
                 existing = conn.execute(
-                    "SELECT * FROM harness_projects WHERE path = ?",
+                    "SELECT * FROM harness_projects WHERE LOWER(path) = LOWER(?)",
                     (norm_path,),
                 ).fetchone()
 

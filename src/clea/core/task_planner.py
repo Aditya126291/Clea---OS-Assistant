@@ -93,6 +93,11 @@ _PLANNER_REGISTRY_ALLOWLIST: tuple[str, ...] = (
     "open_path_or_url",
     "search_files",
     "manage_file",
+    "write_file",
+    "read_file",
+    "edit_file",
+    "list_directory",
+    "run_shell_command",
     "inspect_git_workspace",
     "set_timer",
     "set_reminder",
@@ -128,6 +133,11 @@ _FILE_TOOL_GROUP: frozenset[str] = frozenset(
         "open_path_or_url",
         "search_files",
         "manage_file",
+        "write_file",
+        "read_file",
+        "edit_file",
+        "list_directory",
+        "run_shell_command",
         "inspect_git_workspace",
     }
 )
@@ -186,6 +196,13 @@ _PLANNER_OPTIONAL_TOOL_GROUPS: tuple[tuple[frozenset[str], frozenset[str]], ...]
                 "report",
                 "resume",
                 "save",
+                "create",
+                "write",
+                "html",
+                "script",
+                "code",
+                "command",
+                "shell",
             }
         ),
     ),
@@ -287,6 +304,9 @@ _DETERMINISTIC_LOCAL_MUTATING_TOOLS: frozenset[str] = frozenset(
         "save_clipboard_to_file",
         "open_path_or_url",
         "manage_file",
+        "write_file",
+        "edit_file",
+        "run_shell_command",
         "set_timer",
         "set_reminder",
     }
@@ -308,6 +328,9 @@ _MUTATING_DESKTOP_TOOLS: frozenset[str] = frozenset(
         "save_clipboard_to_file",
         "open_path_or_url",
         "manage_file",
+        "write_file",
+        "edit_file",
+        "run_shell_command",
         "set_timer",
         "set_reminder",
     }
@@ -340,6 +363,10 @@ _PLANNER_SYSTEM_PROMPT = (
     "(`open_url`, `open_or_focus_app`, `manage_window`, `system_control`, `control_system`, "
     "`control_media_volume`, `save_clipboard_to_file`, or an MCP tool) accomplishes the goal "
     "directly.\n"
+    "- **Background-first for files & shell commands:** For creating, reading, or editing files "
+    "or running shell commands, ALWAYS use silent background tools (`write_file`, `edit_file`, "
+    "`read_file`, `list_directory`, `run_shell_command`)—NEVER open Notepad or click GUI buttons "
+    "to create or save files.\n"
     "- **Parallelize & batch:** Emit independent read-only calls together in one turn, and group "
     "deterministic micro-sequences (<= 6 steps, e.g. click -> type -> press Enter) into ONE "
     "`ui_batch` call instead of separate round-trips.\n"
@@ -370,6 +397,9 @@ _COMPACT_PLANNER_SYSTEM_PROMPT = (
     "click returns `view_changed: false`, IMMEDIATELY call "
     "`locate_visual_target(target_description, app_name?, action='click')`.\n"
     "Hard rules:\n"
+    "- For creating/editing/reading files or running commands, ALWAYS use silent background "
+    "tools (`write_file`, `edit_file`, `read_file`, `list_directory`, `run_shell_command`)—"
+    "never open Notepad or click GUI buttons to create/save files.\n"
     "- Never use raw coordinates (`click_at`) or blind `type_text` without targeting a "
     "grounded ref (`b#`/`e#`/`o#`/`v#`).\n"
     "- On `stale_ref: true`, call `ui_snapshot` once to refresh refs instead of retrying the "
@@ -381,6 +411,15 @@ _COMPACT_PLANNER_SYSTEM_PROMPT = (
     "- Once all requested actions succeed with `goal_verified: true`, stop calling tools and "
     "end with ONE concise spoken-friendly sentence."
 )
+
+
+def _detect_adapter_unavailable_dict(result_dict: dict[str, Any]) -> str | None:
+    """Return an error summary if *result_dict* signals ``adapter_unavailable``."""
+    for key in ("error", "reason", "status"):
+        val = result_dict.get(key)
+        if isinstance(val, str) and "adapter_unavailable" in val.lower():
+            return str(result_dict.get("message") or result_dict.get("error") or val).strip()
+    return None
 
 
 def resolve_planner_model(model: str | None = None) -> str:
@@ -1091,7 +1130,7 @@ class TaskPlanner:
         self._on_cancel_inflight = on_cancel_inflight
         self._audit = audit_logger
         self._confirm_callback = confirm_callback
-        self._default_max_steps = max(1, min(20, int(max_steps)))
+        self._default_max_steps = max(1, min(200, int(max_steps)))
         self._max_mcp_tools = max(1, min(DEFAULT_MAX_MCP_TOOLS, int(max_mcp_tools)))
         self._max_consecutive_noops = max(1, int(max_consecutive_noops))
         self.policy_engine = policy_engine or RuntimePolicyEngine(
@@ -1317,7 +1356,7 @@ class TaskPlanner:
         """Execute a stateless multi-step goal and return one verified ``TaskRunResult``."""
         tid = (task_id or "").strip() or new_id()
         step_budget = (
-            max(1, min(20, int(max_steps))) if max_steps is not None else self._default_max_steps
+            max(1, min(200, int(max_steps))) if max_steps is not None else self._default_max_steps
         )
         running = _RunningTask(task_id=tid, goal=goal.strip(), max_steps=step_budget)
         self._active_tasks[tid] = running
@@ -1361,6 +1400,8 @@ class TaskPlanner:
         consecutive_unchanged_cycles = 0
         noop_target_counts: dict[tuple[str, str], int] = {}
         readonly_failure_counts: dict[tuple[str, str], int] = {}
+        last_failed_tool_name: str | None = None
+        consecutive_same_tool_failures = 0
         last_snapshot_progress_sig: tuple[Any, ...] | None = None
         consecutive_identical_snapshots = 0
         soft_blocked_snapshot_warned = False
@@ -2062,6 +2103,87 @@ class TaskPlanner:
                     or result_dict.get("ok") is False
                     or (call.name == "locate_visual_target" and result_dict.get("found") is False)
                 )
+
+                # Smart stall detection: immediate abort on adapter_unavailable
+                unavail_reason = _detect_adapter_unavailable_dict(result_dict)
+                if unavail_reason is not None:
+                    abort_summary = (
+                        f"Stopped immediately because adapter is unavailable during {call.name}: "
+                        f"{unavail_reason}"
+                    )
+                    res = TaskRunResult(
+                        ok=False,
+                        task_id=tid,
+                        status="failed",
+                        goal_verified=False,
+                        verification_scope=last_verification_scope,
+                        summary=abort_summary,
+                        steps_taken=running.steps_taken,
+                        used_tiers=list(running.used_tiers),
+                        abort_reason="adapter_unavailable",
+                        error=unavail_reason,
+                    )
+                    await self._emit_progress(
+                        TaskProgressData(
+                            task_id=tid,
+                            status="failed",
+                            step=running.steps_taken,
+                            max_steps=step_budget,
+                            tier=tier,
+                            tool=call.name,
+                            summary=abort_summary,
+                            goal_verified=False,
+                        )
+                    )
+                    return res
+
+                # Smart 3-strike same-tool consecutive failure guard (independent of arg tweaks)
+                if tool_failed:
+                    if call.name == last_failed_tool_name:
+                        consecutive_same_tool_failures += 1
+                    else:
+                        last_failed_tool_name = call.name
+                        consecutive_same_tool_failures = 1
+                    if consecutive_same_tool_failures >= 3:
+                        last_err = str(
+                            result_dict.get("error")
+                            or result_dict.get("message")
+                            or result_dict.get("status")
+                            or "tool error"
+                        ).strip()
+                        abort_summary = (
+                            f"Stopped after tool '{call.name}' failed "
+                            f"{consecutive_same_tool_failures} times in a row. "
+                            f"Last error: {last_err}"
+                        )
+                        res = TaskRunResult(
+                            ok=False,
+                            task_id=tid,
+                            status="failed",
+                            goal_verified=False,
+                            verification_scope=last_verification_scope,
+                            summary=abort_summary,
+                            steps_taken=running.steps_taken,
+                            used_tiers=list(running.used_tiers),
+                            abort_reason="consecutive_tool_failure_stall",
+                            error=last_err,
+                        )
+                        await self._emit_progress(
+                            TaskProgressData(
+                                task_id=tid,
+                                status="failed",
+                                step=running.steps_taken,
+                                max_steps=step_budget,
+                                tier=tier,
+                                tool=call.name,
+                                summary=abort_summary,
+                                goal_verified=False,
+                            )
+                        )
+                        return res
+                else:
+                    last_failed_tool_name = None
+                    consecutive_same_tool_failures = 0
                 is_repeated_unchanged_action = (
                     last_snapshot_state_sig is not None
                     and unchanged_action_cycle_counts.get(

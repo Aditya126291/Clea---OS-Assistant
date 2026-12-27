@@ -4,8 +4,10 @@ import {
   Maximize2,
   PanelRight,
   Plus,
+  RefreshCw,
   Search,
   Terminal,
+  Trash2,
   X,
 } from "lucide-react";
 import { useCallback, useMemo } from "react";
@@ -81,6 +83,7 @@ export function HarnessWorkspace({
   const gridFilter = useHarnessGridFilter();
   const focusedRunId = useHarnessFocusedRunId();
   const activeRunId = useHarnessStore((s) => s.activeRunId);
+  const shellLoading = useHarnessStore((s) => s.shellLoading);
   const searchQuery = useHarnessSearchQuery();
   const draftModelRoute = useHarnessStore((s) => s.draft.modelRoute);
   const draftPermissionMode = useHarnessStore((s) => s.draft.permissionMode);
@@ -91,6 +94,9 @@ export function HarnessWorkspace({
   const setSearchQuery = useHarnessStore((s) => s.setSearchQuery);
   const setSelectedNav = useHarnessStore((s) => s.setSelectedNav);
   const setDraft = useHarnessStore((s) => s.setDraft);
+  const loadShellSnapshot = useHarnessStore((s) => s.loadShellSnapshot);
+  const loadAdapters = useHarnessStore((s) => s.loadAdapters);
+  const clearRuns = useHarnessStore((s) => s.clearRuns);
   const setCommandPaletteOpen = useCleaStore((s) => s.setCommandPaletteOpen);
 
   const { counts, filteredRunIds } = useMemo(() => {
@@ -304,6 +310,46 @@ export function HarnessWorkspace({
                   <span className="hidden sm:inline">Focus</span>
                 </button>
               </div>
+
+              <Button
+                size="icon"
+                variant="outline"
+                disabled={shellLoading}
+                onClick={() => {
+                  void loadShellSnapshot();
+                  void loadAdapters();
+                }}
+                aria-label="Refresh agents"
+                title="Refresh agents and runtimes"
+                data-testid="harness-refresh-agents"
+                className="h-7 w-7 text-[var(--text-muted)] hover:text-[var(--text)]"
+              >
+                <RefreshCw
+                  className={cn("h-3.5 w-3.5", shellLoading && "animate-spin")}
+                  aria-hidden="true"
+                />
+              </Button>
+
+              {counts.all > 0 && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => void clearRuns(counts.completed === 0)}
+                  aria-label={counts.completed > 0 ? "Clear finished agents" : "Clear all agents"}
+                  title={
+                    counts.completed > 0
+                      ? "Clear finished/idle headless CLI runs"
+                      : "Stop and remove all agents"
+                  }
+                  data-testid="harness-clear-agents"
+                  className="h-7 gap-1 px-2 text-xs text-[var(--text-muted)] hover:text-[var(--danger)]"
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span className="hidden sm:inline">
+                    {counts.completed > 0 ? "Clear" : "Clear All"}
+                  </span>
+                </Button>
+              )}
 
               <Button
                 size="sm"

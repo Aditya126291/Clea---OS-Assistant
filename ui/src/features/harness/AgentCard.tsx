@@ -10,6 +10,7 @@ import {
   ShieldQuestion,
   Square,
   Terminal,
+  Trash2,
   X,
 } from "lucide-react";
 import {
@@ -65,6 +66,8 @@ function deriveCardStatus(
       return { label: "Needs Approval", dotClass: "bg-[var(--warning)]" };
     case "awaiting_plan":
       return { label: "Plan", dotClass: "bg-[var(--ring)]" };
+    case "paused":
+      return { label: "Paused (step limit)", dotClass: "bg-[var(--warning)]" };
     case "succeeded":
       return isExternalCliAdapter(adapter)
         ? { label: "Idle", dotClass: "bg-[var(--success)]" }
@@ -249,6 +252,7 @@ export const AgentCard = memo(function AgentCard({
   const ensureRunSnapshot = useHarnessStore((s) => s.ensureRunSnapshot);
   const loadOlderHistory = useHarnessStore((s) => s.loadOlderHistory);
   const cancelRun = useHarnessStore((s) => s.cancelRun);
+  const deleteRun = useHarnessStore((s) => s.deleteRun);
   const steerRun = useHarnessStore((s) => s.steerRun);
   const approveRun = useHarnessStore((s) => s.approveRun);
   const setRunMode = useHarnessStore((s) => s.setRunMode);
@@ -410,6 +414,17 @@ export const AgentCard = memo(function AgentCard({
               <Square className="h-3 w-3 fill-current" aria-hidden="true" />
             </Button>
           )}
+          <Button
+            size="icon"
+            variant="ghost"
+            onClick={() => void deleteRun(runId)}
+            aria-label="Remove agent"
+            title={isTerminal ? "Remove agent" : "Stop and remove agent"}
+            data-testid={`agent-card-remove-${runId}`}
+            className="h-6 w-6 text-[var(--text-muted)] hover:text-[var(--danger)]"
+          >
+            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+          </Button>
         </div>
       </header>
 
@@ -526,7 +541,9 @@ export const AgentCard = memo(function AgentCard({
             disabled={!canSteer || Boolean(steerStatus?.pending)}
             placeholder={
               canSteer
-                ? `Message ${run.title || adapterLabel}…`
+                ? run.status === "paused"
+                  ? "Step limit reached — message to continue…"
+                  : `Message ${run.title || adapterLabel}…`
                 : "Completed — spawn a new agent to continue"
             }
             aria-label={`Message ${run.title || run.run_id}`}

@@ -15,6 +15,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from clea.config import load_harness_max_steps
 from clea.core.hooks import (
     ArgValidationHook,
     EscalationHintHook,
@@ -61,6 +62,8 @@ from clea.core.protocol import (
     HarnessPermissionMode,
     HarnessProject,
     HarnessRunCreateParams,
+    HarnessRunDeletedData,
+    HarnessRunDeletedEvent,
     HarnessRunHistoryPageResult,
     HarnessRunSnapshotResult,
     HarnessRunStatus,
@@ -88,8 +91,11 @@ from clea.harness.cli_runner import (
     WhichFn,
     discover_cli_adapters,
     format_prompt_with_attachments,
+    format_ssh_workspace_uri,
     get_adapter_descriptor,
     is_external_cli_adapter,
+    is_ssh_workspace_uri,
+    parse_ssh_workspace_uri,
     run_cli_adapter,
 )
 from clea.harness.coalescer import DEFAULT_DELTA_FLUSH_INTERVAL_S, DeltaCoalescer
@@ -118,7 +124,9 @@ _UIA_TOOLS: frozenset[str] = frozenset(
     {"ui_snapshot", "ui_act", "ui_batch", "gui_action", "click_ui_element", "inspect_ui_elements"}
 )
 _VISION_TOOLS: frozenset[str] = frozenset({"locate_visual_target", "inspect_screen"})
-_FILE_TOOLS: frozenset[str] = frozenset({"manage_file", "search_files", "read_document"})
+_FILE_TOOLS: frozenset[str] = frozenset(
+    {"manage_file", "search_files", "read_document", "read_file", "list_directory"}
+)
 
 
 def _utc_now_iso() -> str:
@@ -130,6 +138,8 @@ def _effect_to_risk_tier(effect: ToolEffect) -> RiskTier:
         return "destructive"
     if effect == "read_only":
         return "read_only"
+    if effect == "command_exec":
+        return "reversible"
     return "reversible"
 
 
@@ -141,6 +151,8 @@ def _classify_item_kind(tool_name: str, arguments: dict[str, Any]) -> HarnessIte
         return "visual_ground"
     if norm in _UIA_TOOLS:
         return "uia_action"
+    if norm in {"write_file", "edit_file"}:
+        return "file_diff"
     if norm == "manage_file" and str(arguments.get("action") or "").lower() in {
         "write",
         "edit",
@@ -149,7 +161,7 @@ def _classify_item_kind(tool_name: str, arguments: dict[str, Any]) -> HarnessIte
         "replace",
     }:
         return "file_diff"
-    if norm in {"run_command", "execute_command", "shell", "powershell"}:
+    if norm in {"run_shell_command", "run_command", "execute_command", "shell", "powershell"}:
         return "command"
     if norm in _FILE_TOOLS:
         return "tool_call"
@@ -304,6 +316,9 @@ class _ActiveRun:
     permission_mode: RuntimePermissionMode
     model_route: HarnessModelRoute
     workspace_root: Path | None
+    workspace_path_str: str | None = None
+    ssh_host: str | None = None
+    remote_path: str | None = None
     planner: TaskPlanner | None = None
     adapter: HarnessAdapterId = "clea_local"
     cli_session_id: str | None = None
@@ -322,6 +337,8 @@ class _ActiveRun:
     cancel_requested: bool = False
     cancel_reason: str = "user_cancelled"
     steps_taken: int = 0
+    step_offset: int = 0
+    turn_step_budget: int | None = None
     last_verification_scope: VerificationScope = "dispatch_only"
     baseline_ref: str | None = None
     turn_index: int = 0
@@ -456,7 +473,11 @@ class HarnessEngine:
             model_route=run_dict["model_route"],
             provider_route=str(run_dict.get("provider_route") or "local"),
             steps_taken=int(run_dict.get("steps_taken") or 0),
-            max_steps=int(run_dict.get("max_steps") or 12),
+            max_steps=(
+                int(run_dict["max_steps"])
+                if run_dict.get("max_steps") is not None
+                else load_harness_max_steps()
+            ),
             token_budget=self._token_budget_for_run(run_dict),
             goal_verified=run_dict.get("goal_verified"),
             verification_scope=run_dict.get("verification_scope") or "dispatch_only",
@@ -590,10 +611,15 @@ class HarnessEngine:
         return [HarnessProject.model_validate(p) for p in self.store.list_projects()]
 
     def add_project(self, path: str, *, name: str | None = None) -> HarnessProject:
-        """Validate an existing local directory and persist it as a Harness project."""
+        """Validate a local directory or SSH workspace URI and persist it as a Harness project."""
         cleaned = (path or "").strip()
         if not cleaned:
             raise ValueError("Project path must not be empty.")
+        if is_ssh_workspace_uri(cleaned):
+            host, remote_path = parse_ssh_workspace_uri(cleaned)
+            canonical = format_ssh_workspace_uri(host, remote_path or None)
+            row = self.store.upsert_project(canonical, name=name)
+            return HarnessProject.model_validate(row)
         resolved = Path(cleaned).expanduser().resolve()
         if not resolved.exists():
             raise ValueError(f"Project directory does not exist: {resolved}")
@@ -1102,14 +1128,19 @@ class HarnessEngine:
         active_ref: list[_ActiveRun | None] | None = None,
     ) -> TaskPlanner:
         async def _on_progress(progress: TaskProgressData) -> None:
+            active_for_prog = active_ref[0] if active_ref else self._runs.get(run_id)
+            offset = active_for_prog.step_offset if active_for_prog is not None else 0
+            total_step = offset + int(progress.step or 0)
+            if active_for_prog is not None:
+                total_step = max(active_for_prog.steps_taken, total_step)
             updated = self.store.update_run(
                 run_id,
-                steps_taken=progress.step,
+                steps_taken=total_step,
                 summary=progress.summary,
             )
             if updated is not None:
                 await self._emit_run_updated(updated)
-            active = active_ref[0] if active_ref else self._runs.get(run_id)
+            active = active_for_prog
             ext_cb = active.external_on_progress if active is not None else None
             if ext_cb is not None:
                 with contextlib.suppress(Exception):
@@ -1186,9 +1217,35 @@ class HarnessEngine:
         adapter: HarnessAdapterId = params.adapter
         is_external = is_external_cli_adapter(adapter)
         attachments_dicts = _normalize_attachments_list(params.attachments)
-        ws_root = (
-            Path(params.workspace_path).expanduser().resolve() if params.workspace_path else None
-        )
+        ssh_host_val: str | None = None
+        remote_path_val: str | None = None
+        workspace_path_str: str | None = None
+        ws_root: Path | None = None
+        if params.ssh_host and params.ssh_host.strip():
+            ssh_uri = format_ssh_workspace_uri(params.ssh_host.strip(), params.remote_path)
+            parsed_host, parsed_remote = parse_ssh_workspace_uri(ssh_uri)
+            ssh_host_val = parsed_host
+            remote_path_val = parsed_remote or None
+            workspace_path_str = ssh_uri
+        elif params.workspace_path and is_ssh_workspace_uri(params.workspace_path):
+            parsed_host, parsed_remote = parse_ssh_workspace_uri(params.workspace_path)
+            ssh_host_val = parsed_host
+            remote_path_val = parsed_remote or None
+            workspace_path_str = format_ssh_workspace_uri(parsed_host, parsed_remote or None)
+        elif params.workspace_path:
+            ws_root = Path(params.workspace_path).expanduser().resolve()
+            workspace_path_str = str(ws_root)
+
+        if is_external:
+            # External CLI adapters run with no Clea tool-step limit (0 = unlimited).
+            effective_max_steps = 0
+        else:
+            effective_max_steps = (
+                params.max_steps
+                if (params.max_steps is not None and params.max_steps > 0)
+                else load_harness_max_steps()
+            )
+
         imode = InteractionMode(params.interaction_mode)
         pmode = RuntimePermissionMode(params.permission_mode)
         if is_external:
@@ -1222,21 +1279,24 @@ class HarnessEngine:
             permission_mode=pmode.value,
             model_route=params.model_route,
             provider_route=provider_route,
-            workspace_path=str(ws_root) if ws_root is not None else None,
+            workspace_path=workspace_path_str,
             branch_name=branch_name,
             source_chat_session_id=params.source_chat_session_id,
-            max_steps=params.max_steps,
+            max_steps=effective_max_steps,
         )
 
         if is_external:
             active = _ActiveRun(
                 run_id=rid,
                 goal=params.goal.strip(),
-                max_steps=params.max_steps,
+                max_steps=effective_max_steps,
                 interaction_mode=imode,
                 permission_mode=pmode,
                 model_route=params.model_route,
                 workspace_root=ws_root,
+                workspace_path_str=workspace_path_str,
+                ssh_host=ssh_host_val,
+                remote_path=remote_path_val,
                 planner=None,
                 adapter=adapter,
                 attachments=attachments_dicts,
@@ -1255,22 +1315,26 @@ class HarnessEngine:
                 interaction_mode=imode,
                 permission_mode=pmode,
                 workspace_root=ws_root,
-                max_steps=params.max_steps,
+                max_steps=effective_max_steps,
                 hook_pipeline=dummy_pipe,
             )
             active = _ActiveRun(
                 run_id=rid,
                 goal=params.goal.strip(),
-                max_steps=params.max_steps,
+                max_steps=effective_max_steps,
                 interaction_mode=imode,
                 permission_mode=pmode,
                 model_route=params.model_route,
                 workspace_root=ws_root,
+                workspace_path_str=workspace_path_str,
+                ssh_host=ssh_host_val,
+                remote_path=remote_path_val,
                 planner=planner,
                 adapter="clea_local",
                 attachments=attachments_dicts,
                 provider_route=provider_route,
                 baseline_ref=baseline_ref,
+                turn_step_budget=effective_max_steps,
             )
             assert active.planner is not None
             active.planner.hook_pipeline = self._build_run_hook_pipeline(active)
@@ -1659,26 +1723,45 @@ class HarnessEngine:
                 ),
             )
 
-        cli_result = await run_cli_adapter(
-            adapter=adapter,
-            prompt=prompt,
-            workspace_dir=active.workspace_root,
-            permission_mode=active.permission_mode.value,
-            interaction_mode=active.interaction_mode.value,
-            resume_session_id=active.cli_session_id,
-            attachments=attachments,
-            callbacks=CliRunCallbacks(
+        next_turn_provider: Callable[[], tuple[str, list[dict[str, Any]]] | None] | None = None
+        if adapter in {"antigravity", "antigravity_ssh"}:
+
+            def _next_turn_provider() -> tuple[str, list[dict[str, Any]]] | None:
+                if active.cancel_requested or not active.queued_cli_turns:
+                    return None
+                return active.queued_cli_turns.pop(0)
+
+            next_turn_provider = _next_turn_provider
+
+        cli_kwargs: dict[str, Any] = {
+            "adapter": adapter,
+            "prompt": prompt,
+            "workspace_dir": active.workspace_root,
+            "permission_mode": active.permission_mode.value,
+            "interaction_mode": active.interaction_mode.value,
+            "resume_session_id": active.cli_session_id,
+            "attachments": attachments,
+            "callbacks": CliRunCallbacks(
                 on_session_id=_on_session_id,
                 on_text_delta=_on_text_delta,
                 on_tool_event=_on_tool_event,
                 on_command_output=_on_command_output,
                 on_usage=_on_usage,
             ),
-            cancel_event=active.cancel_event,
-            spawn_process=self._cli_spawn_process,
-            which=self._cli_which,
-            platform=self._cli_platform,
-        )
+            "cancel_event": active.cancel_event,
+            "spawn_process": self._cli_spawn_process,
+            "which": self._cli_which,
+            "platform": self._cli_platform,
+        }
+        sig_params = inspect.signature(run_cli_adapter).parameters
+        if "ssh_host" in sig_params:
+            cli_kwargs["ssh_host"] = active.ssh_host
+        if "remote_path" in sig_params:
+            cli_kwargs["remote_path"] = active.remote_path
+        if next_turn_provider is not None and "next_turn_provider" in sig_params:
+            cli_kwargs["next_turn_provider"] = next_turn_provider
+
+        cli_result = await run_cli_adapter(**cli_kwargs)
 
         await self.delta_coalescer.flush_run(rid)
         if cmd_item_announced:
@@ -1812,12 +1895,15 @@ class HarnessEngine:
             if active.attachments
             else active.goal
         )
+        run_step_budget = (
+            active.turn_step_budget if active.turn_step_budget is not None else active.max_steps
+        )
         try:
             try:
                 result = await active.planner.run_task(
                     effective_goal,
                     task_id=rid,
-                    max_steps=active.max_steps,
+                    max_steps=run_step_budget,
                 )
             except Exception as first_exc:
                 if _is_local_provider_unreachable(
@@ -1826,7 +1912,7 @@ class HarnessEngine:
                     result = await active.planner.run_task(
                         effective_goal,
                         task_id=rid,
-                        max_steps=active.max_steps,
+                        max_steps=run_step_budget,
                     )
                 else:
                     raise
@@ -1840,7 +1926,7 @@ class HarnessEngine:
                 result = await active.planner.run_task(
                     effective_goal,
                     task_id=rid,
-                    max_steps=active.max_steps,
+                    max_steps=run_step_budget,
                 )
             await self.delta_coalescer.flush_run(rid)
 
@@ -1861,7 +1947,7 @@ class HarnessEngine:
                 updated = self.store.update_run(
                     rid,
                     status=final_status,
-                    steps_taken=max(active.steps_taken, result.steps_taken),
+                    steps_taken=max(active.steps_taken, active.step_offset + result.steps_taken),
                     goal_verified=final_verified,
                     verification_scope=result.verification_scope,
                     summary=summary_text,
@@ -1877,11 +1963,51 @@ class HarnessEngine:
             # Ensure checkpoint capture runs even when TaskPlanner exits via max_steps/error.
             await self._capture_workspace_checkpoint(active)
 
+            total_steps = max(active.steps_taken, active.step_offset + result.steps_taken)
+            active.steps_taken = total_steps
+            duration_ms = int((time.perf_counter() - started) * 1000.0)
+
+            # Clean resumable paused state when Clea Local reaches its step budget.
+            if result.abort_reason == "step_budget_exceeded":
+                paused_summary = (
+                    f"Paused after {total_steps} step(s) because the step limit was reached. "
+                    "Progress has been saved — send a steering/continuation message to keep going."
+                )
+                await self._persist_and_emit_item(
+                    rid,
+                    HarnessTimelineItem(
+                        item_id=f"paused-{new_id()[:8]}",
+                        kind="summary",
+                        status="paused",
+                        title="Step limit reached",
+                        text=paused_summary,
+                        goal_verified=False,
+                        verification_scope=result.verification_scope,
+                        duration_ms=duration_ms,
+                    ),
+                )
+                updated = self.store.update_run(
+                    rid,
+                    status="paused",
+                    steps_taken=total_steps,
+                    goal_verified=False,
+                    verification_scope=result.verification_scope,
+                    summary=paused_summary,
+                    error="step_limit_reached",
+                    finished_at=None,
+                )
+                if updated is not None:
+                    await self._persist_and_emit_run_updated(
+                        rid,
+                        updated,
+                        extra={"step_limit_reached": True},
+                    )
+                return
+
             final_status = "succeeded" if result.status == "succeeded" else "failed"
             summary_text = result.summary or (
                 "Completed run." if result.goal_verified else "Could not verify goal completion."
             )
-            duration_ms = int((time.perf_counter() - started) * 1000.0)
             await self._persist_and_emit_item(
                 rid,
                 HarnessTimelineItem(
@@ -1898,7 +2024,7 @@ class HarnessEngine:
             updated = self.store.update_run(
                 rid,
                 status=final_status,
-                steps_taken=max(active.steps_taken, result.steps_taken),
+                steps_taken=total_steps,
                 goal_verified=result.goal_verified,
                 verification_scope=result.verification_scope,
                 summary=summary_text,
@@ -2021,18 +2147,33 @@ class HarnessEngine:
             assert run_raw is not None
             if active is None:
                 ws_raw = run_raw.get("workspace_path")
-                ws_root = Path(ws_raw).expanduser().resolve() if ws_raw else None
+                ssh_host_val: str | None = None
+                remote_path_val: str | None = None
+                workspace_path_str: str | None = None
+                ws_root: Path | None = None
+                if ws_raw and is_ssh_workspace_uri(str(ws_raw)):
+                    ssh_host_val, parsed_remote = parse_ssh_workspace_uri(str(ws_raw))
+                    remote_path_val = parsed_remote or None
+                    workspace_path_str = format_ssh_workspace_uri(ssh_host_val, remote_path_val)
+                elif ws_raw:
+                    ws_root = Path(str(ws_raw)).expanduser().resolve()
+                    workspace_path_str = str(ws_root)
                 imode = InteractionMode(str(run_raw.get("interaction_mode") or "execute"))
                 pmode = RuntimePermissionMode(str(run_raw.get("permission_mode") or "supervised"))
                 mroute: HarnessModelRoute = run_raw.get("model_route") or "auto"
                 active = _ActiveRun(
                     run_id=run_id,
                     goal=str(run_raw.get("goal") or ""),
-                    max_steps=int(run_raw.get("max_steps") or 12),
+                    max_steps=int(run_raw["max_steps"])
+                    if run_raw.get("max_steps") is not None
+                    else 0,
                     interaction_mode=imode,
                     permission_mode=pmode,
                     model_route=mroute,
                     workspace_root=ws_root,
+                    workspace_path_str=workspace_path_str,
+                    ssh_host=ssh_host_val,
+                    remote_path=remote_path_val,
                     planner=None,
                     adapter=adapter_str,  # type: ignore[arg-type]
                     cli_session_id=run_raw.get("cli_session_id"),
@@ -2072,6 +2213,126 @@ class HarnessEngine:
                 "run_id": run_id,
                 "accepted": True,
                 "message": "Follow-up turn started.",
+            }
+
+        # Resume paused clea_local runs (either in-memory or reconstructed after restart).
+        is_paused = (
+            run_raw is not None
+            and str(run_raw.get("status") or "") == "paused"
+            and (active is None or active.task is None or active.task.done())
+        )
+        if is_paused and run_raw is not None:
+            if active is None:
+                ws_raw = run_raw.get("workspace_path")
+                ws_root = (
+                    Path(str(ws_raw)).expanduser().resolve()
+                    if (ws_raw and not is_ssh_workspace_uri(str(ws_raw)))
+                    else None
+                )
+                imode = InteractionMode(str(run_raw.get("interaction_mode") or "execute"))
+                pmode = RuntimePermissionMode(str(run_raw.get("permission_mode") or "supervised"))
+                mroute = run_raw.get("model_route") or "auto"
+                provider, provider_route = self._select_provider_for_route(run_id, mroute)
+                active = _ActiveRun(
+                    run_id=run_id,
+                    goal=str(run_raw.get("goal") or ""),
+                    max_steps=int(
+                        run_raw["max_steps"]
+                        if run_raw.get("max_steps") is not None
+                        else load_harness_max_steps()
+                    ),
+                    interaction_mode=imode,
+                    permission_mode=pmode,
+                    model_route=mroute,
+                    workspace_root=ws_root,
+                    workspace_path_str=str(ws_raw) if ws_raw else None,
+                    planner=None,
+                    adapter="clea_local",
+                    attachments=list(run_raw.get("attachments") or []),
+                    provider_route=provider_route,
+                    steps_taken=int(run_raw.get("steps_taken") or 0),
+                    turn_index=len(self.store.list_checkpoints(run_id)),
+                )
+                self._runs[run_id] = active
+
+            if turn_attachments:
+                active.attachments = [*active.attachments, *turn_attachments]
+                self.store.update_run(run_id, attachments=active.attachments)
+            effective_instruction = (
+                format_prompt_with_attachments(cleaned, turn_attachments)
+                if turn_attachments
+                else cleaned
+            )
+            await self._persist_and_emit_item(
+                run_id,
+                HarnessTimelineItem(
+                    item_id=f"steer-{new_id()[:8]}",
+                    kind="steering",
+                    status="completed",
+                    title="Continuation instruction",
+                    text=cleaned,
+                    result=(
+                        {"attachments": [a.get("name") for a in turn_attachments]}
+                        if turn_attachments
+                        else None
+                    ),
+                ),
+            )
+
+            fresh_budget = load_harness_max_steps()
+            prior_steps = max(active.steps_taken, int(run_raw.get("steps_taken") or 0))
+            prev_goal = str(run_raw.get("goal") or active.goal or "").strip()
+            prev_summary = str(run_raw.get("summary") or "").strip()
+            active.goal = (
+                f"Previous goal: {prev_goal}\n"
+                f"Progress so far: {prev_summary or 'Paused at step limit.'}\n"
+                f"Continuation instruction: {effective_instruction}"
+            )
+            active.step_offset = prior_steps
+            active.steps_taken = prior_steps
+            active.turn_step_budget = fresh_budget
+            active.max_steps = prior_steps + fresh_budget
+            active.cancel_requested = False
+            active.checkpoint_captured_this_turn = False
+            active.queued_steering.append(cleaned)
+
+            provider, provider_route = self._select_provider_for_route(run_id, active.model_route)
+            active.provider_route = provider_route
+            active.planner = self._make_planner_for_run(
+                run_id=run_id,
+                provider=provider,
+                provider_route=provider_route,
+                model_route=active.model_route,
+                interaction_mode=active.interaction_mode,
+                permission_mode=active.permission_mode,
+                workspace_root=active.workspace_root,
+                max_steps=fresh_budget,
+                hook_pipeline=self._build_run_hook_pipeline(active),
+            )
+            updated = self.store.update_run(
+                run_id,
+                status="running",
+                error=None,
+                finished_at=None,
+                max_steps=active.max_steps,
+                provider_route=provider_route,
+                summary="Resumed paused run with steering instruction.",
+            )
+            if updated is not None:
+                await self._persist_and_emit_run_updated(
+                    run_id,
+                    updated,
+                    extra={"resumed_from_paused": True},
+                )
+            active.task = asyncio.create_task(
+                self._execute_run(active),
+                name=f"harness-run-resume-{run_id[:8]}",
+            )
+            return {
+                "ok": True,
+                "run_id": run_id,
+                "accepted": True,
+                "message": "Resumed paused run with steering instruction.",
             }
 
         if active is None:
@@ -2193,6 +2454,31 @@ class HarnessEngine:
             "status": "cancelled",
             "message": f"Run '{run_id}' cancelled ({active.cancel_reason}).",
         }
+
+    async def delete_run(self, run_id: str) -> dict[str, Any]:
+        """Cancel *run_id* if active, remove cached state and DB rows, and emit deletion event."""
+        if run_id in self._runs:
+            await self.cancel_run(run_id, reason="user_deleted")
+        self._runs.pop(run_id, None)
+        self._artifacts_by_run.pop(run_id, None)
+        self.output_hub.clear_run(run_id)
+        deleted = self.store.delete_run(run_id)
+        if deleted:
+            await self._emit(HarnessRunDeletedEvent(data=HarnessRunDeletedData(run_id=run_id)))
+        return {"ok": True, "run_id": run_id, "deleted": deleted}
+
+    async def clear_runs(self, *, include_active: bool = False) -> dict[str, Any]:
+        """Delete terminal runs (or all runs when ``include_active=True``) and broadcast removal."""
+        if include_active:
+            for rid in list(self._runs.keys()):
+                await self.cancel_run(rid, reason="user_cleared")
+        deleted_ids = self.store.clear_runs(include_active=include_active)
+        for rid in deleted_ids:
+            self._runs.pop(rid, None)
+            self._artifacts_by_run.pop(rid, None)
+            self.output_hub.clear_run(rid)
+            await self._emit(HarnessRunDeletedEvent(data=HarnessRunDeletedData(run_id=rid)))
+        return {"ok": True, "deleted_ids": deleted_ids, "deleted_count": len(deleted_ids)}
 
     async def set_mode(
         self,
@@ -2578,7 +2864,7 @@ class HarnessEngine:
             run_row = self.store.get_run(rid)
             is_paused_plan = (
                 run_row is not None
-                and str(run_row.get("status") or "") == "awaiting_plan"
+                and str(run_row.get("status") or "") in {"awaiting_plan", "paused"}
                 and (active.task is None or active.task.done())
             )
             if is_paused_plan:

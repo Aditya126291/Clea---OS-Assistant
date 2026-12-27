@@ -25,6 +25,8 @@ DEFAULT_ROUTING_MODE: RoutingMode = "local_first"
 DEFAULT_CHAT_DYNAMIC_TOOLS = True
 DEFAULT_CLOUD_MAX_INPUT_TOKENS_PER_RUN = 100_000
 DEFAULT_CLOUD_DAILY_TOKEN_BUDGET = 1_000_000
+DEFAULT_COMMANDER_MAX_STEPS = 15
+DEFAULT_HARNESS_MAX_STEPS = 35
 
 _TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSY_ENV_VALUES = frozenset({"0", "false", "no", "off"})
@@ -111,6 +113,34 @@ class RoutingConfig:
     chat_dynamic_tools: bool = DEFAULT_CHAT_DYNAMIC_TOOLS
     cloud_max_input_tokens_per_run: int = DEFAULT_CLOUD_MAX_INPUT_TOKENS_PER_RUN
     cloud_daily_token_budget: int = DEFAULT_CLOUD_DAILY_TOKEN_BUDGET
+
+
+@dataclass(frozen=True, slots=True)
+class StepBudgetConfig:
+    """Resolved default step budgets for TaskPlanner commander and harness runs."""
+
+    commander_max_steps: int = DEFAULT_COMMANDER_MAX_STEPS
+    harness_max_steps: int = DEFAULT_HARNESS_MAX_STEPS
+
+
+def load_commander_max_steps() -> int:
+    """Resolve commander step budget from ``CLEA_COMMANDER_MAX_STEPS`` (default 15, >= 1)."""
+    val = _parse_optional_int("CLEA_COMMANDER_MAX_STEPS")
+    return max(1, val) if val is not None else DEFAULT_COMMANDER_MAX_STEPS
+
+
+def load_harness_max_steps() -> int:
+    """Resolve harness step budget from ``CLEA_HARNESS_MAX_STEPS`` (default 35, >= 1)."""
+    val = _parse_optional_int("CLEA_HARNESS_MAX_STEPS")
+    return max(1, val) if val is not None else DEFAULT_HARNESS_MAX_STEPS
+
+
+def load_step_budget_config() -> StepBudgetConfig:
+    """Load resolved commander and harness step budgets from environment variables."""
+    return StepBudgetConfig(
+        commander_max_steps=load_commander_max_steps(),
+        harness_max_steps=load_harness_max_steps(),
+    )
 
 
 def load_routing_config() -> RoutingConfig:

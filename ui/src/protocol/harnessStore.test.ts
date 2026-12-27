@@ -1,11 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { WebSocketLike } from "./client";
 import {
+  canSteerHarnessRun,
   flushCommandOutputQueue,
+  isTerminalHarnessStatus,
   MAX_COMMAND_BUFFER_BYTES,
   setHarnessClient,
   useHarnessStore,
 } from "./harnessStore";
+import {
+  formatSshWorkspaceUri,
+  isSshWorkspaceUri,
+  parseSshWorkspaceUri,
+  workspaceBasename,
+} from "@/features/harness/harnessHelpers";
 import { useCleaStore } from "./store";
 import type { HarnessRunSummary, HarnessTimelineItem } from "./types";
 
@@ -879,5 +887,280 @@ describe("useHarnessStore", () => {
     await useHarnessStore.getState().ensureRunSnapshot("run-cli");
     expect(sock.sent.filter((r) => r.method === "harness.run_snapshot")).toHaveLength(1);
     expect(useHarnessStore.getState().itemIdsByRun["run-cli"]).toEqual(["it-cli-1"]);
+  });
+
+  it("defaults maxSteps to 35 for clea_local, omits max_steps for external CLIs, forwards ssh_host/remote_path, and handles paused status and SSH URIs", async () => {
+    expect(useHarnessStore.getState().draft.maxSteps).toBe(35);
+    expect(isTerminalHarnessStatus("paused")).toBe(false);
+    expect(canSteerHarnessRun(makeRun({ adapter: "clea_local", status: "paused" }))).toBe(true);
+
+    expect(isSshWorkspaceUri("ssh://devbox/home/dev/repo")).toBe(true);
+    expect(isSshWorkspaceUri("/local/repo")).toBe(false);
+    expect(parseSshWorkspaceUri("ssh://devbox/home/dev/repo")).toEqual({
+      host: "devbox",
+      remotePath: "/home/dev/repo",
+    });
+    expect(parseSshWorkspaceUri("ssh://devbox/~/repo")).toEqual({
+      host: "devbox",
+      remotePath: "~/repo",
+    });
+    expect(formatSshWorkspaceUri("devbox", "/home/dev/repo")).toBe("ssh://devbox/home/dev/repo");
+    expect(workspaceBasename("ssh://devbox/home/dev/repo")).toBe("devbox:repo");
+    expect(workspaceBasename("ssh://devbox")).toBe("devbox");
+
+    const sock = new DeferredSocket();
+    useCleaStore.getState().connect({
+      resolveConnection: async () => ({
+        ok: true,
+        info: { token: "tok", wsUrl: "ws://127.0.0.1:8765" },
+      }),
+      createWebSocket: () => sock,
+    });
+    await flushMicrotasks();
+    sock.open();
+    await flushMicrotasks();
+    sock.sent.length = 0;
+
+    // 1. clea_local sends max_steps: 35
+    const localPromise = useHarnessStore.getState().createRun({
+      goal: "Local task",
+      adapter: "clea_local",
+    });
+    await flushMicrotasks();
+    const localReq = sock.sent.find((r) => r.method === "harness.run_create");
+    expect(localReq?.params?.max_steps).toBe(35);
+    sock.respond(localReq!.id, {
+      ok: true,
+      run: makeRun({ run_id: "run-loc", adapter: "clea_local", max_steps: 35, latest_seq: 1 }),
+    });
+    await localPromise;
+
+    // 2. antigravity_ssh omits max_steps and forwards ssh_host + remote_path
+    sock.sent.length = 0;
+    const sshPromise = useHarnessStore.getState().createRun({
+      goal: "Remote task",
+      adapter: "antigravity_ssh",
+      workspace_path: "ssh://devbox/home/dev/repo",
+      ssh_host: "devbox",
+      remote_path: "/home/dev/repo",
+    });
+    await flushMicrotasks();
+    const sshReq = sock.sent.find((r) => r.method === "harness.run_create");
+    expect(sshReq?.params?.max_steps).toBeUndefined();
+    expect(sshReq?.params?.ssh_host).toBe("devbox");
+    expect(sshReq?.params?.remote_path).toBe("/home/dev/repo");
+    expect(sshReq?.params?.workspace_path).toBe("ssh://devbox/home/dev/repo");
+    sock.respond(sshReq!.id, {
+      ok: true,
+      run: makeRun({
+        run_id: "run-ssh",
+        adapter: "antigravity_ssh",
+        max_steps: 0,
+        latest_seq: 1,
+      }),
+    });
+    await sshPromise;
+
+    // 3. chat.send wires source: "harness_commander" when provided
+    sock.sent.length = 0;
+    useCleaStore.setState({ sessionId: "sess-cmd", sending: false });
+    const chatPromise = useCleaStore.getState().sendMessage("Status?", undefined, {
+      preserveView: true,
+      source: "harness_commander",
+    });
+    await flushMicrotasks();
+    const chatReq = sock.sent.find((r) => r.method === "chat.send");
+    expect(chatReq?.params).toEqual({ text: "Status?", source: "harness_commander" });
+    sock.respond(chatReq!.id, { ok: true, text: "All good", tool_calls: [] });
+    await chatPromise;
+  });
+
+  it("prunes all per-run state, orphaned items, and command buffers on deleteRun, clearRuns, and harness.run_deleted", async () => {
+    const sock = new DeferredSocket();
+    useCleaStore.getState().connect({
+      resolveConnection: async () => ({
+        ok: true,
+        info: { token: "tok", wsUrl: "ws://127.0.0.1:8765" },
+      }),
+      createWebSocket: () => sock,
+    });
+    await flushMicrotasks();
+    sock.open();
+    await flushMicrotasks();
+    sock.sent.length = 0;
+
+    useHarnessStore.setState({
+      shellLoaded: true,
+      runsById: {
+        "run-a": makeRun({ run_id: "run-a", status: "succeeded", latest_seq: 10 }),
+        "run-b": makeRun({ run_id: "run-b", status: "running", latest_seq: 20 }),
+        "run-c": makeRun({ run_id: "run-c", status: "failed", latest_seq: 30 }),
+      },
+      runOrder: ["run-a", "run-b", "run-c"],
+      focusedRunId: "run-a",
+      activeRunId: "run-a",
+      selectedItemId: "item-a1",
+      itemsById: {
+        "item-a1": makeItem({ item_id: "item-a1", seq: 1 }),
+        "item-b1": makeItem({ item_id: "item-b1", seq: 2 }),
+        "item-c1": makeItem({ item_id: "item-c1", seq: 3 }),
+      },
+      itemIdsByRun: {
+        "run-a": ["item-a1"],
+        "run-b": ["item-b1"],
+        "run-c": ["item-c1"],
+      },
+      commandChunksByItem: {
+        "cmd-a": {
+          runId: "run-a",
+          itemId: "cmd-a",
+          chunks: [{ stream: "stdout", chunk: "out-a" }],
+          totalBytes: 5,
+          truncated: false,
+        },
+        "cmd-b": {
+          runId: "run-b",
+          itemId: "cmd-b",
+          chunks: [{ stream: "stdout", chunk: "out-b" }],
+          totalBytes: 5,
+          truncated: false,
+        },
+      },
+      latestCommandItemIdByRun: { "run-a": "cmd-a", "run-b": "cmd-b" },
+      pendingApprovalsByRun: {
+        "run-a": [
+          {
+            approvalId: "ap-a",
+            runId: "run-a",
+            itemId: "item-a1",
+            tool: "manage_file",
+            arguments: {},
+            riskLevel: "reversible",
+            timeoutSeconds: 60,
+            status: "pending",
+          },
+        ],
+      },
+      lastSeqByRun: { "run-a": 10, "run-b": 20, "run-c": 30 },
+      resyncAfterSeqByRun: { "run-a": 8, "run-b": 15 },
+      tokenBudgetByRun: {
+        "run-a": {
+          input_tokens: 100,
+          output_tokens: 20,
+          cloud_tokens: 0,
+          local_ceiling_tokens: 12288,
+          local_context_window: 16384,
+        },
+      },
+      artifactsByRun: { "run-a": { foo: "bar" } },
+      checkpointsByRun: {
+        "run-a": [
+          {
+            checkpoint_id: "ck-a",
+            run_id: "run-a",
+            turn_index: 1,
+            from_ref: "abc123",
+            to_ref: "def456",
+            created_at: "2026-12-27T00:00:00Z",
+          },
+        ],
+      },
+      checkpointDiffByRun: { "run-a": null },
+      checkpointDiffLoadingByRun: { "run-a": false },
+      checkpointDiffLoadingIdByRun: { "run-a": null },
+      checkpointDiffErrorByRun: { "run-a": null },
+      checkpointRollbackPendingByRun: { "run-a": false },
+      checkpointRollbackErrorByRun: { "run-a": null },
+      hasOlderByRun: { "run-a": true },
+      nextBeforeSeqByRun: { "run-a": 1 },
+      historyStatusByRun: { "run-a": "idle" },
+      historyErrorByRun: { "run-a": null },
+      steerStatusByRun: { "run-a": { pending: false, lastMessage: "ok", error: null } },
+      modeUpdatingByRun: { "run-a": false },
+    });
+
+    // Queue a command output chunk for run-a before deleting it to ensure queue pruning
+    useHarnessStore.getState().applyHarnessEvent({
+      frame_type: "event",
+      event: "harness.command_output",
+      data: { run_id: "run-a", item_id: "cmd-a", stream: "stdout", chunk: "stale-chunk" },
+    });
+
+    // 1. deleteRun returns false without pruning when backend reports deleted=false
+    const missPromise = useHarnessStore.getState().deleteRun("run-missing");
+    await flushMicrotasks();
+    const missReq = sock.sent.find((r) => r.method === "harness.run_delete");
+    expect(missReq?.params).toEqual({ run_id: "run-missing" });
+    sock.respond(missReq!.id, { ok: true, run_id: "run-missing", deleted: false });
+    expect(await missPromise).toBe(false);
+    expect(useHarnessStore.getState().runOrder).toEqual(["run-a", "run-b", "run-c"]);
+
+    // 2. deleteRun removes run-a and all dependent state cleanly
+    sock.sent.length = 0;
+    const delPromise = useHarnessStore.getState().deleteRun("run-a");
+    await flushMicrotasks();
+    const delReq = sock.sent.find((r) => r.method === "harness.run_delete");
+    expect(delReq?.params).toEqual({ run_id: "run-a" });
+    sock.respond(delReq!.id, { ok: true, run_id: "run-a", deleted: true });
+    expect(await delPromise).toBe(true);
+
+    // Flushing rAF queue after delete must not resurrect run-a command buffer
+    flushCommandOutputQueue();
+
+    const afterDel = useHarnessStore.getState();
+    expect(afterDel.runOrder).toEqual(["run-b", "run-c"]);
+    expect(afterDel.runsById["run-a"]).toBeUndefined();
+    expect(afterDel.itemsById["item-a1"]).toBeUndefined();
+    expect(afterDel.itemsById["item-b1"]).toBeDefined();
+    expect(afterDel.commandChunksByItem["cmd-a"]).toBeUndefined();
+    expect(afterDel.commandChunksByItem["cmd-b"]).toBeDefined();
+    expect(afterDel.latestCommandItemIdByRun["run-a"]).toBeUndefined();
+    expect(afterDel.pendingApprovalsByRun["run-a"]).toBeUndefined();
+    expect(afterDel.lastSeqByRun["run-a"]).toBeUndefined();
+    expect(afterDel.resyncAfterSeqByRun["run-a"]).toBeUndefined();
+    expect(afterDel.tokenBudgetByRun["run-a"]).toBeUndefined();
+    expect(afterDel.artifactsByRun["run-a"]).toBeUndefined();
+    expect(afterDel.checkpointsByRun["run-a"]).toBeUndefined();
+    expect(afterDel.checkpointDiffByRun["run-a"]).toBeUndefined();
+    expect(afterDel.checkpointDiffLoadingByRun["run-a"]).toBeUndefined();
+    expect(afterDel.checkpointDiffLoadingIdByRun["run-a"]).toBeUndefined();
+    expect(afterDel.checkpointDiffErrorByRun["run-a"]).toBeUndefined();
+    expect(afterDel.checkpointRollbackPendingByRun["run-a"]).toBeUndefined();
+    expect(afterDel.checkpointRollbackErrorByRun["run-a"]).toBeUndefined();
+    expect(afterDel.hasOlderByRun["run-a"]).toBeUndefined();
+    expect(afterDel.nextBeforeSeqByRun["run-a"]).toBeUndefined();
+    expect(afterDel.historyStatusByRun["run-a"]).toBeUndefined();
+    expect(afterDel.historyErrorByRun["run-a"]).toBeUndefined();
+    expect(afterDel.steerStatusByRun["run-a"]).toBeUndefined();
+    expect(afterDel.modeUpdatingByRun["run-a"]).toBeUndefined();
+    expect(afterDel.focusedRunId).toBeNull();
+    expect(afterDel.activeRunId).toBeNull();
+    expect(afterDel.selectedItemId).toBeNull();
+
+    // 3. clearRuns(false) sends include_active=false and prunes deleted_ids
+    sock.sent.length = 0;
+    const clearPromise = useHarnessStore.getState().clearRuns(false);
+    await flushMicrotasks();
+    const clearReq = sock.sent.find((r) => r.method === "harness.runs_clear");
+    expect(clearReq?.params).toEqual({ include_active: false });
+    sock.respond(clearReq!.id, { ok: true, deleted_ids: ["run-c"], deleted_count: 1 });
+    expect(await clearPromise).toBe(1);
+    expect(useHarnessStore.getState().runOrder).toEqual(["run-b"]);
+    expect(useHarnessStore.getState().itemsById["item-c1"]).toBeUndefined();
+
+    // 4. harness.run_deleted event syncs removal without mutating useCleaStore
+    const cleaSpy = vi.fn();
+    const unsubClea = useCleaStore.subscribe(cleaSpy);
+    useCleaStore.getState().applyEvent({
+      frame_type: "event",
+      event: "harness.run_deleted",
+      data: { run_id: "run-b" },
+    });
+    expect(cleaSpy).not.toHaveBeenCalled();
+    expect(useHarnessStore.getState().runOrder).toEqual([]);
+    expect(useHarnessStore.getState().runsById["run-b"]).toBeUndefined();
+    expect(useHarnessStore.getState().itemsById["item-b1"]).toBeUndefined();
+    expect(useHarnessStore.getState().commandChunksByItem["cmd-b"]).toBeUndefined();
+    unsubClea();
   });
 });

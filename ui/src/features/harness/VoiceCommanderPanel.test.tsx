@@ -424,7 +424,7 @@ describe("VoiceCommanderPanel", () => {
     expect(prompt).toContain("export const answer = 42;");
     expect(prompt).toContain("[Active Harness workspace: /workspace/demo-app]");
     expect(image).toBeUndefined();
-    expect(options).toEqual({ preserveView: true });
+    expect(options).toEqual({ preserveView: true, source: "harness_commander" });
 
     // Chips cleared after send
     expect(screen.queryByTestId("commander-attachment-chip")).toBeNull();
@@ -467,7 +467,7 @@ describe("VoiceCommanderPanel", () => {
     expect(imageArg).toBeDefined();
     expect(imageArg.mime_type).toBe("image/png");
     expect(imageArg.data_base64.length).toBeGreaterThan(0);
-    expect(imgOpts).toEqual({ preserveView: true });
+    expect(imgOpts).toEqual({ preserveView: true, source: "harness_commander" });
 
     // Now test Electron window.cleaDesktop.pickFiles + direct spawn callback
     const pickFilesSpy = vi.fn().mockResolvedValue([
@@ -598,5 +598,94 @@ describe("VoiceCommanderPanel", () => {
 
     // Panel 3 MUST NOT have re-rendered at all!
     expect(onRender).toHaveBeenCalledTimes(1);
+  });
+
+  it("clears draft, attachments, chat messages, and voice transcripts on Clear Chat while preserving harness view", async () => {
+    const originalNewSession = useCleaStore.getState().newSession;
+    const newSessionSpy = vi.fn().mockImplementation(async () => {
+      useCleaStore.setState({
+        sessionId: "sess-commander-2",
+        messages: [],
+        voiceTranscripts: [],
+      });
+    });
+    useCleaStore.setState({
+      newSession: newSessionSpy,
+      activeView: "harness",
+      sessionId: "sess-commander-1",
+      messages: [
+        {
+          id: "m1",
+          role: "user",
+          content: "Old command",
+          streaming: false,
+          toolCalls: [],
+          approvals: [],
+        },
+      ],
+      voiceTranscripts: [
+        {
+          role: "user",
+          text: "Old voice line",
+          final: true,
+          call_id: "c1",
+          timestamp: "2026-12-27T00:00:00Z",
+        },
+      ],
+    });
+
+    render(
+      <VoiceCommanderPanel
+        width={380}
+        activeWorkspacePath="/workspace/clea"
+        onFocusAgent={vi.fn()}
+      />,
+    );
+
+    const textarea = screen.getByLabelText("Ask Clea or command agents");
+    fireEvent.change(textarea, { target: { value: "unsent text" } });
+
+    const clearBtn = screen.getByTestId("commander-clear-chat");
+    expect(clearBtn).not.toBeDisabled();
+    fireEvent.click(clearBtn);
+
+    expect(textarea).toHaveValue("");
+    expect(newSessionSpy).toHaveBeenCalledWith({ preserveView: true, clearVoice: true });
+    expect(useCleaStore.getState().activeView).toBe("harness");
+    expect(useCleaStore.getState().messages).toEqual([]);
+    expect(useCleaStore.getState().voiceTranscripts).toEqual([]);
+
+    // Also verify real store newSession({ preserveView: true, clearVoice: true }) vs default
+    useCleaStore.setState({
+      newSession: originalNewSession,
+      activeView: "harness",
+      voiceTranscripts: [
+        {
+          role: "assistant",
+          text: "Keep me on default newSession",
+          final: true,
+          call_id: "c2",
+          timestamp: "2026-12-27T00:01:00Z",
+        },
+      ],
+    });
+
+    await act(async () => {
+      await useCleaStore.getState().newSession({ preserveView: true });
+    });
+    expect(useCleaStore.getState().activeView).toBe("harness");
+    expect(useCleaStore.getState().voiceTranscripts).toHaveLength(1);
+
+    await act(async () => {
+      await useCleaStore.getState().newSession({ preserveView: true, clearVoice: true });
+    });
+    expect(useCleaStore.getState().activeView).toBe("harness");
+    expect(useCleaStore.getState().voiceTranscripts).toEqual([]);
+
+    // Button disables when no feed items and no sessionId
+    act(() => {
+      useCleaStore.setState({ sessionId: null, messages: [], voiceTranscripts: [] });
+    });
+    expect(screen.getByTestId("commander-clear-chat")).toBeDisabled();
   });
 });

@@ -161,7 +161,7 @@ function ProjectsSubView({
           type="text"
           value={pathInput}
           onChange={(e) => setPathInput(e.target.value)}
-          placeholder="Workspace directory path…"
+          placeholder="Local folder path or ssh://host/path…"
           aria-label="New project path"
           className="h-8 min-w-[220px] flex-1 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 font-mono text-xs text-[var(--text)] placeholder:text-[var(--text-subtle)] focus:border-[var(--border-strong)] focus:outline-none"
         />
@@ -260,6 +260,7 @@ function AgentsSubView({ onOpenNewAgent, onFocusAgent, onInspectAgent }: Harness
   const runOrder = useHarnessRunOrder();
   const runsById = useHarnessStore((s) => s.runsById);
   const cancelRun = useHarnessStore((s) => s.cancelRun);
+  const deleteRun = useHarnessStore((s) => s.deleteRun);
   const searchQuery = useHarnessSearchQuery();
 
   const adapters = useMemo(() => mergeAdaptersWithDefaults(reportedAdapters), [reportedAdapters]);
@@ -389,7 +390,7 @@ function AgentsSubView({ onOpenNewAgent, onFocusAgent, onInspectAgent }: Harness
                               ? "success"
                               : run.status === "failed"
                                 ? "danger"
-                                : run.status === "awaiting_approval"
+                                : run.status === "awaiting_approval" || run.status === "paused"
                                   ? "warning"
                                   : "neutral"
                           }
@@ -427,6 +428,16 @@ function AgentsSubView({ onOpenNewAgent, onFocusAgent, onInspectAgent }: Harness
                               <Square className="h-3 w-3 fill-current" aria-hidden="true" />
                             </Button>
                           )}
+                          <Button
+                            size="icon"
+                            variant="ghost"
+                            onClick={() => void deleteRun(run.run_id)}
+                            aria-label={`Remove ${run.title || run.run_id}`}
+                            title={terminal ? "Remove run" : "Stop and remove run"}
+                            className="h-6 w-6 text-[var(--text-muted)] hover:text-[var(--danger)]"
+                          >
+                            <Trash2 className="h-3 w-3" aria-hidden="true" />
+                          </Button>
                         </div>
                       </td>
                     </tr>
@@ -708,19 +719,19 @@ function HarnessSettingsSubView() {
           <div>
             <div className="font-medium text-[var(--text)]">Default Max Steps</div>
             <div className="text-[11px] text-[var(--text-subtle)]">
-              Maximum planner iterations per local run (4–30).
+              Clea Local step budget (default 35; external CLIs are unlimited)
             </div>
           </div>
           <input
             type="number"
             min={4}
-            max={30}
+            max={200}
             aria-label="Default max steps"
             value={draft.maxSteps}
             onChange={(e) => {
               const parsed = Number(e.target.value);
               if (Number.isFinite(parsed)) {
-                setDraft({ maxSteps: Math.max(4, Math.min(30, Math.round(parsed))) });
+                setDraft({ maxSteps: Math.max(4, Math.min(200, Math.round(parsed))) });
               }
             }}
             className="h-8 w-20 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 text-right font-mono text-xs text-[var(--text)] focus:border-[var(--border-strong)] focus:outline-none"

@@ -16,7 +16,10 @@ import type {
   HarnessPermissionMode,
 } from "@/protocol/types";
 import {
+  formatSshWorkspaceUri,
+  isSshWorkspaceUri,
   mergeAdaptersWithDefaults,
+  parseSshWorkspaceUri,
   pickAttachmentsForPrompt,
   readBrowserFilesToAttachments,
 } from "./harnessHelpers";
@@ -47,19 +50,43 @@ function NewAgentModalBody({
   const setFocusedRunId = useHarnessStore((s) => s.setFocusedRunId);
 
   const adapters = useMemo(() => mergeAdaptersWithDefaults(reportedAdapters), [reportedAdapters]);
+  const sshHosts = useMemo(
+    () => adapters.find((a) => a.adapter === "antigravity_ssh")?.ssh_hosts ?? [],
+    [adapters],
+  );
+  const sshProjects = useMemo(
+    () => projects.filter((proj) => isSshWorkspaceUri(proj.path)),
+    [projects],
+  );
+  const initialWs = initialWorkspacePath ?? activeProjectPath ?? draft.workspacePath ?? "";
+  const initialParsedSsh = useMemo(() => parseSshWorkspaceUri(initialWs), [initialWs]);
 
   const [adapter, setAdapter] = useState<HarnessAdapterId>(
     initialAdapter ?? draft.adapter ?? "clea_local",
   );
-  const [workspacePath, setWorkspacePath] = useState(
-    initialWorkspacePath ?? activeProjectPath ?? draft.workspacePath ?? "",
+  const [workspacePath, setWorkspacePath] = useState(initialParsedSsh ? "" : initialWs);
+  const [sshHost, setSshHost] = useState(() => initialParsedSsh?.host ?? sshHosts[0]?.alias ?? "");
+  const [customHostMode, setCustomHostMode] = useState(() =>
+    Boolean(
+      initialParsedSsh?.host &&
+      sshHosts.length > 0 &&
+      !sshHosts.some((host) => host.alias === initialParsedSsh.host),
+    ),
   );
+  const [remotePath, setRemotePath] = useState(() => initialParsedSsh?.remotePath ?? "");
   const [agentName, setAgentName] = useState("");
   const [goal, setGoal] = useState(initialGoal !== undefined ? initialGoal : draft.goal);
   const [permissionMode, setPermissionMode] = useState<HarnessPermissionMode>(draft.permissionMode);
   const [modelRoute, setModelRoute] = useState<HarnessModelRoute>(draft.modelRoute);
   const [attachments, setAttachments] = useState<HarnessAttachment[]>(initialAttachments ?? []);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const isSshAdapter = adapter === "antigravity_ssh";
+  const showCustomHostInput =
+    sshHosts.length === 0 ||
+    customHostMode ||
+    (Boolean(sshHost) && !sshHosts.some((host) => host.alias === sshHost));
+  const effectiveSshHost = sshHost.trim();
 
   const handleBrowseFolder = async () => {
     const picker = typeof window !== "undefined" ? window.cleaDesktop?.pickFolder : undefined;
@@ -92,10 +119,20 @@ function NewAgentModalBody({
     e.preventDefault();
     const trimmedGoal = goal.trim();
     if (!trimmedGoal || creatingRun) return;
+    if (isSshAdapter && !effectiveSshHost) return;
+    const trimmedRemotePath = remotePath.trim();
     const created = await createRun({
       goal: trimmedGoal,
       title: agentName.trim() || undefined,
-      workspace_path: workspacePath.trim() || null,
+      workspace_path: isSshAdapter
+        ? formatSshWorkspaceUri(effectiveSshHost, trimmedRemotePath)
+        : workspacePath.trim() || null,
+      ...(isSshAdapter
+        ? {
+            ssh_host: effectiveSshHost,
+            ...(trimmedRemotePath ? { remote_path: trimmedRemotePath } : {}),
+          }
+        : {}),
       adapter,
       permission_mode: permissionMode,
       model_route: modelRoute,
@@ -165,74 +202,202 @@ function NewAgentModalBody({
       </div>
 
       {/* Workspace + Optional Agent Name */}
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-        <div className="space-y-1">
-          <label
-            htmlFor="new-agent-workspace"
-            className="block text-[11px] font-medium text-[var(--text-muted)]"
-          >
-            Workspace Folder
-          </label>
-          <div className="flex items-center gap-1.5">
-            <input
-              id="new-agent-workspace"
-              type="text"
-              value={workspacePath}
-              onChange={(e) => setWorkspacePath(e.target.value)}
-              placeholder="Optional local directory…"
-              className="h-8 min-w-0 flex-1 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 font-mono text-xs text-[var(--text)] placeholder:text-[var(--text-subtle)] focus:border-[var(--border-strong)] focus:outline-none"
-            />
-            {canBrowseFolder && (
-              <Button
-                size="icon"
-                variant="outline"
-                onClick={() => void handleBrowseFolder()}
-                aria-label="Browse workspace folder"
-                title="Browse folder"
-                className="h-8 w-8 shrink-0"
+      {isSshAdapter ? (
+        <div className="space-y-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="space-y-1">
+              <label
+                htmlFor="new-agent-ssh-host"
+                className="block text-[11px] font-medium text-[var(--text-muted)]"
               >
-                <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
-              </Button>
-            )}
-          </div>
-          {projects.length > 0 && (
-            <div className="flex flex-wrap gap-1 pt-0.5">
-              {projects.slice(0, 4).map((proj) => (
-                <button
-                  key={proj.project_id}
-                  type="button"
-                  onClick={() => setWorkspacePath(proj.path)}
-                  className={cn(
-                    "rounded border px-1.5 py-0.5 text-[10px] transition-colors cursor-pointer",
-                    workspacePath === proj.path
-                      ? "border-[var(--border-strong)] bg-[var(--surface-elevated)] text-[var(--text)]"
-                      : "border-[var(--border)] bg-[var(--bg)] text-[var(--text-subtle)] hover:text-[var(--text)]",
-                  )}
+                SSH Host
+              </label>
+              {sshHosts.length > 0 && (
+                <select
+                  id="new-agent-ssh-host"
+                  aria-label="SSH host"
+                  value={showCustomHostInput ? "__custom__" : sshHost}
+                  onChange={(e) => {
+                    const value = e.target.value;
+                    if (value === "__custom__") {
+                      setCustomHostMode(true);
+                      if (sshHosts.some((host) => host.alias === sshHost)) {
+                        setSshHost("");
+                      }
+                    } else {
+                      setCustomHostMode(false);
+                      setSshHost(value);
+                    }
+                  }}
+                  className="h-8 w-full rounded-md border border-[var(--border)] bg-[var(--bg)] px-2 text-xs text-[var(--text)] focus:border-[var(--border-strong)] focus:outline-none"
                 >
-                  {proj.name}
-                </button>
-              ))}
+                  {sshHosts.map((host) => {
+                    const target = `${host.user ? `${host.user}@` : ""}${host.hostname ?? ""}`;
+                    return (
+                      <option key={host.alias} value={host.alias}>
+                        {target ? `${host.alias} (${target})` : host.alias}
+                      </option>
+                    );
+                  })}
+                  <option value="__custom__">Custom host…</option>
+                </select>
+              )}
+              {showCustomHostInput && (
+                <input
+                  id={sshHosts.length === 0 ? "new-agent-ssh-host" : "new-agent-ssh-host-custom"}
+                  type="text"
+                  aria-label={sshHosts.length === 0 ? "SSH host" : "Custom SSH host"}
+                  value={sshHost}
+                  onChange={(e) => setSshHost(e.target.value)}
+                  placeholder="SSH host alias from ~/.ssh/config"
+                  className="h-8 w-full rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 font-mono text-xs text-[var(--text)] placeholder:text-[var(--text-subtle)] focus:border-[var(--border-strong)] focus:outline-none"
+                />
+              )}
+              {!effectiveSshHost && (
+                <p className="text-[10px] text-[var(--text-subtle)]">
+                  Select or enter an SSH host alias to launch over OpenSSH.
+                </p>
+              )}
+            </div>
+
+            <div className="space-y-1">
+              <label
+                htmlFor="new-agent-remote-path"
+                className="block text-[11px] font-medium text-[var(--text-muted)]"
+              >
+                Remote Path
+              </label>
+              <input
+                id="new-agent-remote-path"
+                type="text"
+                aria-label="Remote workspace path"
+                value={remotePath}
+                onChange={(e) => setRemotePath(e.target.value)}
+                placeholder="e.g. /home/user/project or ~/project"
+                className="h-8 w-full rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 font-mono text-xs text-[var(--text)] placeholder:text-[var(--text-subtle)] focus:border-[var(--border-strong)] focus:outline-none"
+              />
+            </div>
+          </div>
+
+          {sshProjects.length > 0 && (
+            <div className="flex flex-wrap gap-1">
+              {sshProjects.slice(0, 4).map((proj) => {
+                const parsed = parseSshWorkspaceUri(proj.path);
+                if (!parsed) return null;
+                const active =
+                  effectiveSshHost === parsed.host && remotePath.trim() === parsed.remotePath;
+                return (
+                  <button
+                    key={proj.project_id}
+                    type="button"
+                    onClick={() => {
+                      setSshHost(parsed.host);
+                      setCustomHostMode(
+                        sshHosts.length > 0 && !sshHosts.some((host) => host.alias === parsed.host),
+                      );
+                      setRemotePath(parsed.remotePath);
+                    }}
+                    className={cn(
+                      "rounded border px-1.5 py-0.5 text-[10px] transition-colors cursor-pointer",
+                      active
+                        ? "border-[var(--border-strong)] bg-[var(--surface-elevated)] text-[var(--text)]"
+                        : "border-[var(--border)] bg-[var(--bg)] text-[var(--text-subtle)] hover:text-[var(--text)]",
+                    )}
+                  >
+                    {proj.name}
+                  </button>
+                );
+              })}
             </div>
           )}
-        </div>
 
-        <div className="space-y-1">
-          <label
-            htmlFor="new-agent-name"
-            className="block text-[11px] font-medium text-[var(--text-muted)]"
-          >
-            Agent Name <span className="text-[var(--text-subtle)]">(optional)</span>
-          </label>
-          <input
-            id="new-agent-name"
-            type="text"
-            value={agentName}
-            onChange={(e) => setAgentName(e.target.value)}
-            placeholder="e.g. Auth refactor, Test runner"
-            className="h-8 w-full rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 text-xs text-[var(--text)] placeholder:text-[var(--text-subtle)] focus:border-[var(--border-strong)] focus:outline-none"
-          />
+          <div className="space-y-1">
+            <label
+              htmlFor="new-agent-name"
+              className="block text-[11px] font-medium text-[var(--text-muted)]"
+            >
+              Agent Name <span className="text-[var(--text-subtle)]">(optional)</span>
+            </label>
+            <input
+              id="new-agent-name"
+              type="text"
+              value={agentName}
+              onChange={(e) => setAgentName(e.target.value)}
+              placeholder="e.g. Auth refactor, Test runner"
+              className="h-8 w-full rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 text-xs text-[var(--text)] placeholder:text-[var(--text-subtle)] focus:border-[var(--border-strong)] focus:outline-none"
+            />
+          </div>
         </div>
-      </div>
+      ) : (
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div className="space-y-1">
+            <label
+              htmlFor="new-agent-workspace"
+              className="block text-[11px] font-medium text-[var(--text-muted)]"
+            >
+              Workspace Folder
+            </label>
+            <div className="flex items-center gap-1.5">
+              <input
+                id="new-agent-workspace"
+                type="text"
+                value={workspacePath}
+                onChange={(e) => setWorkspacePath(e.target.value)}
+                placeholder="Optional local directory…"
+                className="h-8 min-w-0 flex-1 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 font-mono text-xs text-[var(--text)] placeholder:text-[var(--text-subtle)] focus:border-[var(--border-strong)] focus:outline-none"
+              />
+              {canBrowseFolder && (
+                <Button
+                  size="icon"
+                  variant="outline"
+                  onClick={() => void handleBrowseFolder()}
+                  aria-label="Browse workspace folder"
+                  title="Browse folder"
+                  className="h-8 w-8 shrink-0"
+                >
+                  <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                </Button>
+              )}
+            </div>
+            {projects.length > 0 && (
+              <div className="flex flex-wrap gap-1 pt-0.5">
+                {projects.slice(0, 4).map((proj) => (
+                  <button
+                    key={proj.project_id}
+                    type="button"
+                    onClick={() => setWorkspacePath(proj.path)}
+                    className={cn(
+                      "rounded border px-1.5 py-0.5 text-[10px] transition-colors cursor-pointer",
+                      workspacePath === proj.path
+                        ? "border-[var(--border-strong)] bg-[var(--surface-elevated)] text-[var(--text)]"
+                        : "border-[var(--border)] bg-[var(--bg)] text-[var(--text-subtle)] hover:text-[var(--text)]",
+                    )}
+                  >
+                    {proj.name}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="space-y-1">
+            <label
+              htmlFor="new-agent-name"
+              className="block text-[11px] font-medium text-[var(--text-muted)]"
+            >
+              Agent Name <span className="text-[var(--text-subtle)]">(optional)</span>
+            </label>
+            <input
+              id="new-agent-name"
+              type="text"
+              value={agentName}
+              onChange={(e) => setAgentName(e.target.value)}
+              placeholder="e.g. Auth refactor, Test runner"
+              className="h-8 w-full rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 text-xs text-[var(--text)] placeholder:text-[var(--text-subtle)] focus:border-[var(--border-strong)] focus:outline-none"
+            />
+          </div>
+        </div>
+      )}
 
       {/* Initial Prompt */}
       <div className="space-y-1">
@@ -332,7 +497,7 @@ function NewAgentModalBody({
           <Button
             type="submit"
             size="sm"
-            disabled={!goal.trim() || creatingRun}
+            disabled={!goal.trim() || creatingRun || (isSshAdapter && !effectiveSshHost)}
             className="gap-1.5"
           >
             <Play className="h-3.5 w-3.5" aria-hidden="true" />

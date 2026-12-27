@@ -169,6 +169,7 @@ def test_all_required_event_types_exist_and_roundtrip() -> None:
         "memory.updated",
         "task.progress",
         "harness.run_updated",
+        "harness.run_deleted",
         "harness.item_delta",
         "harness.item_updated",
         "harness.command_output",
@@ -301,6 +302,8 @@ def test_every_method_has_a_result_model() -> None:
             ("harness.run_create", {"goal": "Run tests"}),
             ("harness.run_steer", {"run_id": "r1", "instruction": "Focus on unit tests"}),
             ("harness.run_cancel", {"run_id": "r1"}),
+            ("harness.run_delete", {"run_id": "r1"}),
+            ("harness.runs_clear", {}),
             ("harness.run_set_mode", {"run_id": "r1", "interaction_mode": "execute"}),
             (
                 "harness.run_approve",

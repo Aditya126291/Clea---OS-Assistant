@@ -6,6 +6,7 @@ import {
   FileText,
   GitBranch,
   Loader2,
+  PauseCircle,
   Plus,
   RefreshCw,
   ShieldAlert,
@@ -52,6 +53,10 @@ function renderStatusIcon(
       );
     case "awaiting_plan":
       return <FileText className="h-3.5 w-3.5 shrink-0 text-[var(--ring)]" aria-hidden="true" />;
+    case "paused":
+      return (
+        <PauseCircle className="h-3.5 w-3.5 shrink-0 text-[var(--warning)]" aria-hidden="true" />
+      );
     case "succeeded":
       return goalVerified === false ? (
         <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[var(--warning)]" aria-hidden="true" />
@@ -75,6 +80,8 @@ function statusLabel(status: HarnessRunStatus | undefined): string {
       return "approval";
     case "awaiting_plan":
       return "plan";
+    case "paused":
+      return "Paused";
     default:
       return status ?? "queued";
   }
@@ -87,7 +94,7 @@ const RunListRow = memo(function RunListRow({ runId, isSelected, onSelect }: Run
   if (!run) return null;
 
   const stepsTaken = run.steps_taken ?? 0;
-  const maxSteps = run.max_steps ?? 12;
+  const maxSteps = run.max_steps ?? 35;
   const isTerminal = isTerminalHarnessStatus(run.status);
 
   return (
@@ -125,7 +132,7 @@ const RunListRow = memo(function RunListRow({ runId, isSelected, onSelect }: Run
         <span className="capitalize">{statusLabel(run.status)}</span>
         <span aria-hidden="true">·</span>
         <span className="font-mono">
-          {stepsTaken}/{maxSteps} steps
+          {maxSteps === 0 ? `${stepsTaken} steps` : `${stepsTaken}/${maxSteps} steps`}
         </span>
         {run.branch_name && (
           <span className="inline-flex max-w-[110px] items-center gap-0.5 truncate rounded bg-[var(--bg-subtle)] px-1 py-0.5 font-mono text-[10px] text-[var(--text-muted)] border border-[var(--border)]">

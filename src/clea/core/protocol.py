@@ -22,6 +22,7 @@ TaskState = Literal["queued", "running", "succeeded", "failed", "cancelled"]
 VoiceState = Literal["idle", "listening", "thinking", "speaking", "reconnecting", "error"]
 CallState = Literal["idle", "connecting", "active", "ending"]
 TranscriptRole = Literal["user", "assistant"]
+ChatSource = Literal["chat", "harness_commander"]
 ScreenCaptureTarget = Literal["active_window", "full_screen"]
 VoiceTrigger = Literal["manual", "wake_word", "hotkey", "ui"]
 UiView = Literal["chat", "harness", "voice", "activity", "memory", "settings"]
@@ -33,12 +34,21 @@ HarnessPermissionMode = Literal[
     "full_access",
 ]
 HarnessModelRoute = Literal["auto", "local_only", "cloud"]
-HarnessAdapterId = Literal["clea_local", "claude_code", "codex", "gemini_cli", "opencode"]
+HarnessAdapterId = Literal[
+    "clea_local",
+    "antigravity",
+    "antigravity_ssh",
+    "claude_code",
+    "codex",
+    "gemini_cli",
+    "opencode",
+]
 HarnessRunStatus = Literal[
     "queued",
     "running",
     "awaiting_approval",
     "awaiting_plan",
+    "paused",
     "succeeded",
     "failed",
     "cancelled",
@@ -124,6 +134,7 @@ class ChatImageAttachment(_Model):
 class ChatSendParams(_Model):
     text: str = ""
     image: ChatImageAttachment | None = None
+    source: ChatSource = "chat"
 
 
 class ChatFocusParams(_Model):
@@ -536,7 +547,7 @@ class TaskRunParams(_Model):
     goal: str = Field(min_length=1, max_length=4000)
     task_id: str | None = None
     call_id: str | None = None
-    max_steps: int = Field(default=12, ge=1, le=20)
+    max_steps: int = Field(default=35, ge=1, le=200)
 
 
 class TaskSteerParams(_Model):
@@ -571,6 +582,13 @@ class HarnessProject(_Model):
     created_at: str = ""
 
 
+class HarnessSshHost(_Model):
+    alias: str = Field(min_length=1, max_length=256)
+    hostname: str | None = None
+    user: str | None = None
+    port: int | None = Field(default=None, ge=1, le=65535)
+
+
 class HarnessAdapterInfo(_Model):
     adapter: HarnessAdapterId
     label: str
@@ -578,6 +596,7 @@ class HarnessAdapterInfo(_Model):
     available: bool
     version: str | None = None
     description: str = ""
+    ssh_hosts: list[HarnessSshHost] = Field(default_factory=list)
 
 
 class HarnessTokenBudget(_Model):
@@ -604,7 +623,7 @@ class HarnessRunSummary(_Model):
     source_chat_session_id: str | None = None
     goal: str = ""
     steps_taken: int = Field(default=0, ge=0)
-    max_steps: int = Field(default=12, ge=1)
+    max_steps: int = Field(default=35, ge=0)
     goal_verified: bool | None = None
     verification_scope: VerificationScope = "dispatch_only"
     input_tokens: int = Field(default=0, ge=0)
@@ -665,8 +684,10 @@ class HarnessRunCreateParams(_Model):
     permission_mode: HarnessPermissionMode = "supervised"
     model_route: HarnessModelRoute = "auto"
     source_chat_session_id: str | None = None
-    max_steps: int = Field(default=12, ge=1, le=20)
+    max_steps: int | None = Field(default=None, ge=0, le=200)
     run_id: str | None = Field(default=None, max_length=128)
+    ssh_host: str | None = Field(default=None, max_length=256)
+    remote_path: str | None = Field(default=None, max_length=2000)
 
 
 class HarnessRunSteerParams(_Model):
@@ -678,6 +699,14 @@ class HarnessRunSteerParams(_Model):
 class HarnessRunCancelParams(_Model):
     run_id: str = Field(min_length=1, max_length=128)
     reason: str = Field(default="user_cancelled", max_length=200)
+
+
+class HarnessRunDeleteParams(_Model):
+    run_id: str = Field(min_length=1, max_length=128)
+
+
+class HarnessRunsClearParams(_Model):
+    include_active: bool = False
 
 
 class HarnessRunSetModeParams(_Model):
@@ -1168,6 +1197,16 @@ class HarnessRunCancelRequest(_Request):
     params: HarnessRunCancelParams
 
 
+class HarnessRunDeleteRequest(_Request):
+    method: Literal["harness.run_delete"] = "harness.run_delete"
+    params: HarnessRunDeleteParams
+
+
+class HarnessRunsClearRequest(_Request):
+    method: Literal["harness.runs_clear"] = "harness.runs_clear"
+    params: HarnessRunsClearParams = Field(default_factory=HarnessRunsClearParams)
+
+
 class HarnessRunSetModeRequest(_Request):
     method: Literal["harness.run_set_mode"] = "harness.run_set_mode"
     params: HarnessRunSetModeParams
@@ -1289,6 +1328,8 @@ RequestFrame = Annotated[
     | HarnessRunCreateRequest
     | HarnessRunSteerRequest
     | HarnessRunCancelRequest
+    | HarnessRunDeleteRequest
+    | HarnessRunsClearRequest
     | HarnessRunSetModeRequest
     | HarnessRunApproveRequest
     | HarnessCheckpointDiffRequest
@@ -2436,6 +2477,18 @@ class HarnessRunCancelResult(_Model):
     message: str = ""
 
 
+class HarnessRunDeleteResult(_Model):
+    ok: bool = True
+    run_id: str
+    deleted: bool = False
+
+
+class HarnessRunsClearResult(_Model):
+    ok: bool = True
+    deleted_ids: list[str] = Field(default_factory=list)
+    deleted_count: int = Field(default=0, ge=0)
+
+
 class HarnessRunSetModeResult(_Model):
     ok: bool = True
     run: HarnessRunSummary
@@ -2578,6 +2631,8 @@ METHOD_RESULTS: dict[str, type[_Model]] = {
     "harness.run_create": HarnessRunCreateResult,
     "harness.run_steer": HarnessRunSteerResult,
     "harness.run_cancel": HarnessRunCancelResult,
+    "harness.run_delete": HarnessRunDeleteResult,
+    "harness.runs_clear": HarnessRunsClearResult,
     "harness.run_set_mode": HarnessRunSetModeResult,
     "harness.run_approve": HarnessRunApproveResult,
     "harness.checkpoint_diff": HarnessCheckpointDiffResult,
@@ -2874,13 +2929,17 @@ class HarnessRunUpdatedData(_Model):
     model_route: HarnessModelRoute = "auto"
     provider_route: str = "local"
     steps_taken: int = Field(default=0, ge=0)
-    max_steps: int = Field(default=12, ge=1)
+    max_steps: int = Field(default=35, ge=0)
     token_budget: HarnessTokenBudget = Field(default_factory=HarnessTokenBudget)
     goal_verified: bool | None = None
     verification_scope: VerificationScope = "dispatch_only"
     summary: str = ""
     error: str | None = None
     updated_at: str = ""
+
+
+class HarnessRunDeletedData(_Model):
+    run_id: str
 
 
 class HarnessItemDeltaData(_Model):
@@ -2938,6 +2997,11 @@ class HarnessRunUpdatedEvent(_Event):
     data: HarnessRunUpdatedData
 
 
+class HarnessRunDeletedEvent(_Event):
+    event: Literal["harness.run_deleted"] = "harness.run_deleted"
+    data: HarnessRunDeletedData
+
+
 class HarnessItemDeltaEvent(_Event):
     event: Literal["harness.item_delta"] = "harness.item_delta"
     data: HarnessItemDeltaData
@@ -2991,6 +3055,7 @@ EventFrame = Annotated[
     | ReminderFiredEvent
     | TaskProgressEvent
     | HarnessRunUpdatedEvent
+    | HarnessRunDeletedEvent
     | HarnessItemDeltaEvent
     | HarnessItemUpdatedEvent
     | HarnessCommandOutputEvent
@@ -3025,6 +3090,7 @@ EVENT_NAMES: tuple[str, ...] = (
     "memory.updated",
     "task.progress",
     "harness.run_updated",
+    "harness.run_deleted",
     "harness.item_delta",
     "harness.item_updated",
     "harness.command_output",
