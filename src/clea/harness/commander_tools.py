@@ -211,16 +211,23 @@ def _collect_live_output_by_item(
     return collected
 
 
-def _lookup_run_title(harness_engine: HarnessEngine, run_id: str) -> str:
+def _lookup_run_row(harness_engine: HarnessEngine, run_id: str) -> dict[str, Any] | None:
     store = getattr(harness_engine, "store", None)
     get_run = getattr(store, "get_run", None)
     if callable(get_run):
         try:
             row = get_run(run_id)
-            if isinstance(row, dict) and row.get("title"):
-                return _sanitize_audit_string(str(row["title"]))
+            if isinstance(row, dict):
+                return row
         except Exception:
             pass
+    return None
+
+
+def _lookup_run_title(harness_engine: HarnessEngine, run_id: str) -> str:
+    row = _lookup_run_row(harness_engine, run_id)
+    if row is not None and row.get("title"):
+        return _sanitize_audit_string(str(row["title"]))
     return ""
 
 
@@ -443,14 +450,32 @@ def register_harness_commander_tools(
             }
 
         result_dict = raw_res if isinstance(raw_res, dict) else {}
+        accepted = bool(result_dict.get("accepted", False))
+        ok = bool(result_dict.get("ok", False))
+        msg = _sanitize_audit_string(str(result_dict.get("message") or ""))
+        run_row = _lookup_run_row(harness_engine, rid)
         title = _sanitize_audit_string(
-            str(result_dict.get("title") or "") or _lookup_run_title(harness_engine, rid)
+            str(result_dict.get("title") or "")
+            or (str(run_row["title"]) if run_row and run_row.get("title") else "")
         )
+        if not accepted and run_row is not None:
+            run_status = str(run_row.get("status") or "")
+            run_adapter = str(run_row.get("adapter") or "clea_local")
+            if run_adapter == "clea_local" and run_status in {"succeeded", "failed", "cancelled"}:
+                err_hint = _sanitize_audit_string(
+                    str(run_row.get("error") or run_row.get("summary") or "")
+                )
+                detail = f" ({err_hint})" if err_hint else ""
+                msg = (
+                    f"Harness run '{rid}' is already in terminal status '{run_status}'{detail}. "
+                    "Do not retry harness_message_agent on a finished clea_local run; inspect it "
+                    "with harness_read_agent or spawn a new agent instead."
+                )
         return {
-            "ok": bool(result_dict.get("ok", False)),
+            "ok": ok,
             "run_id": str(result_dict.get("run_id") or rid),
-            "accepted": bool(result_dict.get("accepted", False)),
-            "message": _sanitize_audit_string(str(result_dict.get("message") or "")),
+            "accepted": accepted,
+            "message": msg,
             "title": title,
         }
 

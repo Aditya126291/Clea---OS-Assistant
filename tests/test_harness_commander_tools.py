@@ -486,3 +486,163 @@ class TestDaemonRegistersCommanderTools:
         finally:
             daemon.harness_store.close()
             memory.close()
+
+
+class _UnreachableLocalProvider(LLMProvider):
+    provider_name = "openai_compat"
+
+    @property
+    def model_name(self) -> str:
+        return "qwen3.5:4b"
+
+    async def stream_turn(
+        self,
+        *,
+        messages: list[Message],
+        tools: list[ToolDefinition],
+        system_prompt: str,
+    ) -> AsyncIterator[StreamChunk]:
+        from clea.providers.openai_compat import OpenAICompatError
+
+        raise OpenAICompatError(
+            "Local planner endpoint unreachable (http://127.0.0.1:11434/v1); "
+            "ensure Ollama is running."
+        )
+        if False:  # pragma: no cover
+            yield StreamChunk(type="done")
+
+
+class _CloudFallbackProvider(LLMProvider):
+    provider_name = "gemini"
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    @property
+    def model_name(self) -> str:
+        return "gemini-cloud-stub"
+
+    async def stream_turn(
+        self,
+        *,
+        messages: list[Message],
+        tools: list[ToolDefinition],
+        system_prompt: str,
+    ) -> AsyncIterator[StreamChunk]:
+        from clea.providers.base import ToolCall
+
+        self.calls += 1
+        if self.calls == 1:
+            yield StreamChunk(
+                type="tool_call",
+                tool_call=ToolCall(id="tc-cloud-1", name="search_files", arguments={"query": "x"}),
+            )
+            yield StreamChunk(type="done")
+            return
+        yield StreamChunk(type="text_delta", text="Completed via cloud fallback.")
+        yield StreamChunk(type="done")
+
+
+class TestAutoRouteLocalUnreachableFallback:
+    @pytest.mark.asyncio
+    async def test_auto_route_falls_back_to_cloud_when_local_ollama_unreachable(
+        self, tmp_path: Path
+    ) -> None:
+        import asyncio
+
+        from clea.core.protocol import HarnessRunCreateParams
+        from clea.harness.engine import HarnessEngine
+
+        store = HarnessEventStore(db_path=tmp_path / "harness.db")
+        registry = _make_registry(tmp_path)
+        registry.register(
+            name="search_files",
+            description="Stub search files tool",
+            input_schema={"type": "object", "properties": {"query": {"type": "string"}}},
+            risk_level=RiskLevel.READ_ONLY,
+            handler=lambda query="": {
+                "ok": True,
+                "matches": ["index.html"],
+                "goal_verified": True,
+                "verification_scope": "mcp",
+            },
+        )
+        cloud = _CloudFallbackProvider()
+        engine = HarnessEngine(
+            store=store,
+            registry=registry,
+            local_provider=_UnreachableLocalProvider(),
+            cloud_provider=cloud,
+        )
+        try:
+            summary = await engine.create_run(
+                HarnessRunCreateParams(
+                    goal="Search for files in workspace",
+                    model_route="auto",
+                )
+            )
+            # Wait for background run task to settle.
+            for _ in range(50):
+                row = store.get_run(summary.run_id)
+                if row and row["status"] in {"succeeded", "failed", "cancelled"}:
+                    break
+                await asyncio.sleep(0.02)
+
+            final_row = store.get_run(summary.run_id)
+            assert final_row is not None
+            assert cloud.calls >= 2
+            assert final_row["provider_route"] == "cloud"
+            assert final_row["status"] == "succeeded"
+            assert final_row["goal_verified"] is True
+        finally:
+            await engine.close()
+
+    @pytest.mark.asyncio
+    async def test_local_only_route_still_fails_closed_when_ollama_unreachable(
+        self, tmp_path: Path
+    ) -> None:
+        import asyncio
+
+        from clea.core.protocol import HarnessRunCreateParams
+        from clea.harness.engine import HarnessEngine
+
+        store = HarnessEventStore(db_path=tmp_path / "harness.db")
+        registry = _make_registry(tmp_path)
+        cloud = _CloudFallbackProvider()
+        engine = HarnessEngine(
+            store=store,
+            registry=registry,
+            local_provider=_UnreachableLocalProvider(),
+            cloud_provider=cloud,
+        )
+        try:
+            summary = await engine.create_run(
+                HarnessRunCreateParams(
+                    goal="Must stay local",
+                    model_route="local_only",
+                )
+            )
+            for _ in range(50):
+                row = store.get_run(summary.run_id)
+                if row and row["status"] in {"succeeded", "failed", "cancelled"}:
+                    break
+                await asyncio.sleep(0.02)
+
+            final_row = store.get_run(summary.run_id)
+            assert final_row is not None
+            assert cloud.calls == 0
+            assert final_row["provider_route"] == "local"
+            assert final_row["status"] == "failed"
+
+            # Messaging the finished clea_local run surfaces a clear terminal-status hint.
+            register_harness_commander_tools(registry, engine)
+            msg_res = await registry.execute(
+                "harness_message_agent",
+                {"run_id": summary.run_id, "message": "Try again"},
+            )
+            assert msg_res["ok"] is False
+            assert msg_res["accepted"] is False
+            assert "terminal status 'failed'" in msg_res["message"]
+            assert "Do not retry harness_message_agent" in msg_res["message"]
+        finally:
+            await engine.close()

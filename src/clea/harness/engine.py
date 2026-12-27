@@ -185,6 +185,39 @@ def _canonical_call_key(tool_name: str, arguments: dict[str, Any] | None) -> tup
     return (tool_name, digest)
 
 
+_LOCAL_UNREACHABLE_MARKERS: tuple[str, ...] = (
+    "local planner endpoint unreachable",
+    "endpoint unreachable",
+    "connection refused",
+    "failed to connect",
+    "connecterror",
+    "ensure ollama is running",
+    "actively refused",
+)
+
+
+def _is_local_provider_unreachable(
+    result: Any = None,
+    exc: BaseException | None = None,
+) -> bool:
+    """Return True if a local planner failed before any step due to an unreachable endpoint."""
+    if exc is not None:
+        if isinstance(exc, ConnectionError):
+            return True
+        msg = str(exc).lower()
+        return any(marker in msg for marker in _LOCAL_UNREACHABLE_MARKERS)
+    if result is None:
+        return False
+    if getattr(result, "status", None) != "failed":
+        return False
+    if int(getattr(result, "steps_taken", 0) or 0) > 0:
+        return False
+    combined = (
+        f"{getattr(result, 'error', '') or ''} {getattr(result, 'summary', '') or ''}".lower()
+    )
+    return any(marker in combined for marker in _LOCAL_UNREACHABLE_MARKERS)
+
+
 class _MeteredProvider(LLMProvider):
     """Wraps an ``LLMProvider`` to report per-hop token usage back to ``HarnessEngine``."""
 
@@ -711,6 +744,64 @@ class HarnessEngine:
         if model_route != "local_only" and self._cloud_provider is not None:
             return (self._cloud_provider, "cloud")
         return (None, "local")
+
+    async def _maybe_fallback_to_cloud(self, active: _ActiveRun, reason: str) -> bool:
+        """Switch an ``auto`` run from unreachable local Ollama to Cloud when budget allows.
+
+        ``local_only`` runs strictly fail closed and never escalate to Cloud.
+        """
+        if (
+            active.model_route != "auto"
+            or active.provider_route != "local"
+            or active.planner is None
+            or self._cloud_provider is None
+            or active.cancel_requested
+            or active.steps_taken > 0
+        ):
+            return False
+        allowed, _soft_warn, block_reason = self.model_router.budget.check(active.run_id)
+        if not allowed:
+            logger.warning(
+                "Local planner unreachable for Harness run %s, but cloud budget denied (%s).",
+                active.run_id,
+                block_reason,
+            )
+            return False
+
+        logger.warning(
+            "Local planner unreachable for Harness run %s in auto route; falling back to cloud.",
+            active.run_id,
+        )
+        active.provider_route = "cloud"
+        active.planner._provider = self._wrap_metered_provider(
+            active.run_id,
+            self._cloud_provider,
+            "cloud",
+            model_route=active.model_route,
+        )
+        safe_reason = _sanitize_audit_string(reason or "Local endpoint unreachable")
+        await self._persist_and_emit_item(
+            active.run_id,
+            HarnessTimelineItem(
+                item_id=f"fallback-{new_id()[:8]}",
+                kind="reasoning",
+                status="completed",
+                title="Switched to Cloud fallback",
+                text=f"Local planner unreachable ({safe_reason}). Retrying with Cloud provider.",
+            ),
+        )
+        updated = self.store.update_run(
+            active.run_id,
+            provider_route="cloud",
+            summary="Local planner unreachable; switched to Cloud fallback.",
+        )
+        if updated is not None:
+            await self._persist_and_emit_run_updated(
+                active.run_id,
+                updated,
+                extra={"fallback_from": "local", "provider_route": "cloud"},
+            )
+        return True
 
     async def _capture_workspace_checkpoint(
         self,
@@ -1366,6 +1457,25 @@ class HarnessEngine:
                     )
                 raise
 
+            if (
+                provider_override is None
+                and _is_local_provider_unreachable(result=result)
+                and await self._maybe_fallback_to_cloud(
+                    active,
+                    result.error or result.summary or "Local planner endpoint unreachable",
+                )
+            ):
+                inner_task = asyncio.create_task(
+                    active.planner.run_task(
+                        active.goal,
+                        task_id=rid,
+                        max_steps=active.max_steps,
+                    ),
+                    name=f"harness-voice-run-cloud-{rid[:8]}",
+                )
+                active.task = inner_task
+                result = await inner_task
+
             await self.delta_coalescer.flush_run(rid)
 
             if active.cancel_requested or result.status == "cancelled":
@@ -1703,11 +1813,35 @@ class HarnessEngine:
             else active.goal
         )
         try:
-            result = await active.planner.run_task(
-                effective_goal,
-                task_id=rid,
-                max_steps=active.max_steps,
-            )
+            try:
+                result = await active.planner.run_task(
+                    effective_goal,
+                    task_id=rid,
+                    max_steps=active.max_steps,
+                )
+            except Exception as first_exc:
+                if _is_local_provider_unreachable(
+                    exc=first_exc
+                ) and await self._maybe_fallback_to_cloud(active, str(first_exc)):
+                    result = await active.planner.run_task(
+                        effective_goal,
+                        task_id=rid,
+                        max_steps=active.max_steps,
+                    )
+                else:
+                    raise
+
+            if _is_local_provider_unreachable(
+                result=result
+            ) and await self._maybe_fallback_to_cloud(
+                active,
+                result.error or result.summary or "Local planner endpoint unreachable",
+            ):
+                result = await active.planner.run_task(
+                    effective_goal,
+                    task_id=rid,
+                    max_steps=active.max_steps,
+                )
             await self.delta_coalescer.flush_run(rid)
 
             if active.cancel_requested or result.status == "cancelled":
