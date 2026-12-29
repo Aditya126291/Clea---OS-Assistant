@@ -21,18 +21,16 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import NonCallableMock
 from uuid import uuid4
 
 import numpy as np
 
 from clea.core.router import is_local_only_route
-from clea.providers.ollama_health import (
-    OllamaHealthCache,
-    get_ollama_health_cache,
-    is_ollama_localhost_url,
-)
+
+if TYPE_CHECKING:
+    from clea.providers.ollama_health import OllamaHealthCache
 
 logger = logging.getLogger(__name__)
 
@@ -550,6 +548,11 @@ class EmbeddingProvider:
         base_url = (configured_url or DEFAULT_OLLAMA_URL).rstrip("/")
         if not base_url.startswith(("http://", "https://")):
             base_url = f"http://{base_url}"
+
+        from clea.providers.ollama_health import (
+            get_ollama_health_cache,
+            is_ollama_localhost_url,
+        )
 
         cache = self.health_cache or (
             get_ollama_health_cache()

@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import stat
+import subprocess
 import sys
 import time
 from collections.abc import AsyncIterator
@@ -22,6 +23,7 @@ from clea.core.hooks import (
     HonestOutcomeGateHook,
     HookContext,
     TurnOutcomeLedger,
+    looks_like_unverified_success_claim,
 )
 from clea.core.policy import RuntimePermissionMode, ToolPolicyMetadata
 from clea.core.protocol import (
@@ -1942,3 +1944,424 @@ def test_classify_write_os_error_locked_and_acl_denied(tmp_path: Path) -> None:
     acl_exc.winerror = 5  # type: ignore[attr-defined]
     code_acl, _ = _classify_write_os_error(target, acl_exc)
     assert code_acl == "acl_denied"
+
+
+# =========================================================================
+# 9. Skeptical Review Regression Guards (PR A Hardening)
+# =========================================================================
+
+
+def test_cold_imports_have_zero_circular_import_crashes() -> None:
+    """Cold importing memory/hooks modules must never crash with circular ImportError."""
+    for mod in (
+        "clea.core.hooks",
+        "clea.memory.store",
+        "clea.memory.retrieval",
+        "clea.memory.consolidation",
+    ):
+        proc = subprocess.run(
+            [sys.executable, "-c", f"import {mod}"],
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+            check=False,
+        )
+        assert proc.returncode == 0, f"Cold import failed for {mod}: {proc.stderr}"
+
+
+def test_outcome_ledger_rejects_cross_dir_substring_and_unrelated_shell_supersession() -> None:
+    from clea.core.hooks import _targets_match
+
+    # Distinct absolute paths sharing a basename and prefix/substring collisions must NEVER match.
+    assert _targets_match("C:/repo/a/index.html", "C:/repo/b/index.html") is False
+    assert _targets_match("C:/repo/app.py", "C:/repo/app.py.bak") is False
+    assert _targets_match("C:/repo/foo", "C:/repo/foobar.txt") is False
+    assert _targets_match("C:/repo/a/index.html", "index.html") is True
+    assert _targets_match("C:/repo/a/index.html", "a/index.html") is True
+
+    # Unrelated `python --version` + `read_file` must NOT supersede a failed `write_file`.
+    ledger = TurnOutcomeLedger()
+    ledger.record_attempt(
+        call_id="w1",
+        tool="write_file",
+        arguments={"path": "C:/repo/report.txt", "content": "updated"},
+        outcome="failed",
+        goal_verified=False,
+        reason="write_failed",
+        is_mutating=True,
+    )
+    ledger.record_attempt(
+        call_id="sh1",
+        tool="run_shell_command",
+        arguments={"command": "python --version"},
+        outcome="succeeded",
+        goal_verified=True,
+        is_mutating=True,
+    )
+    ledger.record_attempt(
+        call_id="r1",
+        tool="read_file",
+        arguments={"path": "C:/repo/report.txt"},
+        outcome="succeeded",
+        goal_verified=True,
+        is_mutating=False,
+    )
+    assert len(ledger.unrecovered_failures(mutating_only=True)) == 1
+    assert ledger.nodes[0].superseded_by is None
+
+    # Contradictory failure+claim and passive-voice claims are caught while honest text passes.
+    assert (
+        looks_like_unverified_success_claim(
+            "open_url failed, so I have verified the page renders cleanly!"
+        )
+        is True
+    )
+    assert looks_like_unverified_success_claim("The file has been saved and updated.") is True
+    assert looks_like_unverified_success_claim("The page is now open in Chrome.") is True
+    assert (
+        looks_like_unverified_success_claim(
+            "The agent failed, and I found that the codebase has 3 layers.",
+            strict_provenance=True,
+        )
+        is True
+    )
+    assert (
+        looks_like_unverified_success_claim(
+            "The file has not been updated because permission was denied."
+        )
+        is False
+    )
+    assert (
+        looks_like_unverified_success_claim("I confirmed that write_file failed with WinError 5.")
+        is False
+    )
+
+
+@pytest.mark.asyncio
+async def test_identical_args_ab_ab_and_aaa_loops_and_self_only_adapter_abort(
+    tmp_path: Path,
+) -> None:
+    memory = MemoryStore(base_dir=tmp_path / "mem")
+    registry = ToolRegistry(audit_logger=AuditLogger(tmp_path / "audit.jsonl"))
+    registry.register(
+        name="tool_a",
+        description="Fails A",
+        input_schema={"type": "object", "properties": {"x": {"type": "string"}}},
+        risk_level=RiskLevel.REVERSIBLE,
+        auto_approve=True,
+        handler=lambda x="": {"ok": False, "error": f"boom_a {x}"},
+    )
+    registry.register(
+        name="tool_b",
+        description="Fails B",
+        input_schema={"type": "object", "properties": {"y": {"type": "string"}}},
+        risk_level=RiskLevel.REVERSIBLE,
+        auto_approve=True,
+        handler=lambda y="": {"ok": False, "error": f"boom_b {y}"},
+    )
+    registry.register(
+        name="harness_spawn_agent",
+        description="Spawn",
+        input_schema={"type": "object", "properties": {"adapter": {"type": "string"}}},
+        risk_level=RiskLevel.REVERSIBLE,
+        auto_approve=True,
+        handler=lambda adapter="codex": {
+            "ok": False,
+            "recoverable": True,
+            "error": "adapter_unavailable",
+            "adapter": adapter,
+            "available_adapters": [adapter],
+        },
+    )
+    try:
+        # Identical-arg A(1)->B(2)->A(1)->B(2)->A(1) must abort on call #5 (never spin to 8/35).
+        turns_ab = [
+            [
+                StreamChunk(
+                    type="tool_call",
+                    tool_call=ToolCall(
+                        id=f"ab-{i}",
+                        name="tool_a" if i % 2 == 0 else "tool_b",
+                        arguments={"x": "1"} if i % 2 == 0 else {"y": "2"},
+                    ),
+                ),
+                StreamChunk(type="done"),
+            ]
+            for i in range(10)
+        ]
+        llm_ab = _ScriptedProvider(turns_ab)
+        agent_ab = AgentLoop(
+            provider=llm_ab,
+            registry=registry,
+            memory=memory,
+            max_tool_rounds=8,
+            dynamic_tools=False,
+        )
+        reply_ab = await agent_ab.run_turn(session=Session(id="s-ab-ident"), user_text="loop")
+        assert llm_ab.calls == 5
+        assert "circuit breaker" in reply_ab.lower()
+
+        # Identical-arg A(1) ignoring blocked_repeated_failure aborts on call #4.
+        turns_aa = [
+            [
+                StreamChunk(
+                    type="tool_call",
+                    tool_call=ToolCall(id=f"aa-{i}", name="tool_a", arguments={"x": "1"}),
+                ),
+                StreamChunk(type="done"),
+            ]
+            for i in range(10)
+        ]
+        llm_aa = _ScriptedProvider(turns_aa)
+        agent_aa = AgentLoop(
+            provider=llm_aa,
+            registry=registry,
+            memory=memory,
+            max_tool_rounds=8,
+            dynamic_tools=False,
+        )
+        reply_aa = await agent_aa.run_turn(session=Session(id="s-aa-ident"), user_text="loop")
+        assert llm_aa.calls == 4
+        assert "circuit breaker" in reply_aa.lower()
+
+        # Self-only available_adapters=["codex"] means zero real alternatives -> strike 1 abort.
+        llm_self = _ScriptedProvider(
+            [
+                [
+                    StreamChunk(
+                        type="tool_call",
+                        tool_call=ToolCall(
+                            id="self-1",
+                            name="harness_spawn_agent",
+                            arguments={"adapter": "codex"},
+                        ),
+                    ),
+                    StreamChunk(type="done"),
+                ],
+                [StreamChunk(type="text_delta", text="should not run"), StreamChunk(type="done")],
+            ]
+        )
+        agent_self = AgentLoop(
+            provider=llm_self,
+            registry=registry,
+            memory=memory,
+            max_tool_rounds=5,
+            dynamic_tools=False,
+        )
+        reply_self = await agent_self.run_turn(session=Session(id="s-self"), user_text="spawn")
+        assert llm_self.calls == 1
+        assert "no alternative adapters" in reply_self.lower()
+
+        # TaskPlanner also aborts on strike 1 when available_adapters only lists the broken adapter.
+        tp_reg = ToolRegistry(audit_logger=AuditLogger(tmp_path / "tp_audit.jsonl"))
+        tp_reg.register(
+            name="run_shell_command",
+            description="Spawn stub",
+            input_schema={"type": "object", "properties": {"adapter": {"type": "string"}}},
+            risk_level=RiskLevel.READ_ONLY,
+            handler=lambda adapter="codex": {
+                "ok": False,
+                "recoverable": True,
+                "error": "adapter_unavailable",
+                "adapter": adapter,
+                "available_adapters": [adapter],
+            },
+        )
+        planner = TaskPlanner(
+            registry=tp_reg,
+            provider=_ScriptedProvider(
+                [
+                    [
+                        StreamChunk(
+                            type="tool_call",
+                            tool_call=ToolCall(
+                                id="tp-self-1",
+                                name="run_shell_command",
+                                arguments={"adapter": "codex"},
+                            ),
+                        ),
+                        StreamChunk(type="done"),
+                    ],
+                    [StreamChunk(type="text_delta", text="nope"), StreamChunk(type="done")],
+                ]
+            ),
+            permission_mode=RuntimePermissionMode.AUTO_SAFE,
+            max_steps=4,
+        )
+        tp_res = await planner.run_task("spawn agent")
+        assert tp_res.ok is False
+        assert tp_res.abort_reason == "adapter_unavailable"
+        assert tp_res.steps_taken == 1
+    finally:
+        memory.close()
+
+
+@pytest.mark.asyncio
+async def test_single_turn_emergency_compaction_and_partial_mutation_jsonl_sync(
+    tmp_path: Path,
+) -> None:
+    memory = MemoryStore(base_dir=tmp_path / "mem")
+    registry = ToolRegistry(audit_logger=AuditLogger(tmp_path / "audit.jsonl"))
+    registry.register(
+        name="big_read",
+        description="Large output",
+        input_schema={"type": "object", "properties": {"i": {"type": "integer"}}},
+        risk_level=RiskLevel.READ_ONLY,
+        handler=lambda i=0: {"ok": True, "data": "X" * 5000, "idx": i},
+    )
+    registry.register(
+        name="mut_op",
+        description="Mutate",
+        input_schema={"type": "object", "properties": {}},
+        risk_level=RiskLevel.REVERSIBLE,
+        auto_approve=True,
+        handler=lambda: {"ok": True},
+    )
+    try:
+        # 1. Single active turn with 8 huge tool outputs compacts earlier tool rounds cleanly.
+        turns_big = [
+            [
+                StreamChunk(
+                    type="tool_call",
+                    tool_call=ToolCall(id=f"big-{i}", name="big_read", arguments={"i": i}),
+                ),
+                StreamChunk(type="done"),
+            ]
+            for i in range(8)
+        ] + [[StreamChunk(type="text_delta", text="All 8 reads done."), StreamChunk(type="done")]]
+        llm_big = _ScriptedProvider(turns_big, provider_name="gemini")
+        router = ModelRouter(
+            routing_mode="cloud",
+            max_input_tokens_per_run=2500,
+            daily_token_budget=100_000,
+        )
+        agent_big = AgentLoop(
+            provider=llm_big,
+            registry=registry,
+            memory=memory,
+            router=router,
+            max_tool_rounds=10,
+            dynamic_tools=False,
+        )
+        reply_big = await agent_big.run_turn(session=Session(id="s-big-1turn"), user_text="read")
+        assert reply_big == "All 8 reads done."
+
+        # 2. Crash after a mutating tool syncs the partial turn to the JSONL transcript.
+        class _CrashOnSecondHop(LLMProvider):
+            provider_name = "fake"
+            model_name = "fake"
+
+            def __init__(self) -> None:
+                self.calls = 0
+
+            async def stream_turn(
+                self,
+                *,
+                messages: list[Message],
+                tools: list[Any],
+                system_prompt: str,
+            ) -> AsyncIterator[StreamChunk]:
+                self.calls += 1
+                if self.calls == 1:
+                    yield StreamChunk(
+                        type="tool_call",
+                        tool_call=ToolCall(id="mut-1", name="mut_op", arguments={}),
+                    )
+                    yield StreamChunk(type="done")
+                else:
+                    raise RuntimeError("upstream_crash_after_mutation")
+
+        agent_crash = AgentLoop(
+            provider=_CrashOnSecondHop(),
+            registry=registry,
+            memory=memory,
+            dynamic_tools=False,
+        )
+        sess_crash = Session(id="s-crash-sync")
+        with pytest.raises(RuntimeError, match="upstream_crash_after_mutation"):
+            await agent_crash.run_turn(session=sess_crash, user_text="apply change")
+        transcript = memory.get_transcript("s-crash-sync")
+        assert transcript is not None
+        assert any("Turn ended early" in str(m.get("text") or "") for m in transcript["messages"])
+    finally:
+        memory.close()
+
+
+@pytest.mark.asyncio
+async def test_consolidation_max_workers_concurrent_state_atomicity(tmp_path: Path) -> None:
+    memory = MemoryStore(base_dir=tmp_path / "mem")
+    try:
+        for sid in ("conc-a", "conc-b"):
+            memory.append_daily_turn(session_id=sid, user_text="u1", assistant_text="a1")
+            memory.append_daily_turn(session_id=sid, user_text="u2", assistant_text="a2")
+
+        class _SlowOfflineLocal(LLMProvider):
+            provider_name = "openai_compat"
+            model_name = "qwen3.5:4b"
+            base_url = "http://127.0.0.1:11434/v1"
+
+            async def stream_turn(
+                self,
+                *,
+                messages: list[Message],
+                tools: list[Any],
+                system_prompt: str,
+            ) -> AsyncIterator[StreamChunk]:
+                await asyncio.sleep(0.03)
+                raise RuntimeError("Local planner endpoint unreachable (ConnectionRefusedError)")
+                yield  # pragma: no cover
+
+        cache = OllamaHealthCache()
+        mgr = ConsolidationManager(
+            memory=memory,
+            provider=_SlowOfflineLocal(),
+            max_workers=2,
+            health_cache=cache,
+        )
+        orig_save = mgr.save_state
+
+        def _slow_save(state_obj: dict[str, Any]) -> None:
+            time.sleep(0.04)
+            orig_save(state_obj)
+
+        mgr.save_state = _slow_save  # type: ignore[method-assign]
+        await mgr.run_crash_recovery(ignore_backoff=True)
+
+        st_sessions = mgr.load_state()["sessions"]
+        pend_sessions = mgr.load_pending()["sessions"]
+        assert st_sessions["conc-a"]["status"] == "deferred_ollama_offline"
+        assert st_sessions["conc-b"]["status"] == "deferred_ollama_offline"
+        assert pend_sessions["conc-a"]["status"] == "deferred_ollama_offline"
+        assert pend_sessions["conc-b"]["status"] == "deferred_ollama_offline"
+    finally:
+        memory.close()
+
+
+@pytest.mark.asyncio
+async def test_dynamic_risk_level_on_tool_call_started_and_agy_extended_efforts(
+    tmp_path: Path,
+) -> None:
+    from clea.harness.cli_runner import build_antigravity_flags
+    from clea.tools.system_controls import register_system_control_tools
+
+    # agy --help supports none|low|medium|high|xhigh|max
+    for eff in ("none", "low", "medium", "high", "xhigh", "max"):
+        flags = build_antigravity_flags(effort=eff)
+        assert "--effort" in flags and eff in flags
+
+    # Dynamic risk level surfaces on AgentLoop._tool_risk_level (and ToolCallStartedEvent)
+    memory = MemoryStore(base_dir=tmp_path / "mem")
+    registry = ToolRegistry(audit_logger=AuditLogger(tmp_path / "audit.jsonl"))
+    register_system_control_tools(registry)
+    try:
+        agent = AgentLoop(provider=_ScriptedProvider([]), registry=registry, memory=memory)
+        assert (
+            agent._tool_risk_level("system_diagnostics", {"kill_port_process": True, "port": 8080})
+            == "destructive"
+        )
+        assert (
+            agent._tool_risk_level("system_diagnostics", {"kill_port_process": False})
+            == "read_only"
+        )
+    finally:
+        memory.close()

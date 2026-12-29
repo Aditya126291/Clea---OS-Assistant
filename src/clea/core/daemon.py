@@ -5950,15 +5950,7 @@ class CleaDaemon:
                 )
 
             def risk_of(name: str, arguments: dict[str, Any] | None = None) -> str:
-                norm_name = (name or "").strip().lower()
-                if norm_name in {"locate_visual_target", "os.locate_visual_target"}:
-                    action = str((arguments or {}).get("action") or "locate").strip().lower()
-                    if action == "locate":
-                        return RiskLevel.READ_ONLY.value
-                try:
-                    return self.agent.registry.get(name).risk_level.value
-                except KeyError:
-                    return RiskLevel.REVERSIBLE.value
+                return self.agent._tool_risk_level(name, arguments)
 
             async def on_tool_start(call: ToolCall) -> None:
                 state.current_call_id = call.id
@@ -6202,15 +6194,7 @@ class CleaDaemon:
                         await persist_task
 
             def risk_of(name: str, arguments: dict[str, Any] | None = None) -> str:
-                norm_name = (name or "").strip().lower()
-                if norm_name in {"locate_visual_target", "os.locate_visual_target"}:
-                    action = str((arguments or {}).get("action") or "locate").strip().lower()
-                    if action == "locate":
-                        return RiskLevel.READ_ONLY.value
-                try:
-                    return self.agent.registry.get(name).risk_level.value
-                except KeyError:
-                    return RiskLevel.REVERSIBLE.value
+                return self.agent._tool_risk_level(name, arguments)
 
             async def on_tool_start(call: ToolCall) -> None:
                 state.current_call_id = call.id

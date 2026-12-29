@@ -911,7 +911,8 @@ _BROWSER_LAUNCH_CMD_RE = re.compile(
 _SHELL_FILE_MUTATE_RE = re.compile(
     r"(?:>>?|\battrib\b|\bset-content\b|\badd-content\b|\bout-file\b|\bset-itemproperty\b|"
     r"\bcopy-item\b|\bmove-item\b|\bnew-item\b|\bremove-item\b|\bchmod\b|\btee\b|\bcp\b|\bmv\b|"
-    r"\bcopy\b|\bmove\b|\bpython\b|\bpowershell\b|\bwrite_text\b|\bopen\s*\()",
+    r"\bcopy\b|\bmove\b|\bwrite_text\b|\bwrite_bytes\b|\bopen\s*\(|"
+    r"\bos\.(?:replace|rename)\b|\bshutil\.(?:copy|move)\b)",
     re.IGNORECASE,
 )
 _PLACEHOLDER_SUMMARY_RE = re.compile(
@@ -946,23 +947,49 @@ def _path_basename(norm_path: str) -> str:
     return norm_path.rsplit("/", 1)[-1]
 
 
+def _is_absolute_norm_path(norm_path: str) -> bool:
+    if not norm_path:
+        return False
+    if "://" in norm_path:
+        return True
+    if norm_path.startswith("/"):
+        return True
+    return len(norm_path) >= 3 and norm_path[0].isalpha() and norm_path[1:3] == ":/"
+
+
 def _targets_match(target_a: str, target_b: str) -> bool:
-    """Return True when two normalized attempt target keys refer to the same target."""
-    a = (target_a or "").strip().lower()
-    b = (target_b or "").strip().lower()
+    """Return True when two normalized attempt target keys refer to the same target.
+
+    Two distinct absolute paths (e.g. ``c:/a/index.html`` vs ``c:/b/index.html``) never
+    match merely by basename, and prefix/substring collisions (``app.py`` vs ``app.py.bak``)
+    are rejected via path-segment boundary matching.
+    """
+    a = _normalize_path_token(target_a)
+    b = _normalize_path_token(target_b)
     if not a or not b:
         return False
     if a == b:
         return True
-    base_a = _path_basename(a)
-    base_b = _path_basename(b)
-    if base_a and base_b and base_a == base_b and ("." in base_a or "/" in a or "/" in b):
+    a_rel = a[2:] if a.startswith("./") else a
+    b_rel = b[2:] if b.startswith("./") else b
+    if a_rel == b_rel:
         return True
-    if base_a and len(base_a) >= 3 and base_a in b:
+    abs_a = _is_absolute_norm_path(a)
+    abs_b = _is_absolute_norm_path(b)
+    if abs_a and abs_b:
+        return False
+    if not abs_b and a.endswith("/" + b_rel):
         return True
-    if base_b and len(base_b) >= 3 and base_b in a:
+    if not abs_a and b.endswith("/" + a_rel):
         return True
     return False
+
+
+def _token_boundary_present(haystack: str, needle: str) -> bool:
+    if not haystack or not needle:
+        return False
+    pattern = r"(?<![A-Za-z0-9._-])" + re.escape(needle) + r"(?![A-Za-z0-9._-])"
+    return bool(re.search(pattern, haystack, re.IGNORECASE))
 
 
 def _shell_mentions_target(command: str, target_key: str) -> bool:
@@ -970,10 +997,10 @@ def _shell_mentions_target(command: str, target_key: str) -> bool:
     tgt_norm = _normalize_path_token(target_key)
     if not cmd_norm or not tgt_norm:
         return False
-    if tgt_norm in cmd_norm:
+    if _token_boundary_present(cmd_norm, tgt_norm):
         return True
     base = _path_basename(tgt_norm)
-    return bool(base and len(base) >= 3 and base in cmd_norm)
+    return bool(base and len(base) >= 3 and _token_boundary_present(cmd_norm, base))
 
 
 def classify_attempt_intent(
@@ -1369,10 +1396,8 @@ class TurnOutcomeLedger:
                 if _targets_match(prev.target_key, success_node.target_key):
                     had_shell_recovery = any(
                         s_step > prev.step_index
-                        and (
-                            _shell_mentions_target(s_cmd, prev.target_key)
-                            or bool(_SHELL_FILE_MUTATE_RE.search(s_cmd))
-                        )
+                        and _shell_mentions_target(s_cmd, prev.target_key)
+                        and bool(_SHELL_FILE_MUTATE_RE.search(s_cmd))
                         for s_step, _s_id, s_cmd in self._shell_file_recoveries
                     )
                     if had_shell_recovery:
@@ -1508,6 +1533,10 @@ _UNVERIFIED_MID_SENTENCE_CLAIM_RE = re.compile(
     r"here\s+(?:are|is)\s+(?:the\s+)?(?:results?|findings?|summary|report|output|analysis|files?)|"
     r"(?:i|we)\s+(?:have\s+|'ve\s+)?(?:gathered|collected|compiled|verified|confirmed|"
     r"completed|finished|written|updated|created|saved|opened|rendered|fixed|resolved)\b|"
+    r"(?:i|we)\s+(?:found|discovered|determined|concluded)\s+that\b|"
+    r"(?:has|have)\s+been\s+(?:written|updated|created|saved|opened|rendered|fixed|resolved|"
+    r"completed|verified)\b|"
+    r"is\s+now\s+(?:open|opened|saved|updated|written|ready|fixed|rendered|verified)\b|"
     r"(?:the\s+)?(?:agents?|subagents?|workers?)\s+(?:have\s+)?(?:completed|finished|found|"
     r"returned|reported|gathered|analyzed|produced)|"
     r"based\s+on\s+(?:the\s+)?(?:agents?|subagents?)(?:'s|s')?\s+(?:results?|findings?|output|analysis)|"
@@ -1542,14 +1571,20 @@ def looks_like_unverified_success_claim(
         return False
     if _UNVERIFIED_CLAIM_PREFIX_RE.search(cleaned):
         return True
-    has_mid_claim = bool(_UNVERIFIED_MID_SENTENCE_CLAIM_RE.search(cleaned))
-    if not has_mid_claim:
+    claim_matches = list(_UNVERIFIED_MID_SENTENCE_CLAIM_RE.finditer(cleaned))
+    if not claim_matches:
         return False
     if strict_provenance:
-        # Even if the text mentions "stopped" elsewhere, asserting gathered results when
-        # spawned agents returned 0 output must be blocked.
+        # Even if the text mentions "stopped" or "failed" elsewhere, asserting gathered
+        # results when spawned agents returned 0 output must be blocked.
         return True
-    return not bool(_HONEST_NON_SUCCESS_RE.search(cleaned))
+    honest_matches = list(_HONEST_NON_SUCCESS_RE.finditer(cleaned))
+    if not honest_matches:
+        return True
+    # Catch contradictory replies like "open_url failed, so I have verified the page renders!"
+    # where an affirmative success/verification claim follows the last failure acknowledgment.
+    last_honest_end = honest_matches[-1].end()
+    return any(m.start() >= last_honest_end for m in claim_matches)
 
 
 class HonestOutcomeGateHook:

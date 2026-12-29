@@ -2432,6 +2432,9 @@ class HarnessEngine:
             active.checkpoint_captured_this_turn = False
             active.queued_steering.append(cleaned)
 
+            # Give resumed/steered turns a fresh per-turn cloud input cap (while keeping
+            # cumulative daily spend intact on the shared CloudBudgetTracker).
+            self.model_router.budget.reset_run(run_id)
             provider, provider_route = self._select_provider_for_route(run_id, active.model_route)
             active.provider_route = provider_route
             active.planner = self._make_planner_for_run(
@@ -2598,6 +2601,7 @@ class HarnessEngine:
         self._runs.pop(run_id, None)
         self._artifacts_by_run.pop(run_id, None)
         self.output_hub.clear_run(run_id)
+        self.model_router.budget.reset_run(run_id)
         deleted = self.store.delete_run(run_id)
         if deleted:
             await self._emit(HarnessRunDeletedEvent(data=HarnessRunDeletedData(run_id=run_id)))
@@ -2613,6 +2617,7 @@ class HarnessEngine:
             self._runs.pop(rid, None)
             self._artifacts_by_run.pop(rid, None)
             self.output_hub.clear_run(rid)
+            self.model_router.budget.reset_run(rid)
             await self._emit(HarnessRunDeletedEvent(data=HarnessRunDeletedData(run_id=rid)))
         return {"ok": True, "deleted_ids": deleted_ids, "deleted_count": len(deleted_ids)}
 
@@ -2740,6 +2745,9 @@ class HarnessEngine:
                     active.run_id,
                     active.workspace_root,
                 )
+            # Give resumed/steered turns a fresh per-turn cloud input cap (while keeping
+            # cumulative daily spend intact on the shared CloudBudgetTracker).
+            self.model_router.budget.reset_run(run_id)
             provider, provider_route = self._select_provider_for_route(run_id, active.model_route)
             active.provider_route = provider_route
             active.planner = self._make_planner_for_run(

@@ -2120,13 +2120,15 @@ class TaskPlanner:
                     adapter_key = adapter_name.lower()
                     raw_avail = result_dict.get("available_adapters")
                     available_adapters = (
-                        [str(a).strip() for a in raw_avail if str(a).strip()]
+                        [
+                            str(a).strip()
+                            for a in raw_avail
+                            if str(a).strip() and str(a).strip().lower() != adapter_key
+                        ]
                         if isinstance(raw_avail, list)
                         else []
                     )
-                    has_alternatives = bool(available_adapters) or (
-                        result_dict.get("recoverable") is True
-                    )
+                    has_alternatives = bool(available_adapters)
                     result_dict = dict(result_dict)
                     result_dict["ok"] = False
                     result_dict["recoverable"] = has_alternatives

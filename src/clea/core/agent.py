@@ -1566,7 +1566,13 @@ class AgentLoop:
             if action == "locate":
                 return "read_only"
         try:
-            return self.registry.get(name).risk_level.value
+            defn = self.registry.get(name)
+            eff = self.policy_engine.effective_effect(defn, arguments or {})
+            if eff == "destructive":
+                return RiskLevel.DESTRUCTIVE.value
+            if eff != "read_only" and defn.risk_level is RiskLevel.READ_ONLY:
+                return RiskLevel.REVERSIBLE.value
+            return defn.risk_level.value
         except KeyError:
             return "reversible"
 
@@ -1726,6 +1732,31 @@ class AgentLoop:
             ok, warn, reason, total_est = _check_now()
             if ok:
                 return (ok, warn, reason, total_est)
+
+        # Stage 2b: Prune earlier resolved tool outputs within the active turn while
+        # preserving the most recent tool round verbatim and keeping tool_call pairing intact.
+        tool_round_indices = [
+            i
+            for i, m in enumerate(session.messages)
+            if m.role == "assistant" and bool(m.tool_calls)
+        ]
+        if len(tool_round_indices) >= 2:
+            latest_round_idx = tool_round_indices[-1]
+            pruned_current = False
+            for idx in range(latest_round_idx):
+                msg = session.messages[idx]
+                if msg.role == "tool" and len(msg.content or "") > 64:
+                    session.messages[idx] = msg.model_copy(
+                        update={
+                            "content": '{"pruned":true}',
+                            "artifact_expired": True,
+                        }
+                    )
+                    pruned_current = True
+            if pruned_current:
+                ok, warn, reason, total_est = _check_now()
+                if ok:
+                    return (ok, warn, reason, total_est)
 
         # Stage 3: Summarize oldest turns keeping latest 2-3 turns verbatim (then latest 1).
         for keep_turns in (3, 2, 1):
@@ -2091,13 +2122,14 @@ class AgentLoop:
             adapter_key = adapter_name.lower()
 
             if isinstance(payload.get("available_adapters"), list):
-                available_adapters = [
+                raw_adapters = [
                     str(a).strip() for a in payload["available_adapters"] if str(a).strip()
                 ]
             else:
-                available_adapters = self._available_healthy_adapters()
+                raw_adapters = self._available_healthy_adapters()
 
-            has_alternatives = bool(available_adapters) or payload.get("recoverable") is True
+            available_adapters = [a for a in raw_adapters if a.lower() != adapter_key]
+            has_alternatives = bool(available_adapters)
             payload["ok"] = False
             payload["recoverable"] = has_alternatives
             payload["error"] = "adapter_unavailable"
@@ -2852,6 +2884,9 @@ class AgentLoop:
                             )
                             session.messages.append(tool_msg)
                             if not is_plan_block:
+                                block_err = str(
+                                    blocked_payload.get("error") or "blocked_by_circuit_breaker"
+                                )
                                 _record_ledger_attempt(
                                     call,
                                     blocked_payload,
@@ -2859,14 +2894,37 @@ class AgentLoop:
                                     True,
                                     {
                                         "tool": call.name,
-                                        "reason": str(
-                                            blocked_payload.get("error")
-                                            or "blocked_by_circuit_breaker"
-                                        ),
+                                        "reason": block_err,
                                         "detail": str(blocked_payload.get("reason") or ""),
                                     },
                                     blocked=True,
                                 )
+                                rolling_transport_failures.append(True)
+                                if block_err == "repeated_identical_failure":
+                                    identical_failure_counts[call_sig] = (
+                                        identical_failure_counts.get(call_sig, 0) + 1
+                                    )
+                                if (
+                                    _rolling_window_tripped()
+                                    or identical_failure_counts.get(call_sig, 0) >= 4
+                                ):
+                                    assistant_tool_msg.tool_calls = list(executed_in_round)
+                                    last_err = str(
+                                        blocked_payload.get("reason")
+                                        or blocked_payload.get("error")
+                                        or "blocked repeated failure"
+                                    )
+                                    abort_reply = (
+                                        f"Stopped immediately because tool failures tripped "
+                                        f"the circuit breaker on `{call.name}` "
+                                        f"({sum(rolling_transport_failures)}/"
+                                        f"{len(rolling_transport_failures)} recent calls "
+                                        f"failed). Last error: {last_err}"
+                                    )
+                                    return await _commit_turn_exit(
+                                        abort_reply,
+                                        exit_status="stall_aborted",
+                                    )
                             continue
 
                         launch_info = _extract_launch_target(call.name, call.arguments)
@@ -3307,45 +3365,50 @@ class AgentLoop:
                 session.working_summary = pre_turn_working_summary
             else:
                 # Preserve real mutating tool history instead of wiping session.messages
-                # wholesale; trim any dangling unpaired tool_calls so next turn stays valid.
+                # wholesale; trim any dangling unpaired tool_calls across the history so
+                # the next turn remains strictly wire-valid even if mid-turn compaction ran.
                 answered_ids = {
                     m.tool_call_id for m in session.messages if m.role == "tool" and m.tool_call_id
                 }
-                while (
-                    session.messages
-                    and session.messages[-1].role == "assistant"
-                    and session.messages[-1].tool_calls
-                ):
-                    paired = [tc for tc in session.messages[-1].tool_calls if tc.id in answered_ids]
-                    if paired:
-                        session.messages[-1] = session.messages[-1].model_copy(
-                            update={"tool_calls": paired}
-                        )
-                        break
-                    session.messages.pop()
-                # Also ensure any assistant tool_call message earlier in this turn only retains
-                # tool_calls that actually received a matching tool response.
-                for idx in range(len(pre_turn_messages), len(session.messages)):
-                    msg = session.messages[idx]
+                cleaned_messages: list[Message] = []
+                for msg in session.messages:
                     if msg.role == "assistant" and msg.tool_calls:
                         paired = [tc for tc in msg.tool_calls if tc.id in answered_ids]
+                        if not paired:
+                            if msg.content:
+                                cleaned_messages.append(msg.model_copy(update={"tool_calls": []}))
+                            continue
                         if len(paired) != len(msg.tool_calls):
-                            session.messages[idx] = msg.model_copy(update={"tool_calls": paired})
+                            cleaned_messages.append(msg.model_copy(update={"tool_calls": paired}))
+                            continue
+                    cleaned_messages.append(msg)
+                session.messages = cleaned_messages
                 err_label = (
                     "cancelled"
                     if isinstance(exc, asyncio.CancelledError)
                     else f"{type(exc).__name__}: {exc}"
                 )
+                partial_note = (
+                    f"[Turn ended early ({err_label}) after executing "
+                    f"{len(executed_tool_calls)} tool call(s).]"
+                )
                 session.messages.append(
                     Message(
                         role="assistant",
-                        content=(
-                            f"[Turn ended early ({err_label}) after executing "
-                            f"{len(executed_tool_calls)} tool call(s).]"
-                        ),
+                        content=partial_note,
                     )
                 )
                 session._last_turn_tool_calls = list(executed_tool_calls)  # type: ignore[attr-defined]
+                with contextlib.suppress(BaseException):
+                    await asyncio.shield(
+                        self._run_memory_io(
+                            self.memory.append_daily_turn,
+                            session_id=session.id,
+                            user_text=user_text,
+                            assistant_text=partial_note,
+                            tool_calls=executed_tool_calls or None,
+                        )
+                    )
             raise
         finally:
             if turn_budget_id is not None:

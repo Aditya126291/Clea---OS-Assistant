@@ -74,7 +74,9 @@ DEFAULT_TERMINATE_GRACE_S = 0.5
 DEFAULT_CLI_INACTIVITY_TIMEOUT_S = 300.0
 SAFE_ARGV_PROMPT_MAX_BYTES = 2048
 NDJSON_LINE_OVERFLOW_SENTINEL = "__CLEA_NDJSON_LINE_OVERFLOW__:"
-_VALID_ANTIGRAVITY_EFFORTS: frozenset[str] = frozenset({"low", "medium", "high"})
+_VALID_ANTIGRAVITY_EFFORTS: frozenset[str] = frozenset(
+    {"none", "low", "medium", "high", "xhigh", "max"}
+)
 
 _SESSION_ID_CONTROL_RE = re.compile(r"[\r\n\x00]")
 _SSH_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$")
@@ -2356,6 +2358,7 @@ async def run_cli_adapter(
         stdout_task = asyncio.create_task(_read_stdout(), name=f"cli-stdout-{adapter}")
         stderr_task = asyncio.create_task(_read_stderr(), name=f"cli-stderr-{adapter}")
         stdin_task: asyncio.Task[None] | None = None
+        drain_followups_fn: Callable[[], Awaitable[None]] | None = None
 
         if use_stdin_prompt and not is_agy_streaming:
 
@@ -2394,6 +2397,8 @@ async def run_cli_adapter(
                         if nxt_drop is None:
                             break
                         aborted_followups += 1
+
+            drain_followups_fn = _drain_aborted_followups
 
             async def _stream_agy_turns() -> None:
                 stdin = getattr(proc, "stdin", None)
@@ -2570,6 +2575,9 @@ async def run_cli_adapter(
                     *(t for t in (stdin_task, stdout_task, stderr_task) if t is not None),
                     return_exceptions=True,
                 )
+                if inactivity_timed_out and drain_followups_fn is not None:
+                    with contextlib.suppress(Exception):
+                        await drain_followups_fn()
             else:
                 await asyncio.gather(
                     *(t for t in (stdin_task, stdout_task, stderr_task) if t is not None)
