@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   Command,
   LayoutGrid,
   Maximize2,
@@ -10,7 +11,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useCallback, useMemo } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import {
@@ -35,22 +36,26 @@ import { AgentCard } from "./AgentCard";
 import { HarnessSubViews } from "./HarnessSubViews";
 import type { InspectorTab } from "./InspectorPanel";
 
-function matchesFilter(run: HarnessRunSummary, filter: HarnessGridFilter): boolean {
-  switch (filter) {
-    case "active":
-      return !isTerminalHarnessStatus(run.status);
-    case "idle":
-      return (
-        run.status === "awaiting_plan" ||
-        (isExternalCliAdapter(run.adapter) &&
-          (run.status === "succeeded" || run.status === "cancelled"))
-      );
-    case "completed":
-      return isTerminalHarnessStatus(run.status);
-    case "all":
-    default:
-      return true;
+function classifyRunBucket(run: HarnessRunSummary): Exclude<HarnessGridFilter, "all"> {
+  if (run.status === "cancelled") {
+    return "cancelled";
   }
+  if (run.status === "running" || run.status === "queued" || run.status === "awaiting_approval") {
+    return "active";
+  }
+  if (
+    run.status === "awaiting_plan" ||
+    run.status === "paused" ||
+    (isExternalCliAdapter(run.adapter) && run.status === "succeeded")
+  ) {
+    return "idle";
+  }
+  return "completed";
+}
+
+function matchesFilter(run: HarnessRunSummary, filter: HarnessGridFilter): boolean {
+  if (filter === "all") return true;
+  return classifyRunBucket(run) === filter;
 }
 
 export interface HarnessWorkspaceProps {
@@ -69,6 +74,7 @@ const FILTER_OPTIONS: Array<{ id: HarnessGridFilter; label: string }> = [
   { id: "active", label: "Active" },
   { id: "idle", label: "Idle" },
   { id: "completed", label: "Completed" },
+  { id: "cancelled", label: "Cancelled" },
 ];
 
 export function HarnessWorkspace({
@@ -98,24 +104,29 @@ export function HarnessWorkspace({
   const loadAdapters = useHarnessStore((s) => s.loadAdapters);
   const clearRuns = useHarnessStore((s) => s.clearRuns);
   const setCommandPaletteOpen = useCleaStore((s) => s.setCommandPaletteOpen);
+  const [confirmingClearAll, setConfirmingClearAll] = useState(false);
 
-  const { counts, filteredRunIds } = useMemo(() => {
+  const { counts, terminalCount, filteredRunIds } = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
     const bucketCounts: Record<HarnessGridFilter, number> = {
       all: 0,
       active: 0,
       idle: 0,
       completed: 0,
+      cancelled: 0,
     };
+    let finishedTerminal = 0;
     const matched: string[] = [];
 
     for (const id of runOrder) {
       const run = runsById[id];
       if (!run) continue;
       bucketCounts.all += 1;
-      if (matchesFilter(run, "active")) bucketCounts.active += 1;
-      if (matchesFilter(run, "idle")) bucketCounts.idle += 1;
-      if (matchesFilter(run, "completed")) bucketCounts.completed += 1;
+      const bucket = classifyRunBucket(run);
+      bucketCounts[bucket] += 1;
+      if (isTerminalHarnessStatus(run.status)) {
+        finishedTerminal += 1;
+      }
 
       if (!matchesFilter(run, gridFilter)) continue;
       if (query) {
@@ -134,8 +145,10 @@ export function HarnessWorkspace({
       matched.push(id);
     }
 
-    return { counts: bucketCounts, filteredRunIds: matched };
+    return { counts: bucketCounts, terminalCount: finishedTerminal, filteredRunIds: matched };
   }, [runOrder, runsById, gridFilter, searchQuery]);
+
+  const showClearAllConfirm = confirmingClearAll && counts.all > 0 && terminalCount === 0;
 
   const handleToggleFocus = useCallback(
     (runId: string) => {
@@ -330,26 +343,69 @@ export function HarnessWorkspace({
                 />
               </Button>
 
-              {counts.all > 0 && (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => void clearRuns(counts.completed === 0)}
-                  aria-label={counts.completed > 0 ? "Clear finished agents" : "Clear all agents"}
-                  title={
-                    counts.completed > 0
-                      ? "Clear finished/idle headless CLI runs"
-                      : "Stop and remove all agents"
-                  }
-                  data-testid="harness-clear-agents"
-                  className="h-7 gap-1 px-2 text-xs text-[var(--text-muted)] hover:text-[var(--danger)]"
-                >
-                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span className="hidden sm:inline">
-                    {counts.completed > 0 ? "Clear" : "Clear All"}
-                  </span>
-                </Button>
-              )}
+              {counts.all > 0 &&
+                (showClearAllConfirm ? (
+                  <div
+                    role="alertdialog"
+                    aria-label="Confirm clearing active agents"
+                    data-testid="harness-clear-all-confirm"
+                    className="inline-flex items-center gap-1 rounded-md border border-red-500/40 bg-red-500/10 px-1.5 py-0.5"
+                  >
+                    <AlertTriangle
+                      className="h-3.5 w-3.5 shrink-0 text-[var(--danger)]"
+                      aria-hidden="true"
+                    />
+                    <span className="text-[11px] font-medium text-[var(--danger)]">
+                      Stop {counts.active > 0 ? counts.active : counts.all} active?
+                    </span>
+                    <Button
+                      size="sm"
+                      variant="destructive"
+                      onClick={() => {
+                        setConfirmingClearAll(false);
+                        void clearRuns(true);
+                      }}
+                      data-testid="harness-clear-all-confirm-btn"
+                      className="h-6 px-2 text-[11px]"
+                    >
+                      Confirm Clear All
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => setConfirmingClearAll(false)}
+                      data-testid="harness-clear-all-cancel-btn"
+                      className="h-6 px-1.5 text-[11px]"
+                    >
+                      Cancel
+                    </Button>
+                  </div>
+                ) : (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      if (terminalCount > 0) {
+                        void clearRuns(false);
+                      } else {
+                        setConfirmingClearAll(true);
+                      }
+                    }}
+                    aria-label={terminalCount > 0 ? "Clear finished agents" : "Clear all agents"}
+                    title={
+                      terminalCount > 0
+                        ? "Clear finished/idle headless CLI runs"
+                        : "Stop and remove all active agents (asks confirmation)"
+                    }
+                    data-testid="harness-clear-agents"
+                    className="h-7 gap-1 px-2 text-xs text-[var(--text-muted)] hover:text-[var(--danger)]"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span className="hidden sm:inline">
+                      {terminalCount > 0 ? "Clear" : "Clear All"}
+                    </span>
+                  </Button>
+                ))}
 
               <Button
                 size="sm"

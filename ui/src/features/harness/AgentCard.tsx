@@ -75,7 +75,7 @@ function deriveCardStatus(
     case "failed":
       return { label: "Error", dotClass: "bg-[var(--danger)]" };
     case "cancelled":
-      return { label: "Idle", dotClass: "bg-[var(--text-subtle)]" };
+      return { label: "Cancelled", dotClass: "bg-[var(--text-subtle)]" };
     default:
       return { label: "Idle", dotClass: "bg-[var(--text-subtle)]" };
   }
@@ -363,7 +363,15 @@ export const AgentCard = memo(function AgentCard({
           <span className="shrink-0 rounded border border-[var(--border)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
             {adapterLabel}
           </span>
-          <span className="hidden sm:inline shrink-0 text-[10px] text-[var(--text-subtle)]">
+          <span
+            data-testid={`agent-card-status-${runId}`}
+            className={cn(
+              "shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium",
+              run.status === "cancelled"
+                ? "border border-[var(--border)] bg-[var(--bg-subtle)] text-[var(--text-muted)]"
+                : "text-[var(--text-subtle)]",
+            )}
+          >
             {statusInfo.label}
           </span>
           {folderName && (

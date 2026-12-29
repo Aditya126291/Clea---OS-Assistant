@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
 import {
+  resolveDefaultHarnessAdapter,
   useHarnessActiveProjectPath,
   useHarnessAdapters,
   useHarnessProjects,
@@ -44,6 +45,7 @@ function NewAgentModalBody({
   const projects = useHarnessProjects();
   const activeProjectPath = useHarnessActiveProjectPath();
   const draft = useHarnessStore((s) => s.draft);
+  const draftAdapterExplicit = useHarnessStore((s) => s.draftAdapterExplicit);
   const creatingRun = useHarnessStore((s) => s.creatingRun);
   const createRun = useHarnessStore((s) => s.createRun);
   const setSelectedNav = useHarnessStore((s) => s.setSelectedNav);
@@ -61,8 +63,9 @@ function NewAgentModalBody({
   const initialWs = initialWorkspacePath ?? activeProjectPath ?? draft.workspacePath ?? "";
   const initialParsedSsh = useMemo(() => parseSshWorkspaceUri(initialWs), [initialWs]);
 
+  const defaultAdapter = useMemo(() => resolveDefaultHarnessAdapter(adapters), [adapters]);
   const [adapter, setAdapter] = useState<HarnessAdapterId>(
-    initialAdapter ?? draft.adapter ?? "clea_local",
+    initialAdapter ?? (draftAdapterExplicit ? draft.adapter : defaultAdapter),
   );
   const [workspacePath, setWorkspacePath] = useState(initialParsedSsh ? "" : initialWs);
   const [sshHost, setSshHost] = useState(() => initialParsedSsh?.host ?? sshHosts[0]?.alias ?? "");
