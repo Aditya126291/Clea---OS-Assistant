@@ -151,6 +151,8 @@ def test_build_adapter_commands_all_adapters() -> None:
         "stream-json",
         "--verbose",
         "--include-partial-messages",
+        "--permission-mode",
+        "default",
     ]
 
     claude_resume = build_adapter_command(
@@ -208,13 +210,23 @@ def test_build_adapter_commands_all_adapters() -> None:
         "resume",
         "thread-99",
         "--json",
+        "-C",
+        "/repo/app",
         "--sandbox",
         "workspace-write",
         "Continue",
     ]
 
     gemini_cmd = build_adapter_command("gemini_cli", "Explain module")
-    assert gemini_cmd == ["gemini", "-p", "Explain module", "--output-format", "stream-json"]
+    assert gemini_cmd == [
+        "gemini",
+        "--approval-mode",
+        "default",
+        "-p",
+        "Explain module",
+        "--output-format",
+        "stream-json",
+    ]
 
     gemini_resume = build_adapter_command(
         "gemini_cli",
@@ -225,6 +237,8 @@ def test_build_adapter_commands_all_adapters() -> None:
         "gemini",
         "--resume",
         "gem-uuid-1",
+        "--approval-mode",
+        "default",
         "-p",
         "Follow up",
         "--output-format",
@@ -232,7 +246,15 @@ def test_build_adapter_commands_all_adapters() -> None:
     ]
 
     opencode_cmd = build_adapter_command("opencode", "Summarize repo")
-    assert opencode_cmd == ["opencode", "run", "--format", "json", "Summarize repo"]
+    assert opencode_cmd == [
+        "opencode",
+        "run",
+        "--format",
+        "json",
+        "--agent",
+        "build",
+        "Summarize repo",
+    ]
 
     opencode_resume = build_adapter_command(
         "opencode",
@@ -244,6 +266,8 @@ def test_build_adapter_commands_all_adapters() -> None:
         "run",
         "--format",
         "json",
+        "--agent",
+        "build",
         "--session",
         "ses_abc",
         "Next step",

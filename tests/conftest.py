@@ -69,6 +69,7 @@ def _sandbox_clea_environment(
     # Prevent daemon startup from spawning host Get-StartApps PowerShell during unrelated tests.
     monkeypatch.setenv("CLEA_DISABLE_STARTUP_APP_WARMUP", "1")
 
+    from clea.providers.ollama_health import reset_ollama_health_cache
     from clea.tools.cdp_bridge import set_default_cdp_bridge
     from clea.tools.uia_com import set_default_uia_com_engine
     from clea.tools.windows_os import (
@@ -76,6 +77,7 @@ def _sandbox_clea_environment(
         invalidate_installed_apps_cache,
     )
 
+    reset_ollama_health_cache()
     set_default_cdp_bridge(None)
     set_default_uia_com_engine(None)
     clear_last_screen_geometry()

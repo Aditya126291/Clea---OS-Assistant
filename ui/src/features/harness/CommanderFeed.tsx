@@ -9,14 +9,16 @@ import {
   Wrench,
 } from "lucide-react";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { ApprovalCard } from "@/features/approvals/ApprovalCard";
 import { MarkdownContent } from "@/features/chat/MarkdownContent";
 import { cn } from "@/lib/utils";
-import type { ChatMessage, ToolCallItem, TranscriptData } from "@/protocol/types";
+import type { ApprovalDecision, ChatMessage, ToolCallItem, TranscriptData } from "@/protocol/types";
 
 export interface CommanderFeedProps {
   messages: ChatMessage[];
   voiceTranscripts: TranscriptData[];
   onFocusAgent: (runId: string) => void;
+  onRespondApproval?: (approvalId: string, decision: ApprovalDecision) => void;
 }
 
 const HARNESS_AGENT_TOOLS = new Set([
@@ -227,9 +229,11 @@ const CompactToolChip = memo(function CompactToolChip({ call }: { call: ToolCall
 const ChatFeedRow = memo(function ChatFeedRow({
   msg,
   onFocusAgent,
+  onRespondApproval,
 }: {
   msg: ChatMessage;
   onFocusAgent: (runId: string) => void;
+  onRespondApproval?: (approvalId: string, decision: ApprovalDecision) => void;
 }) {
   if (msg.role === "user") {
     return (
@@ -262,6 +266,20 @@ const ChatFeedRow = memo(function ChatFeedRow({
         <div className="flex flex-wrap gap-1">
           {otherCalls.map((call) => (
             <CompactToolChip key={call.callId} call={call} />
+          ))}
+        </div>
+      )}
+
+      {msg.approvals.length > 0 && (
+        <div className="space-y-1.5" data-testid="commander-inline-approvals">
+          {msg.approvals.map((approval) => (
+            <ApprovalCard
+              key={approval.approvalId}
+              approval={approval}
+              onRespond={(approvalId, decision) => {
+                onRespondApproval?.(approvalId, decision);
+              }}
+            />
           ))}
         </div>
       )}
@@ -381,6 +399,7 @@ export const CommanderFeed = memo(function CommanderFeed({
   messages,
   voiceTranscripts,
   onFocusAgent,
+  onRespondApproval,
 }: CommanderFeedProps) {
   const bottomRef = useRef<HTMLDivElement>(null);
 
@@ -445,13 +464,17 @@ export const CommanderFeed = memo(function CommanderFeed({
   }, [messages, normalizedVoice, orderTracker]);
 
   const lastMessageContent = messages[messages.length - 1]?.content ?? "";
+  const totalApprovalsCount = useMemo(
+    () => messages.reduce((sum, m) => sum + m.approvals.length, 0),
+    [messages],
+  );
   const lastVoiceText = normalizedVoice[normalizedVoice.length - 1]?.entry.text ?? "";
 
   useEffect(() => {
     if (typeof bottomRef.current?.scrollIntoView === "function") {
       bottomRef.current.scrollIntoView({ behavior: "auto" });
     }
-  }, [unifiedItems.length, lastMessageContent, lastVoiceText]);
+  }, [unifiedItems.length, lastMessageContent, totalApprovalsCount, lastVoiceText]);
 
   if (unifiedItems.length === 0) {
     return (
@@ -479,7 +502,12 @@ export const CommanderFeed = memo(function CommanderFeed({
     >
       {unifiedItems.map((item) =>
         item.kind === "chat" ? (
-          <ChatFeedRow key={item.key} msg={item.msg} onFocusAgent={onFocusAgent} />
+          <ChatFeedRow
+            key={item.key}
+            msg={item.msg}
+            onFocusAgent={onFocusAgent}
+            onRespondApproval={onRespondApproval}
+          />
         ) : (
           <VoiceFeedRow key={item.key} entry={item.entry} rowKey={item.key} />
         ),

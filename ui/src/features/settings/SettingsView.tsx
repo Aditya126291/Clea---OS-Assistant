@@ -177,8 +177,13 @@ export function SettingsView() {
           </Card>
 
           <Card>
-            <CardHeader>
+            <CardHeader className="flex flex-row items-center justify-between gap-2">
               <CardTitle>Permission Tiers</CardTitle>
+              {settings?.permission_mode && (
+                <Badge variant="neutral" className="font-mono text-[10px]">
+                  {settings.permission_mode}
+                </Badge>
+              )}
             </CardHeader>
             <CardContent className="space-y-2 text-xs">
               {settings?.permission_tiers.map((item) => {
@@ -189,10 +194,17 @@ export function SettingsView() {
                 return (
                   <div
                     key={item.tier}
-                    className="flex items-center justify-between rounded-md border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-2"
+                    className="rounded-md border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-2"
                   >
-                    <span className="font-mono text-[var(--text)]">{item.tier}</span>
-                    <Badge variant={policy.variant}>{policy.label}</Badge>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono text-[var(--text)]">{item.tier}</span>
+                      <Badge variant={policy.variant}>{policy.label}</Badge>
+                    </div>
+                    {item.description && (
+                      <p className="mt-1 text-[11px] text-[var(--text-muted)]">
+                        {item.description}
+                      </p>
+                    )}
                   </div>
                 );
               }) ?? <p className="text-[var(--text-subtle)]">Unavailable.</p>}

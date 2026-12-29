@@ -1683,7 +1683,9 @@ async def test_chat_gui_action_typing_minimized_abort_and_nonblocking_ws(
 
             assert final2.ok is True
             finished2 = next(e for e in events2 if isinstance(e, ToolCallFinishedEvent))
-            assert finished2.data.is_error is False
+            # Top-level ok=False sets ToolCallFinishedEvent.is_error=True so failed tools
+            # never render as green pills in Panel 3.
+            assert finished2.data.is_error is True
             parsed2 = json.loads(finished2.data.output)
             assert parsed2["ok"] is False
             assert parsed2["status"] == "aborted_precondition"
@@ -1748,9 +1750,7 @@ def test_verification_outcome_classification_and_winrt_import_and_prompts() -> N
     unavail_session = VerificationOutcome(
         verified=False, reason="no_media_session", status="unavailable"
     )
-    fail_bounds = VerificationOutcome(
-        verified=False, reason="bounds_mismatch", status="timeout"
-    )
+    fail_bounds = VerificationOutcome(verified=False, reason="bounds_mismatch", status="timeout")
     assert ok_out.outcome_kind == "verified"
     assert unavail_winrt.outcome_kind == "unavailable"
     assert unavail_session.outcome_kind == "unavailable"
@@ -2115,9 +2115,10 @@ async def test_chat_gui_action_handles_null_optional_args_and_daemon_survives_er
     orig_dispatch = daemon._dispatch_request
 
     async def _flaky_dispatch(conn: Any, frame: Any) -> None:
-        if getattr(frame, "method", "") == "os.gui_action" and getattr(
-            getattr(frame, "params", None), "action", ""
-        ) == "wait":
+        if (
+            getattr(frame, "method", "") == "os.gui_action"
+            and getattr(getattr(frame, "params", None), "action", "") == "wait"
+        ):
             raise RuntimeError("boom inside dispatch")
         await orig_dispatch(conn, frame)
 
@@ -2897,6 +2898,3 @@ def test_uia_expected_hwnd_after_snap_mid_ps_close_and_partial_sendinput(
         windows_os._send_unicode_text(_PartialSendInputU32(), "a", interval_ms=0)
 
     set_ui_snapshot_state({})
-
-
-

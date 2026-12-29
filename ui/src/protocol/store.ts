@@ -117,7 +117,11 @@ export interface CleaStoreState {
   sendMessage: (
     text: string,
     image?: ChatImageAttachment,
-    options?: { preserveView?: boolean; source?: ChatSource },
+    options?: {
+      preserveView?: boolean;
+      source?: ChatSource;
+      activeWorkspacePath?: string | null;
+    },
   ) => Promise<void>;
   respondApproval: (approvalId: string, decision: ApprovalDecision) => Promise<void>;
 
@@ -806,7 +810,11 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
   sendMessage: async (
     rawText: string,
     image?: ChatImageAttachment,
-    options?: { preserveView?: boolean; source?: ChatSource },
+    options?: {
+      preserveView?: boolean;
+      source?: ChatSource;
+      activeWorkspacePath?: string | null;
+    },
   ) => {
     const text = rawText.trim();
     if ((!text && !image) || get().sending || !activeClient?.isConnected) return;
@@ -863,10 +871,12 @@ export const useCleaStore = create<CleaStoreState>((set, get) => ({
 
     try {
       // chat.send may wait for tool calls and user approvals; give it a generous timeout (10m)
+      const trimmedWorkspace = options?.activeWorkspacePath?.trim();
       const params = {
         text,
         ...(image ? { image } : {}),
         ...(options?.source ? { source: options.source } : {}),
+        ...(trimmedWorkspace ? { active_workspace_path: trimmedWorkspace } : {}),
       };
       const res = await activeClient.request("chat.send", params, {
         id: requestId,
