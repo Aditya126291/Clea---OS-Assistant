@@ -9,11 +9,11 @@ import inspect
 import json
 import logging
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from clea.config import load_harness_max_steps
 from clea.core.hooks import (
@@ -52,6 +52,8 @@ from clea.core.protocol import (
     HarnessCheckpointRollbackResult,
     HarnessCommandOutputData,
     HarnessCommandOutputEvent,
+    HarnessEffortLevel,
+    HarnessGoalMode,
     HarnessInteractionMode,
     HarnessItemDeltaData,
     HarnessItemDeltaEvent,
@@ -93,6 +95,7 @@ from clea.harness.cli_runner import (
     CliUsage,
     ExternalCliAdapterId,
     SpawnProcessFn,
+    WarmAgySession,
     WhichFn,
     discover_cli_adapters,
     format_prompt_with_attachments,
@@ -191,8 +194,13 @@ _VALID_VERIFICATION_SCOPES: frozenset[str] = frozenset(
         "in_app_view",
         "browser_dom",
         "mcp",
+        "text_response",
     }
 )
+_SETTLED_RUN_STATUSES: frozenset[str] = frozenset(
+    {"succeeded", "failed", "cancelled", "paused", "awaiting_plan"}
+)
+_MAX_WAIT_FINAL_TEXT_CHARS = 4_000
 
 
 def _canonical_call_key(tool_name: str, arguments: dict[str, Any] | None) -> tuple[str, str]:
@@ -267,6 +275,10 @@ class _MeteredProvider(LLMProvider):
         messages: list[Message],
         tools: list[ToolDefinition],
         system_prompt: str,
+        response_format: dict[str, Any] | None = None,
+        thinking_level: str | None = None,
+        reasoning_effort: str | None = None,
+        max_output_tokens: int | None = None,
     ) -> AsyncIterator[StreamChunk]:
         if self._is_cloud and self._budget_tracker is not None and self._run_id:
             est_in = estimate_wire_request_tokens(
@@ -288,10 +300,28 @@ class _MeteredProvider(LLMProvider):
             if not allowed:
                 raise RuntimeError(block_reason or "Cloud token budget exceeded.")
 
+        extra_kwargs: dict[str, Any] = {}
+        try:
+            sig = inspect.signature(self._inner.stream_turn)
+            accepts_var_kw = any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            for k, v in (
+                ("response_format", response_format),
+                ("thinking_level", thinking_level),
+                ("reasoning_effort", reasoning_effort),
+                ("max_output_tokens", max_output_tokens),
+            ):
+                if v is not None and (accepts_var_kw or k in sig.parameters):
+                    extra_kwargs[k] = v
+        except (TypeError, ValueError):
+            pass
+
         async for chunk in self._inner.stream_turn(
             messages=messages,
             tools=tools,
             system_prompt=system_prompt,
+            **extra_kwargs,
         ):
             if chunk.type == "done" and chunk.usage is not None:
                 res = self._on_usage(chunk.usage)
@@ -355,6 +385,10 @@ class _ActiveRun:
     remote_path: str | None = None
     planner: TaskPlanner | None = None
     adapter: HarnessAdapterId = "clea_local"
+    active_model: str | None = None
+    effort: HarnessEffortLevel | None = None
+    json_schema: dict[str, Any] | str | None = None
+    goal_mode: HarnessGoalMode = "auto"
     cli_session_id: str | None = None
     attachments: list[dict[str, Any]] = field(default_factory=list)
     provider_route: str = "local"
@@ -416,6 +450,7 @@ class HarnessEngine:
         cli_spawn_process: SpawnProcessFn | None = None,
         cli_which: WhichFn | None = None,
         cli_platform: str | None = None,
+        warm_agy_idle_ttl_s: float | None = None,
     ) -> None:
         self.store = store
         self._registry = registry
@@ -435,7 +470,10 @@ class HarnessEngine:
         self._cli_spawn_process = cli_spawn_process
         self._cli_which = cli_which
         self._cli_platform = cli_platform
+        self._warm_agy_idle_ttl_s = warm_agy_idle_ttl_s
         self._runs: dict[str, _ActiveRun] = {}
+        self._warm_agy_sessions: dict[str, WarmAgySession] = {}
+        self._run_settled_events: dict[str, asyncio.Event] = {}
         self._artifacts_by_run: dict[str, dict[str, Any]] = {}
         self.output_hub = CommandOutputHub(on_chunk=self._emit_command_output_event)
         self.delta_coalescer = DeltaCoalescer(
@@ -489,6 +527,8 @@ class HarnessEngine:
             input_tokens=int(run_dict.get("input_tokens") or 0),
             output_tokens=int(run_dict.get("output_tokens") or 0),
             cloud_tokens=int(run_dict.get("cloud_tokens") or 0),
+            last_hop_input_tokens=int(run_dict.get("last_hop_input_tokens") or 0),
+            last_hop_output_tokens=int(run_dict.get("last_hop_output_tokens") or 0),
             local_ceiling_tokens=self.model_router.local_prompt_ceiling,
             local_context_window=self.model_router.local_context_window,
         )
@@ -501,6 +541,9 @@ class HarnessEngine:
             seq=int(run_dict.get("latest_seq") or 0) if seq is None else int(seq),
             status=run_dict["status"],
             adapter=run_dict.get("adapter") or "clea_local",
+            active_model=run_dict.get("active_model"),
+            effort=run_dict.get("effort"),
+            goal_mode=run_dict.get("goal_mode") or "auto",
             cli_session_id=run_dict.get("cli_session_id"),
             interaction_mode=run_dict["interaction_mode"],
             permission_mode=run_dict["permission_mode"],
@@ -564,6 +607,8 @@ class HarnessEngine:
             input_tokens=int(run_row.get("input_tokens") or 0) + in_tok,
             output_tokens=int(run_row.get("output_tokens") or 0) + out_tok,
             cloud_tokens=int(run_row.get("cloud_tokens") or 0) + cloud_add,
+            last_hop_input_tokens=in_tok,
+            last_hop_output_tokens=out_tok,
         )
         if updated is not None:
             await self._emit_run_updated(updated)
@@ -670,6 +715,191 @@ class HarnessEngine:
         """Discover installed external CLI adapters plus built-in ``clea_local``."""
         raw = discover_cli_adapters(which=self._cli_which, platform=self._cli_platform)
         return [HarnessAdapterInfo.model_validate(item) for item in raw]
+
+    def resolve_default_adapter(self) -> HarnessAdapterId:
+        """Select local ``antigravity`` by default when healthy on PATH, else ``clea_local``.
+
+        ``antigravity_ssh`` is strictly opt-in and never selected automatically.
+        """
+        for info in self.list_adapters():
+            if info.adapter == "antigravity" and info.available:
+                return "antigravity"
+        return "clea_local"
+
+    def _mark_run_active_for_waiters(self, run_id: str) -> None:
+        ev = self._run_settled_events.get(run_id)
+        if ev is None:
+            ev = asyncio.Event()
+            self._run_settled_events[run_id] = ev
+        else:
+            ev.clear()
+
+    def _signal_run_settled(self, run_id: str) -> None:
+        ev = self._run_settled_events.get(run_id)
+        if ev is None:
+            ev = asyncio.Event()
+            self._run_settled_events[run_id] = ev
+        ev.set()
+
+    def _is_run_settled(self, run_id: str) -> bool:
+        row = self.store.get_run(run_id)
+        if row is None:
+            return True
+        status = str(row.get("status") or "")
+        if status in _SETTLED_RUN_STATUSES:
+            active = self._runs.get(run_id)
+            if active is None or active.task is None or active.task.done():
+                return True
+        return False
+
+    def build_run_wait_outcome(self, run_id: str) -> dict[str, Any]:
+        """Build a compact, sanitized structured outcome dict for ``harness_wait_agents``."""
+        snap = self.run_snapshot(run_id, limit=25)
+        if snap is None:
+            return {
+                "run_id": run_id,
+                "title": "",
+                "adapter": None,
+                "active_model": None,
+                "status": "not_found",
+                "goal_verified": False,
+                "verification_scope": "dispatch_only",
+                "steps_taken": 0,
+                "max_steps": 0,
+                "pending_approvals": [],
+                "token_budget": HarnessTokenBudget().model_dump(mode="json"),
+                "final_text": "",
+                "error": f"No Harness agent found with run_id '{run_id}'.",
+            }
+        run = snap.run
+        final_text = ""
+        for item in reversed(snap.items):
+            if item.kind == "summary" and item.text and item.text.strip():
+                final_text = item.text.strip()
+                break
+        if not final_text and run.summary:
+            final_text = run.summary.strip()
+        safe_final = _sanitize_audit_string(final_text)
+        if len(safe_final) > _MAX_WAIT_FINAL_TEXT_CHARS:
+            safe_final = safe_final[:_MAX_WAIT_FINAL_TEXT_CHARS] + "... [truncated]"
+        safe_err = _sanitize_audit_string(str(run.error)) if run.error is not None else None
+        return {
+            "run_id": run.run_id,
+            "title": _sanitize_audit_string(run.title),
+            "adapter": run.adapter,
+            "active_model": run.active_model,
+            "status": run.status,
+            "goal_verified": run.goal_verified,
+            "verification_scope": run.verification_scope,
+            "steps_taken": run.steps_taken,
+            "max_steps": run.max_steps,
+            "pending_approvals": list(snap.pending_approvals),
+            "token_budget": snap.token_budget.model_dump(mode="json"),
+            "final_text": safe_final,
+            "error": safe_err,
+        }
+
+    async def wait_for_runs(
+        self,
+        run_ids: Sequence[str],
+        *,
+        mode: Literal["all", "any"] = "all",
+        timeout_s: float = 120.0,
+    ) -> dict[str, Any]:
+        """Event-driven completion barrier backed by per-run ``asyncio.Event`` (zero polling)."""
+        deduped: list[str] = []
+        seen: set[str] = set()
+        for raw_id in run_ids:
+            rid = str(raw_id or "").strip()
+            if rid and rid not in seen:
+                seen.add(rid)
+                deduped.append(rid)
+
+        if not deduped:
+            return {
+                "ok": False,
+                "mode": mode,
+                "timed_out": False,
+                "completed_count": 0,
+                "total_count": 0,
+                "results": [],
+                "error": "run_ids must contain at least one run_id.",
+            }
+
+        eff_mode: Literal["all", "any"] = "any" if mode == "any" else "all"
+        eff_timeout = max(0.01, float(timeout_s))
+
+        unsettled: list[str] = []
+        already_settled_count = 0
+        for rid in deduped:
+            if self._is_run_settled(rid):
+                already_settled_count += 1
+            else:
+                unsettled.append(rid)
+
+        timed_out = False
+        need_wait = bool(unsettled) and not (eff_mode == "any" and already_settled_count > 0)
+        if need_wait:
+            waiter_tasks: list[asyncio.Task[bool]] = []
+            for rid in unsettled:
+                ev = self._run_settled_events.get(rid)
+                if ev is None:
+                    ev = asyncio.Event()
+                    self._run_settled_events[rid] = ev
+                if self._is_run_settled(rid):
+                    ev.set()
+                waiter_tasks.append(asyncio.create_task(ev.wait(), name=f"harness-wait-{rid[:8]}"))
+            try:
+                return_when = (
+                    asyncio.FIRST_COMPLETED if eff_mode == "any" else asyncio.ALL_COMPLETED
+                )
+                done, pending = await asyncio.wait(
+                    waiter_tasks,
+                    timeout=eff_timeout,
+                    return_when=return_when,
+                )
+                if eff_mode == "any":
+                    timed_out = len(done) == 0
+                else:
+                    timed_out = len(pending) > 0
+            finally:
+                for task in waiter_tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*waiter_tasks, return_exceptions=True)
+
+        outcomes = [self.build_run_wait_outcome(rid) for rid in deduped]
+        completed_count = sum(1 for item in outcomes if item["status"] in _SETTLED_RUN_STATUSES)
+        return {
+            "ok": True,
+            "mode": eff_mode,
+            "timed_out": timed_out,
+            "completed_count": completed_count,
+            "total_count": len(deduped),
+            "results": outcomes,
+        }
+
+    async def _close_warm_agy_session(self, run_id: str) -> None:
+        session = self._warm_agy_sessions.pop(run_id, None)
+        if session is not None:
+            with contextlib.suppress(Exception):
+                await session.close()
+
+    def _resolve_active_model_label(
+        self,
+        *,
+        adapter: HarnessAdapterId,
+        provider: LLMProvider | None,
+        explicit_model: str | None = None,
+    ) -> str | None:
+        if explicit_model and explicit_model.strip():
+            return explicit_model.strip()
+        if adapter == "clea_local":
+            if provider is not None:
+                return provider.model_name
+            return None
+        desc = get_adapter_descriptor(adapter)
+        return desc.command if desc is not None else adapter
 
     def shell_snapshot(self, *, limit: int = 50) -> HarnessShellSnapshotResult:
         """Return lightweight sidebar snapshot of Harness runs, projects, and adapters."""
@@ -845,6 +1075,7 @@ class HarnessEngine:
             active.run_id,
         )
         active.provider_route = "cloud"
+        active.active_model = self._cloud_provider.model_name
         active.planner._provider = self._wrap_metered_provider(
             active.run_id,
             self._cloud_provider,
@@ -865,6 +1096,7 @@ class HarnessEngine:
         updated = self.store.update_run(
             active.run_id,
             provider_route="cloud",
+            active_model=active.active_model,
             summary="Local planner unreachable; switched to Cloud fallback.",
         )
         if updated is not None:
@@ -1180,6 +1412,8 @@ class HarnessEngine:
         workspace_root: Path | None,
         max_steps: int,
         hook_pipeline: HookPipeline,
+        goal_mode: HarnessGoalMode = "auto",
+        forbid_unscoped_writes: bool = True,
         active_ref: list[_ActiveRun | None] | None = None,
     ) -> TaskPlanner:
         async def _on_progress(progress: TaskProgressData) -> None:
@@ -1256,6 +1490,8 @@ class HarnessEngine:
             interaction_mode=interaction_mode,
             permission_mode=permission_mode,
             workspace_root=workspace_root,
+            goal_mode=goal_mode,
+            forbid_unscoped_writes=forbid_unscoped_writes,
             confirm_callback=_confirm_for_run,
         )
 
@@ -1269,7 +1505,9 @@ class HarnessEngine:
     ) -> HarnessRunSummary:
         """Create a persisted Harness run, emit initial goal item, and spawn execution."""
         rid = (params.run_id or "").strip() or new_id()
-        adapter: HarnessAdapterId = params.adapter
+        adapter: HarnessAdapterId = (
+            params.adapter if params.adapter is not None else self.resolve_default_adapter()
+        )
         is_external = is_external_cli_adapter(adapter)
         attachments_dicts = _normalize_attachments_list(params.attachments)
         ssh_host_val: str | None = None
@@ -1309,6 +1547,12 @@ class HarnessEngine:
         else:
             provider, provider_route = self._select_provider_for_route(rid, params.model_route)
 
+        active_model = self._resolve_active_model_label(
+            adapter=adapter,
+            provider=provider,
+            explicit_model=params.model,
+        )
+
         branch_name: str | None = None
         baseline_ref: str | None = None
         if ws_root is not None:
@@ -1329,6 +1573,9 @@ class HarnessEngine:
             title=params.title,
             status="running" if start_immediately else "queued",
             adapter=adapter,
+            active_model=active_model,
+            effort=params.effort,
+            goal_mode=params.goal_mode,
             attachments=attachments_dicts,
             interaction_mode=imode.value,
             permission_mode=pmode.value,
@@ -1354,6 +1601,10 @@ class HarnessEngine:
                 remote_path=remote_path_val,
                 planner=None,
                 adapter=adapter,
+                active_model=active_model,
+                effort=params.effort,
+                json_schema=params.json_schema,
+                goal_mode=params.goal_mode,
                 attachments=attachments_dicts,
                 provider_route=provider_route,
                 cancel_event=asyncio.Event(),
@@ -1372,6 +1623,8 @@ class HarnessEngine:
                 workspace_root=ws_root,
                 max_steps=effective_max_steps,
                 hook_pipeline=dummy_pipe,
+                goal_mode=params.goal_mode,
+                forbid_unscoped_writes=(ws_root is None),
             )
             active = _ActiveRun(
                 run_id=rid,
@@ -1386,6 +1639,10 @@ class HarnessEngine:
                 remote_path=remote_path_val,
                 planner=planner,
                 adapter="clea_local",
+                active_model=active_model,
+                effort=params.effort,
+                json_schema=params.json_schema,
+                goal_mode=params.goal_mode,
                 attachments=attachments_dicts,
                 provider_route=provider_route,
                 baseline_ref=baseline_ref,
@@ -1395,6 +1652,7 @@ class HarnessEngine:
             active.planner.hook_pipeline = self._build_run_hook_pipeline(active)
 
         self._runs[rid] = active
+        self._mark_run_active_for_waiters(rid)
 
         goal_result = (
             {"attachments": [a.get("name") for a in attachments_dicts]}
@@ -1481,6 +1739,7 @@ class HarnessEngine:
             goal=safe_goal,
             title=run_title,
             status="running",
+            active_model=provider.model_name if provider is not None else None,
             interaction_mode=InteractionMode.EXECUTE.value,
             permission_mode=permission_mode.value,
             model_route=model_route,
@@ -1500,6 +1759,7 @@ class HarnessEngine:
             workspace_root=ws_root,
             max_steps=max_steps,
             hook_pipeline=dummy_pipe,
+            forbid_unscoped_writes=False,
         )
         active = _ActiveRun(
             run_id=rid,
@@ -1510,6 +1770,7 @@ class HarnessEngine:
             model_route=model_route,
             workspace_root=ws_root,
             planner=planner,
+            active_model=provider.model_name if provider is not None else None,
             provider_route=provider_route,
             baseline_ref=baseline_ref,
             external_on_progress=on_progress,
@@ -1517,6 +1778,7 @@ class HarnessEngine:
         )
         active.planner.hook_pipeline = self._build_run_hook_pipeline(active)
         self._runs[rid] = active
+        self._mark_run_active_for_waiters(rid)
 
         await self._persist_and_emit_item(
             rid,
@@ -1640,6 +1902,7 @@ class HarnessEngine:
             if updated is not None:
                 await self._persist_and_emit_run_updated(rid, updated)
             self._runs.pop(rid, None)
+            self._signal_run_settled(rid)
             return result
         except asyncio.CancelledError:
             if not inner_task.done():
@@ -1667,6 +1930,7 @@ class HarnessEngine:
             if updated is not None:
                 await self._persist_and_emit_run_updated(rid, updated)
             self._runs.pop(rid, None)
+            self._signal_run_settled(rid)
             raise
 
     async def _run_single_cli_turn(
@@ -1828,47 +2092,113 @@ class HarnessEngine:
                 ),
             )
 
-        next_turn_provider: Callable[[], tuple[str, list[dict[str, Any]]] | None] | None = None
-        if adapter in {"antigravity", "antigravity_ssh"}:
+        run_callbacks = CliRunCallbacks(
+            on_session_id=_on_session_id,
+            on_text_delta=_on_text_delta,
+            on_tool_event=_on_tool_event,
+            on_command_output=_on_command_output,
+            on_usage=_on_usage,
+            on_turn_start=_on_turn_start,
+            on_turn_complete=_on_turn_complete,
+        )
 
-            def _next_turn_provider() -> tuple[str, list[dict[str, Any]]] | None:
-                if active.cancel_requested or not active.queued_cli_turns:
-                    return None
-                return active.queued_cli_turns.pop(0)
+        # Keep local Antigravity (`agy`) processes warm and reusable across follow-up
+        # turns so steer_run / harness_message_agent don't pay cold-boot startup again.
+        if adapter == "antigravity":
+            explicit_model = (
+                active.active_model
+                if active.active_model and active.active_model != "agy"
+                else None
+            )
+            warm = self._warm_agy_sessions.get(rid)
+            if warm is not None and (
+                not warm.is_alive
+                or not warm.matches_config(
+                    permission_mode=active.permission_mode.value,
+                    interaction_mode=active.interaction_mode.value,
+                    effort=active.effort,
+                    model=explicit_model,
+                    json_schema=active.json_schema,
+                )
+            ):
+                await self._close_warm_agy_session(rid)
+                warm = None
+            if warm is None:
 
-            next_turn_provider = _next_turn_provider
+                def _evict_closed(closed_sess: WarmAgySession, _rid: str = rid) -> None:
+                    if self._warm_agy_sessions.get(_rid) is closed_sess:
+                        self._warm_agy_sessions.pop(_rid, None)
 
-        cli_kwargs: dict[str, Any] = {
-            "adapter": adapter,
-            "prompt": prompt,
-            "workspace_dir": active.workspace_root,
-            "permission_mode": active.permission_mode.value,
-            "interaction_mode": active.interaction_mode.value,
-            "resume_session_id": active.cli_session_id,
-            "attachments": attachments,
-            "callbacks": CliRunCallbacks(
-                on_session_id=_on_session_id,
-                on_text_delta=_on_text_delta,
-                on_tool_event=_on_tool_event,
-                on_command_output=_on_command_output,
-                on_usage=_on_usage,
-                on_turn_start=_on_turn_start,
-                on_turn_complete=_on_turn_complete,
-            ),
-            "cancel_event": active.cancel_event,
-            "spawn_process": self._cli_spawn_process,
-            "which": self._cli_which,
-            "platform": self._cli_platform,
-        }
-        sig_params = inspect.signature(run_cli_adapter).parameters
-        if "ssh_host" in sig_params:
-            cli_kwargs["ssh_host"] = active.ssh_host
-        if "remote_path" in sig_params:
-            cli_kwargs["remote_path"] = active.remote_path
-        if next_turn_provider is not None and "next_turn_provider" in sig_params:
-            cli_kwargs["next_turn_provider"] = next_turn_provider
+                warm = WarmAgySession(
+                    workspace_dir=active.workspace_root,
+                    permission_mode=active.permission_mode.value,
+                    interaction_mode=active.interaction_mode.value,
+                    resume_session_id=active.cli_session_id,
+                    effort=active.effort,
+                    model=explicit_model,
+                    json_schema=active.json_schema,
+                    idle_ttl_s=self._warm_agy_idle_ttl_s,
+                    spawn_process=self._cli_spawn_process,
+                    which=self._cli_which,
+                    platform=self._cli_platform,
+                    on_close=_evict_closed,
+                )
+                self._warm_agy_sessions[rid] = warm
 
-        cli_result = await run_cli_adapter(**cli_kwargs)
+            cli_result = await warm.run_turn(
+                prompt=prompt,
+                attachments=attachments,
+                callbacks=run_callbacks,
+                cancel_event=active.cancel_event,
+            )
+            if not warm.is_alive:
+                if self._warm_agy_sessions.get(rid) is warm:
+                    self._warm_agy_sessions.pop(rid, None)
+        else:
+            next_turn_provider: Callable[[], tuple[str, list[dict[str, Any]]] | None] | None = None
+            if adapter == "antigravity_ssh":
+
+                def _next_turn_provider() -> tuple[str, list[dict[str, Any]]] | None:
+                    if active.cancel_requested or not active.queued_cli_turns:
+                        return None
+                    return active.queued_cli_turns.pop(0)
+
+                next_turn_provider = _next_turn_provider
+
+            cli_kwargs: dict[str, Any] = {
+                "adapter": adapter,
+                "prompt": prompt,
+                "workspace_dir": active.workspace_root,
+                "permission_mode": active.permission_mode.value,
+                "interaction_mode": active.interaction_mode.value,
+                "resume_session_id": active.cli_session_id,
+                "attachments": attachments,
+                "callbacks": run_callbacks,
+                "cancel_event": active.cancel_event,
+                "spawn_process": self._cli_spawn_process,
+                "which": self._cli_which,
+                "platform": self._cli_platform,
+            }
+            sig_params = inspect.signature(run_cli_adapter).parameters
+            if "ssh_host" in sig_params:
+                cli_kwargs["ssh_host"] = active.ssh_host
+            if "remote_path" in sig_params:
+                cli_kwargs["remote_path"] = active.remote_path
+            if "effort" in sig_params and active.effort is not None:
+                cli_kwargs["effort"] = active.effort
+            if (
+                "model" in sig_params
+                and active.active_model
+                and active.active_model
+                not in {"agy", "ssh", "claude", "codex", "gemini", "opencode"}
+            ):
+                cli_kwargs["model"] = active.active_model
+            if "json_schema" in sig_params and active.json_schema is not None:
+                cli_kwargs["json_schema"] = active.json_schema
+            if next_turn_provider is not None and "next_turn_provider" in sig_params:
+                cli_kwargs["next_turn_provider"] = next_turn_provider
+
+            cli_result = await run_cli_adapter(**cli_kwargs)
 
         await self.delta_coalescer.flush_run(rid)
         if cmd_item_announced:
@@ -1999,6 +2329,7 @@ class HarnessEngine:
                 if updated is not None:
                     await self._persist_and_emit_run_updated(rid, updated)
                 self._runs.pop(rid, None)
+                self._signal_run_settled(rid)
                 return
         except asyncio.CancelledError:
             await self.delta_coalescer.flush_run(rid)
@@ -2019,6 +2350,7 @@ class HarnessEngine:
             if updated is not None:
                 await self._persist_and_emit_run_updated(rid, updated)
             self._runs.pop(rid, None)
+            self._signal_run_settled(rid)
 
     async def _execute_run(self, active: _ActiveRun) -> None:
         rid = active.run_id
@@ -2094,6 +2426,7 @@ class HarnessEngine:
                         updated,
                         extra={"proposed_step_count": len(active.proposed_plan)},
                     )
+                self._signal_run_settled(rid)
                 return
 
             # Ensure checkpoint capture runs even when TaskPlanner exits via max_steps/error.
@@ -2138,6 +2471,7 @@ class HarnessEngine:
                         updated,
                         extra={"step_limit_reached": True},
                     )
+                self._signal_run_settled(rid)
                 return
 
             final_status = "succeeded" if result.status == "succeeded" else "failed"
@@ -2170,6 +2504,7 @@ class HarnessEngine:
             if updated is not None:
                 await self._persist_and_emit_run_updated(rid, updated)
             self._runs.pop(rid, None)
+            self._signal_run_settled(rid)
         except asyncio.CancelledError:
             await self.delta_coalescer.flush_run(rid)
             await self._finalize_cancelled(active, active.cancel_reason)
@@ -2189,9 +2524,11 @@ class HarnessEngine:
             if updated is not None:
                 await self._persist_and_emit_run_updated(rid, updated)
             self._runs.pop(rid, None)
+            self._signal_run_settled(rid)
 
     async def _finalize_cancelled(self, active: _ActiveRun, reason: str) -> None:
         rid = active.run_id
+        await self._close_warm_agy_session(rid)
         await self._resolve_all_pending_approvals(active, "deny", reason="user")
         now = _utc_now_iso()
         summary_text = f"Run cancelled ({reason})."
@@ -2206,6 +2543,7 @@ class HarnessEngine:
         if updated is not None:
             await self._persist_and_emit_run_updated(rid, updated, extra={"reason": reason})
         self._runs.pop(rid, None)
+        self._signal_run_settled(rid)
 
     async def steer_run(
         self,
@@ -2297,6 +2635,7 @@ class HarnessEngine:
                 imode = InteractionMode(str(run_raw.get("interaction_mode") or "execute"))
                 pmode = RuntimePermissionMode(str(run_raw.get("permission_mode") or "supervised"))
                 mroute: HarnessModelRoute = run_raw.get("model_route") or "auto"
+                existing_warm = self._warm_agy_sessions.get(run_id)
                 active = _ActiveRun(
                     run_id=run_id,
                     goal=str(run_raw.get("goal") or ""),
@@ -2312,6 +2651,12 @@ class HarnessEngine:
                     remote_path=remote_path_val,
                     planner=None,
                     adapter=adapter_str,  # type: ignore[arg-type]
+                    active_model=run_raw.get("active_model")
+                    or (existing_warm.model if existing_warm is not None else None),
+                    effort=run_raw.get("effort")
+                    or (existing_warm.effort if existing_warm is not None else None),
+                    json_schema=(existing_warm.json_schema if existing_warm is not None else None),
+                    goal_mode=run_raw.get("goal_mode") or "auto",
                     cli_session_id=run_raw.get("cli_session_id"),
                     attachments=list(run_raw.get("attachments") or []),
                     provider_route=str(run_raw.get("provider_route") or f"cli:{adapter_str}"),
@@ -2326,6 +2671,7 @@ class HarnessEngine:
                 active.cancel_requested = False
                 active.cancel_event = asyncio.Event()
 
+            self._mark_run_active_for_waiters(run_id)
             updated = self.store.update_run(
                 run_id,
                 status="running",
@@ -2437,6 +2783,10 @@ class HarnessEngine:
             self.model_router.budget.reset_run(run_id)
             provider, provider_route = self._select_provider_for_route(run_id, active.model_route)
             active.provider_route = provider_route
+            active.active_model = self._resolve_active_model_label(
+                adapter="clea_local",
+                provider=provider,
+            )
             active.planner = self._make_planner_for_run(
                 run_id=run_id,
                 provider=provider,
@@ -2447,7 +2797,10 @@ class HarnessEngine:
                 workspace_root=active.workspace_root,
                 max_steps=fresh_budget,
                 hook_pipeline=self._build_run_hook_pipeline(active),
+                goal_mode=active.goal_mode,
+                forbid_unscoped_writes=(active.workspace_root is None),
             )
+            self._mark_run_active_for_waiters(run_id)
             updated = self.store.update_run(
                 run_id,
                 status="running",
@@ -2455,6 +2808,7 @@ class HarnessEngine:
                 finished_at=None,
                 max_steps=active.max_steps,
                 provider_route=provider_route,
+                active_model=active.active_model,
                 summary="Resumed paused run with steering instruction.",
             )
             if updated is not None:
@@ -2520,6 +2874,7 @@ class HarnessEngine:
         """Cancel an active or awaiting-plan Harness run immediately."""
         active = self._runs.get(run_id)
         if active is None:
+            await self._close_warm_agy_session(run_id)
             run_raw = self.store.get_run(run_id)
             if run_raw is None:
                 return {
@@ -2598,7 +2953,10 @@ class HarnessEngine:
         """Cancel *run_id* if active, remove cached state and DB rows, and emit deletion event."""
         if run_id in self._runs:
             await self.cancel_run(run_id, reason="user_deleted")
+        await self._close_warm_agy_session(run_id)
         self._runs.pop(run_id, None)
+        self._signal_run_settled(run_id)
+        self._run_settled_events.pop(run_id, None)
         self._artifacts_by_run.pop(run_id, None)
         self.output_hub.clear_run(run_id)
         self.model_router.budget.reset_run(run_id)
@@ -2614,7 +2972,10 @@ class HarnessEngine:
                 await self.cancel_run(rid, reason="user_cleared")
         deleted_ids = self.store.clear_runs(include_active=include_active)
         for rid in deleted_ids:
+            await self._close_warm_agy_session(rid)
             self._runs.pop(rid, None)
+            self._signal_run_settled(rid)
+            self._run_settled_events.pop(rid, None)
             self._artifacts_by_run.pop(rid, None)
             self.output_hub.clear_run(rid)
             self.model_router.budget.reset_run(rid)
@@ -2708,9 +3069,14 @@ class HarnessEngine:
             if not is_external_cli_adapter(str(run_raw.get("adapter") or "clea_local")):
                 provider, provider_route = self._select_provider_for_route(run_id, model_route)
                 updates["provider_route"] = provider_route
+                updates["active_model"] = self._resolve_active_model_label(
+                    adapter="clea_local",
+                    provider=provider,
+                )
                 if active is not None:
                     active.model_route = model_route
                     active.provider_route = provider_route
+                    active.active_model = updates["active_model"]
                     if active.planner is not None:
                         active.planner._provider = self._wrap_metered_provider(
                             run_id,
@@ -2721,9 +3087,14 @@ class HarnessEngine:
             elif active is not None:
                 active.model_route = model_route
 
+        if interaction_mode is not None or permission_mode is not None:
+            if run_id in self._warm_agy_sessions:
+                await self._close_warm_agy_session(run_id)
+
         if promote_to_execute and active is not None:
             updates["status"] = "running"
             updates["summary"] = "Promoted from plan to execute."
+            self._mark_run_active_for_waiters(run_id)
 
         updated = self.store.update_run(run_id, **updates)
         if updated is None:
@@ -3013,9 +3384,14 @@ class HarnessEngine:
             )
             if is_paused_plan:
                 self._runs.pop(rid, None)
+                self._signal_run_settled(rid)
                 continue
             with contextlib.suppress(Exception):
                 await self.cancel_run(rid, reason="daemon_shutdown")
+        for rid in list(self._warm_agy_sessions.keys()):
+            await self._close_warm_agy_session(rid)
+        for rid in list(self._run_settled_events.keys()):
+            self._signal_run_settled(rid)
         with contextlib.suppress(Exception):
             await self.delta_coalescer.close()
         self.output_hub.clear_all()

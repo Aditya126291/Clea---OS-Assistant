@@ -57,6 +57,7 @@ from clea.core.policy import (
     RuntimePolicyEngine,
 )
 from clea.core.protocol import (
+    HarnessGoalMode,
     TaskProgressData,
     TaskRunResult,
     VerificationScope,
@@ -339,6 +340,87 @@ _MUTATING_DESKTOP_TOOLS: frozenset[str] = frozenset(
 )
 
 _UI_STATE_MUTATING_TOOLS: frozenset[str] = frozenset({"ui_act", "ui_batch", "gui_action"})
+
+_FILE_WRITE_TOOLS: frozenset[str] = frozenset(
+    {
+        "write_file",
+        "edit_file",
+        "save_clipboard_to_file",
+    }
+)
+_MUTATING_MANAGE_FILE_ACTIONS: frozenset[str] = frozenset(
+    {
+        "write",
+        "edit",
+        "create",
+        "append",
+        "replace",
+        "move",
+        "rename",
+        "delete",
+        "delete_permanent",
+        "mkdir",
+    }
+)
+_GOAL_FILE_WRITE_RE = re.compile(
+    r"(?:"
+    r"\b(?:write|create|save|edit|modify|update|delete|remove|rename|move|append|patch)\b"
+    r"[^.!?\n]{0,45}\b(?:file|files|folder|directory|script|page|document|notes?|report|csv|"
+    r"json|html|md|txt|py|ts|tsx|js|yaml|yml|toml|desktop|documents|disk|repo|workspace)\b"
+    r"|\b(?:save|write|output|export)\s+(?:it\s+|this\s+|the\s+\w+\s+)?to\s+"
+    r"(?:a\s+file|disk|desktop|documents|[a-z]:\\|~/|\S+\.[a-z0-9]{1,5}\b)"
+    r"|\b(?:on|to)\s+(?:my\s+|the\s+)?(?:desktop|documents)\b"
+    r")",
+    re.IGNORECASE,
+)
+_GOAL_MUTATION_OR_OS_ACTION_RE = re.compile(
+    r"(?:"
+    r"\b(?:open|launch|focus|switch\s+to|close|click|tap|press|type\s+into|scroll|drag|"
+    r"snap|maximize|minimize|restore|mute|unmute|set\s+(?:volume|brightness|timer|alarm|"
+    r"reminder)|turn\s+(?:on|off|up|down)|play|pause|resume|skip|navigate\s+to|go\s+to|"
+    r"visit|submit\s+the\s+form|send\s+(?:the\s+)?(?:message|email)|run\s+(?:pytest|tests?|"
+    r"build|command|shell|script|npm|pnpm|git)|commit|push|checkout|install|kill)\b"
+    r"|https?://|www\."
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _goal_explicitly_requests_file_write(goal: str) -> bool:
+    text = (goal or "").strip()
+    if not text:
+        return False
+    return bool(_GOAL_FILE_WRITE_RE.search(text))
+
+
+def _goal_requires_mutation(goal: str) -> bool:
+    text = (goal or "").strip()
+    if not text:
+        return True
+    if _goal_explicitly_requests_file_write(text):
+        return True
+    return bool(_GOAL_MUTATION_OR_OS_ACTION_RE.search(text))
+
+
+def _is_substantive_text_response(text: str) -> bool:
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return False
+    # Reject bare punctuation / single-character non-alnum noise
+    if not any(ch.isalnum() for ch in cleaned):
+        return False
+    return True
+
+
+def _is_unsolicited_file_write_call(tool_name: str, arguments: dict[str, Any]) -> bool:
+    norm = (tool_name or "").strip().lower()
+    if norm in _FILE_WRITE_TOOLS:
+        return True
+    if norm == "manage_file":
+        act = str((arguments or {}).get("action") or "").strip().lower()
+        return act in _MUTATING_MANAGE_FILE_ACTIONS
+    return False
+
 
 _PLANNER_SYSTEM_PROMPT = (
     "You are Clea's stateless grounded Desktop & MCP TaskPlanner executing a user goal inside "
@@ -1121,6 +1203,8 @@ class TaskPlanner:
         interaction_mode: InteractionMode = InteractionMode.EXECUTE,
         permission_mode: RuntimePermissionMode = RuntimePermissionMode.AUTO_SAFE,
         workspace_root: Path | None = None,
+        goal_mode: HarnessGoalMode = "auto",
+        forbid_unscoped_writes: bool = False,
         confirm_callback: Callable[[ToolDefinition, dict[str, Any]], bool] | None = None,
     ) -> None:
         self._registry = registry
@@ -1142,6 +1226,8 @@ class TaskPlanner:
         self.interaction_mode = interaction_mode
         self.permission_mode = permission_mode
         self.workspace_root = workspace_root
+        self.goal_mode: HarnessGoalMode = goal_mode
+        self.forbid_unscoped_writes = bool(forbid_unscoped_writes)
         if hook_pipeline is not None:
             self.hook_pipeline = hook_pipeline
         else:
@@ -1227,8 +1313,33 @@ class TaskPlanner:
         cfg = load_planner_config(model=self._explicit_model)
         return cfg.provider == "openai_compat" and is_localhost_url(cfg.base_url or "")
 
-    def build_tool_definitions(self, goal: str) -> list[ToolDefinition]:
+    def _should_forbid_unscoped_writes(
+        self,
+        goal: str,
+        *,
+        goal_mode: HarnessGoalMode,
+    ) -> bool:
+        if goal_mode == "text_only":
+            return True
+        if self.workspace_root is not None:
+            return False
+        if not self.forbid_unscoped_writes:
+            return False
+        if goal_mode == "workspace_mutation":
+            return False
+        return not _goal_explicitly_requests_file_write(goal)
+
+    def build_tool_definitions(
+        self,
+        goal: str,
+        *,
+        goal_mode: HarnessGoalMode | None = None,
+    ) -> list[ToolDefinition]:
         """Build the grounded tool list for ``goal``: <= 12 MCP tools + grounded OS tools."""
+        eff_mode = goal_mode or self.goal_mode
+        if eff_mode == "text_only":
+            return []
+
         tools: list[ToolDefinition] = []
         seen: set[str] = set()
 
@@ -1252,7 +1363,10 @@ class TaskPlanner:
             sanitized_by_name,
             compact_routing=self._uses_compact_tool_routing(),
         )
+        block_unscoped_writes = self._should_forbid_unscoped_writes(goal, goal_mode=eff_mode)
         for defn in sanitized_tools:
+            if block_unscoped_writes and defn.name in _FILE_WRITE_TOOLS:
+                continue
             if defn.name in selected_local and defn.name not in seen:
                 tools.append(defn)
                 seen.add(defn.name)
@@ -1354,6 +1468,7 @@ class TaskPlanner:
         *,
         task_id: str | None = None,
         max_steps: int | None = None,
+        goal_mode: HarnessGoalMode | None = None,
     ) -> TaskRunResult:
         """Execute a stateless multi-step goal and return one verified ``TaskRunResult``."""
         tid = (task_id or "").strip() or new_id()
@@ -1364,7 +1479,7 @@ class TaskPlanner:
         self._active_tasks[tid] = running
 
         inner_task = asyncio.create_task(
-            self._run_loop(running),
+            self._run_loop(running, goal_mode=goal_mode or self.goal_mode),
             name=f"task-planner-{tid[:8]}",
         )
         running.asyncio_task = inner_task
@@ -1377,19 +1492,40 @@ class TaskPlanner:
         finally:
             self._active_tasks.pop(tid, None)
 
-    async def _run_loop(self, running: _RunningTask) -> TaskRunResult:
+    async def _run_loop(
+        self,
+        running: _RunningTask,
+        *,
+        goal_mode: HarnessGoalMode = "auto",
+    ) -> TaskRunResult:
         tid = running.task_id
         goal_text = running.goal
         step_budget = running.max_steps
         provider = self._resolve_provider()
         compact_context = self._uses_compact_tool_routing()
-        system_prompt = (
-            _COMPACT_PLANNER_SYSTEM_PROMPT if compact_context else _PLANNER_SYSTEM_PROMPT
-        )
+        base_prompt = _COMPACT_PLANNER_SYSTEM_PROMPT if compact_context else _PLANNER_SYSTEM_PROMPT
+        block_unscoped_writes = self._should_forbid_unscoped_writes(goal_text, goal_mode=goal_mode)
+        if goal_mode == "text_only":
+            system_prompt = (
+                f"{base_prompt}\n\n"
+                "## Text-Only Mode (No Workspace)\n"
+                "This run is text-only with no workspace directory assigned. Answer directly in "
+                "clear text without creating or writing any files on Desktop, Documents, or disk."
+            )
+        elif block_unscoped_writes:
+            system_prompt = (
+                f"{base_prompt}\n\n"
+                "## No Workspace Assigned\n"
+                "No workspace directory is assigned to this run. Do NOT create or write "
+                "unsolicited files to Desktop, Documents, or the repository; return your answer "
+                "directly as text unless the user explicitly requested a specific file path."
+            )
+        else:
+            system_prompt = base_prompt
 
         messages: list[Message] = [Message(role="user", content=goal_text)]
         combined_goal_for_routing = goal_text
-        tools = self.build_tool_definitions(combined_goal_for_routing)
+        tools = self.build_tool_definitions(combined_goal_for_routing, goal_mode=goal_mode)
 
         consecutive_noops = 0
         consecutive_snapshots = 0
@@ -1408,8 +1544,8 @@ class TaskPlanner:
         last_snapshot_progress_sig: tuple[Any, ...] | None = None
         consecutive_identical_snapshots = 0
         soft_blocked_snapshot_warned = False
-        any_tool_called = False
         any_mutating_called = False
+        any_non_blocked_tool_called = False
         last_mutating_verified = False
         last_readonly_ok = False
         last_verification_scope: VerificationScope = "dispatch_only"
@@ -1441,7 +1577,7 @@ class TaskPlanner:
                 combined_goal_for_routing = f"{combined_goal_for_routing} {inst}"
                 messages.append(Message(role="user", content=f"[Mid-flight user steering]: {inst}"))
             if steered:
-                tools = self.build_tool_definitions(combined_goal_for_routing)
+                tools = self.build_tool_definitions(combined_goal_for_routing, goal_mode=goal_mode)
             return steered
 
         for _hop in range(step_budget + 1):
@@ -1541,8 +1677,14 @@ class TaskPlanner:
 
                 if any_mutating_called:
                     final_verified = last_mutating_verified
-                elif any_tool_called:
+                elif any_non_blocked_tool_called:
                     final_verified = last_readonly_ok
+                elif _is_substantive_text_response(assistant_text) and (
+                    goal_mode == "text_only"
+                    or (goal_mode == "auto" and not _goal_requires_mutation(goal_text))
+                ):
+                    final_verified = True
+                    last_verification_scope = "text_response"
                 else:
                     final_verified = False
 
@@ -1730,7 +1872,6 @@ class TaskPlanner:
                                 )
 
                 running.steps_taken += 1
-                any_tool_called = True
                 raw_call_args = dict(call.arguments or {})
                 is_mcp = self._mcp_host is not None and self._mcp_host.is_mcp_tool(call.name)
                 tool_def_for_hook: ToolDefinition | None = None
@@ -1742,29 +1883,53 @@ class TaskPlanner:
                     except KeyError:
                         tool_def_for_hook = None
 
-                # Delegate Guard 0 (malformed JSON), Guard 1 (grounding + @ref normalization),
-                # and RuntimePolicyEngine (plan mode, workspace containment, protected paths)
-                # to the shared HookPipeline (reusing cached context if pre-checked for batching).
-                pre_ctx = pre_hook_cache.pop(call_idx, None)
-                if pre_ctx is None:
-                    pre_ctx = await self.hook_pipeline.run_before_tool_call(
-                        HookContext(
-                            stage="before_tool_call",
-                            run_id=tid,
-                            user_text=goal_text,
-                            tool_name=call.name,
-                            arguments=raw_call_args,
-                            tool_definition=tool_def_for_hook,
-                            interaction_mode=self.interaction_mode,
-                            permission_mode=self.permission_mode,
-                            workspace_root=self.workspace_root,
-                            is_mcp=is_mcp,
-                            compact_context=compact_context,
+                # Hard unscoped-write sandbox: reject unsolicited file writes BEFORE
+                # policy approval hooks so null-workspace subagents never trigger 120s
+                # approval prompts or write unsolicited files to Desktop/Documents/repo.
+                unscoped_write_rejection: dict[str, Any] | None = None
+                if block_unscoped_writes and _is_unsolicited_file_write_call(
+                    call.name, raw_call_args
+                ):
+                    unscoped_write_rejection = {
+                        "ok": False,
+                        "status": "blocked_unscoped_write",
+                        "error": "unscoped_file_write_forbidden",
+                        "goal_verified": False,
+                        "verification_scope": "dispatch_only",
+                        "hint": (
+                            "No workspace is assigned to this run. Unsolicited file writes to "
+                            "Desktop, Documents, or disk are forbidden by default—return your "
+                            "answer directly as text instead."
+                        ),
+                    }
+
+                if unscoped_write_rejection is not None:
+                    call_args = raw_call_args
+                    rejection = unscoped_write_rejection
+                else:
+                    # Delegate Guard 0 (malformed JSON), Guard 1 (grounding + @ref
+                    # normalization), and RuntimePolicyEngine (plan mode, workspace containment,
+                    # protected paths) to HookPipeline (reusing pre-checked batch contexts).
+                    pre_ctx = pre_hook_cache.pop(call_idx, None)
+                    if pre_ctx is None:
+                        pre_ctx = await self.hook_pipeline.run_before_tool_call(
+                            HookContext(
+                                stage="before_tool_call",
+                                run_id=tid,
+                                user_text=goal_text,
+                                tool_name=call.name,
+                                arguments=raw_call_args,
+                                tool_definition=tool_def_for_hook,
+                                interaction_mode=self.interaction_mode,
+                                permission_mode=self.permission_mode,
+                                workspace_root=self.workspace_root,
+                                is_mcp=is_mcp,
+                                compact_context=compact_context,
+                            )
                         )
-                    )
-                call_args = pre_ctx.arguments
+                    call_args = pre_ctx.arguments
+                    rejection = pre_ctx.blocked_payload
                 target_key = _target_fingerprint(call.name, call_args)
-                rejection: dict[str, Any] | None = pre_ctx.blocked_payload
                 soft_blocked_snapshot = False
                 if rejection is not None:
                     result_dict = rejection
@@ -1893,7 +2058,10 @@ class TaskPlanner:
                         and str(call_args.get("action") or "locate").strip().lower() != "locate"
                     )
                 )
-                if is_mutating:
+                is_unscoped_write_block = unscoped_write_rejection is not None
+                if not is_unscoped_write_block:
+                    any_non_blocked_tool_called = True
+                if is_mutating and not is_unscoped_write_block:
                     any_mutating_called = True
                     raw_scope = result_dict.get("verification_scope")
                     if isinstance(raw_scope, str) and raw_scope in {
@@ -1905,6 +2073,7 @@ class TaskPlanner:
                         "in_app_view",
                         "browser_dom",
                         "mcp",
+                        "text_response",
                     }:
                         last_verification_scope = raw_scope  # type: ignore[assignment]
                     elif is_mcp:

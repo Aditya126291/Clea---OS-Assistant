@@ -72,10 +72,20 @@ DEFAULT_ATTACHMENT_TOTAL_CHARS = 24_000
 DEFAULT_ATTACHMENT_PREVIEW_CHARS = 8_000
 DEFAULT_TERMINATE_GRACE_S = 0.5
 DEFAULT_CLI_INACTIVITY_TIMEOUT_S = 300.0
+DEFAULT_WARM_AGY_IDLE_TTL_S = 120.0
 SAFE_ARGV_PROMPT_MAX_BYTES = 2048
 NDJSON_LINE_OVERFLOW_SENTINEL = "__CLEA_NDJSON_LINE_OVERFLOW__:"
 _VALID_ANTIGRAVITY_EFFORTS: frozenset[str] = frozenset(
     {"none", "low", "medium", "high", "xhigh", "max"}
+)
+ANTIGRAVITY_STRIPPED_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GEMINI_LIVE_API_KEY",
+        "ANTIGRAVITY_API_KEY",
+        "AGY_API_KEY",
+    }
 )
 
 _SESSION_ID_CONTROL_RE = re.compile(r"[\r\n\x00]")
@@ -510,6 +520,12 @@ def _resolve_adapter_executable(
         if override_path.is_file():
             return str(override_path)
         return resolve_cli_executable(override, which=which, platform=platform)
+    if which is None and os.environ.get("CLEA_DISABLE_HOST_CLI_DISCOVERY", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }:
+        return None
     return resolve_cli_executable(command, which=which, platform=platform)
 
 
@@ -574,12 +590,47 @@ def discover_cli_adapters(
     return adapters
 
 
+def _build_antigravity_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return a subprocess env ensuring local ``agy`` uses its cached ``agy login`` session.
+
+    Strips Gemini / Google / Antigravity API-key env vars inherited from Clea's ``.env``
+    so ``agy`` never accidentally authenticates via API-key overrides.
+    """
+    base = dict(env) if env is not None else dict(os.environ)
+    stripped_upper = {k.upper() for k in ANTIGRAVITY_STRIPPED_ENV_KEYS}
+    return {k: v for k, v in base.items() if k.upper() not in stripped_upper}
+
+
+def _sanitize_cli_flag_value(raw: Any, *, max_len: int = 256) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = _SESSION_ID_CONTROL_RE.sub("", raw).strip()
+    if not cleaned or len(cleaned) > max_len:
+        return None
+    return cleaned
+
+
+def _serialize_json_schema_arg(json_schema: dict[str, Any] | str | None) -> str | None:
+    if json_schema is None:
+        return None
+    if isinstance(json_schema, dict):
+        if not json_schema:
+            return None
+        return json.dumps(json_schema, separators=(",", ":"), ensure_ascii=False)
+    if isinstance(json_schema, str):
+        cleaned = _SESSION_ID_CONTROL_RE.sub("", json_schema).strip()
+        return cleaned or None
+    return None
+
+
 def build_antigravity_flags(
     permission_mode: str = "supervised",
     interaction_mode: str = "execute",
     resume_session_id: str | None = None,
     *,
     effort: str | None = None,
+    model: str | None = None,
+    json_schema: dict[str, Any] | str | None = None,
 ) -> list[str]:
     """Map Harness permission/interaction modes to safe ``agy`` CLI flags.
 
@@ -603,6 +654,14 @@ def build_antigravity_flags(
     cleaned_effort = str(effort or "").strip().lower()
     if cleaned_effort in _VALID_ANTIGRAVITY_EFFORTS:
         flags.extend(["--effort", cleaned_effort])
+
+    cleaned_model = _sanitize_cli_flag_value(model, max_len=128)
+    if cleaned_model:
+        flags.extend(["--model", cleaned_model])
+
+    schema_arg = _serialize_json_schema_arg(json_schema)
+    if schema_arg:
+        flags.extend(["--json-schema", schema_arg])
 
     safe_resume = _sanitize_session_id(resume_session_id)
     if safe_resume:
@@ -798,6 +857,8 @@ def build_adapter_command(
     remote_path: str | None = None,
     single_turn: bool = False,
     effort: str | None = None,
+    model: str | None = None,
+    json_schema: dict[str, Any] | str | None = None,
     prompt_via_stdin: bool = False,
     prompt_file_path: str | Path | None = None,
 ) -> list[str]:
@@ -814,6 +875,8 @@ def build_adapter_command(
             interaction_mode,
             safe_resume,
             effort=effort,
+            model=model,
+            json_schema=json_schema,
         )
         if single_turn:
             return ["agy", "-p", effective_prompt, "--output-format", "stream-json", *flags]
@@ -830,6 +893,8 @@ def build_adapter_command(
             interaction_mode,
             safe_resume,
             effort=effort,
+            model=model,
+            json_schema=json_schema,
         )
         if single_turn:
             agy_tokens = ["agy", "-p", effective_prompt, "--output-format", "stream-json", *flags]
@@ -2170,6 +2235,8 @@ async def run_cli_adapter(
     ssh_host: str | None = None,
     remote_path: str | None = None,
     effort: str | None = None,
+    model: str | None = None,
+    json_schema: dict[str, Any] | str | None = None,
     inactivity_timeout_s: float | None = DEFAULT_CLI_INACTIVITY_TIMEOUT_S,
     follow_up_prompts: Sequence[str] | None = None,
     next_turn_provider: Callable[
@@ -2231,6 +2298,8 @@ async def run_cli_adapter(
             ssh_host=ssh_host,
             remote_path=remote_path,
             effort=effort,
+            model=model,
+            json_schema=json_schema,
             prompt_via_stdin=use_stdin_prompt,
             prompt_file_path=prompt_temp_file,
         )
@@ -2274,7 +2343,9 @@ async def run_cli_adapter(
             cwd_str = str(cwd_path) if (cwd_path is not None and cwd_path.is_dir()) else None
 
         merged_env: dict[str, str] | None = dict(env) if env is not None else None
-        if adapter == "opencode":
+        if adapter == "antigravity":
+            merged_env = _build_antigravity_env(merged_env)
+        elif adapter == "opencode":
             _, oc_env = map_opencode_mode(permission_mode, interaction_mode=interaction_mode)
             if oc_env:
                 if merged_env is None:
@@ -2716,10 +2787,522 @@ async def run_cli_adapter(
                 prompt_temp_file.unlink(missing_ok=True)
 
 
+def _resolve_warm_agy_ttl_s(explicit: float | None = None) -> float:
+    if explicit is not None:
+        return max(0.05, float(explicit))
+    raw = os.environ.get("CLEA_AGY_WARM_TTL_S", "").strip()
+    if raw:
+        try:
+            return max(0.05, float(raw))
+        except ValueError:
+            pass
+    return DEFAULT_WARM_AGY_IDLE_TTL_S
+
+
+class WarmAgySession:
+    """Warm, reusable local ``agy --input-format stream-json --output-format stream-json`` process.
+
+    Keeps the local Antigravity subprocess alive across sequential turns for the same run
+    so follow-up ``steer_run`` / ``harness_message_agent`` prompts skip cold-boot startup.
+    Automatically tears down the process tree (and Windows Job Object) on idle TTL expiry,
+    cancel, error, or explicit ``close()``.
+    """
+
+    def __init__(
+        self,
+        *,
+        workspace_dir: str | Path | None = None,
+        permission_mode: str = "supervised",
+        interaction_mode: str = "execute",
+        resume_session_id: str | None = None,
+        effort: str | None = None,
+        model: str | None = None,
+        json_schema: dict[str, Any] | str | None = None,
+        idle_ttl_s: float | None = None,
+        inactivity_timeout_s: float | None = DEFAULT_CLI_INACTIVITY_TIMEOUT_S,
+        env: Mapping[str, str] | None = None,
+        spawn_process: SpawnProcessFn | None = None,
+        which: WhichFn | None = None,
+        platform: str | None = None,
+        terminate_grace_s: float = DEFAULT_TERMINATE_GRACE_S,
+        on_close: Callable[[WarmAgySession], Any] | None = None,
+    ) -> None:
+        self.workspace_dir = workspace_dir
+        self.permission_mode = permission_mode
+        self.interaction_mode = interaction_mode
+        self.session_id: str | None = _sanitize_session_id(resume_session_id)
+        self.effort = effort
+        self.model = model
+        self.json_schema = json_schema
+        self.idle_ttl_s = _resolve_warm_agy_ttl_s(idle_ttl_s)
+        self.inactivity_timeout_s = inactivity_timeout_s
+        self._env = env
+        self._spawn_process = spawn_process
+        self._which = which
+        self._platform = platform
+        self._terminate_grace_s = terminate_grace_s
+        self._on_close = on_close
+
+        self._proc: asyncio.subprocess.Process | None = None
+        self._job_object: WindowsJobObject | None = None
+        self._stdout_task: asyncio.Task[None] | None = None
+        self._stderr_task: asyncio.Task[None] | None = None
+        self._idle_timer_task: asyncio.Task[None] | None = None
+        self._turn_lock = asyncio.Lock()
+        self._active_parser: CliStreamParser | None = None
+        self._active_callbacks: CliRunCallbacks | None = None
+        self._turn_result_event = asyncio.Event()
+        self._last_activity = time.monotonic()
+        self._prev_cum_usage = CliUsage()
+        self._stderr_chunks: list[str] = []
+        self._stderr_len = 0
+        self._closed = False
+        self._started = False
+        self.turns_executed = 0
+
+    @property
+    def is_alive(self) -> bool:
+        return (
+            self._started
+            and not self._closed
+            and self._proc is not None
+            and self._proc.returncode is None
+            and (self._stdout_task is None or not self._stdout_task.done())
+        )
+
+    def matches_config(
+        self,
+        *,
+        permission_mode: str,
+        interaction_mode: str,
+        effort: str | None,
+        model: str | None,
+        json_schema: dict[str, Any] | str | None,
+    ) -> bool:
+        return (
+            self.permission_mode == permission_mode
+            and self.interaction_mode == interaction_mode
+            and self.effort == effort
+            and self.model == model
+            and self.json_schema == json_schema
+        )
+
+    def _cancel_idle_timer(self) -> None:
+        task = self._idle_timer_task
+        self._idle_timer_task = None
+        if task is not None and not task.done():
+            try:
+                if task is asyncio.current_task():
+                    return
+            except RuntimeError:
+                pass
+            task.cancel()
+
+    def _arm_idle_timer(self) -> None:
+        self._cancel_idle_timer()
+        if self._closed or self.idle_ttl_s <= 0:
+            return
+
+        async def _expire() -> None:
+            try:
+                await asyncio.sleep(self.idle_ttl_s)
+                if not self._turn_lock.locked() and not self._closed:
+                    await self.close()
+            except asyncio.CancelledError:
+                pass
+
+        self._idle_timer_task = asyncio.create_task(_expire(), name="warm-agy-idle-ttl")
+
+    async def start(self) -> str | None:
+        """Spawn the warm local ``agy`` subprocess. Returns an error string on failure."""
+        if self.is_alive:
+            return None
+        if self._closed:
+            return "Warm Antigravity session is already closed."
+
+        argv = build_adapter_command(
+            "antigravity",
+            "",
+            workspace_dir=self.workspace_dir,
+            permission_mode=self.permission_mode,
+            interaction_mode=self.interaction_mode,
+            resume_session_id=self.session_id,
+            effort=self.effort,
+            model=self.model,
+            json_schema=self.json_schema,
+        )
+        env_override = _get_adapter_env_override("antigravity")
+        if env_override is not None:
+            resolved_override = _resolve_adapter_executable(
+                "antigravity", argv[0], which=self._which, platform=self._platform
+            )
+            if resolved_override is None:
+                return _sanitize_audit_string(
+                    f"adapter_unavailable: Configured executable '{env_override}' was not found."
+                )
+            argv = [resolved_override, *argv[1:]]
+
+        try:
+            program, args = resolve_spawn_command(argv, which=self._which, platform=self._platform)
+        except FileNotFoundError as exc:
+            return _sanitize_audit_string(f"adapter_unavailable: {exc}")
+
+        spawner = (
+            self._spawn_process if self._spawn_process is not None else create_subprocess_hidden
+        )
+        cwd_path = (
+            Path(self.workspace_dir).expanduser().resolve()
+            if self.workspace_dir is not None
+            else None
+        )
+        cwd_str = str(cwd_path) if (cwd_path is not None and cwd_path.is_dir()) else None
+        sanitized_env = _build_antigravity_env(self._env)
+
+        proc = await spawner(
+            program,
+            *args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            stdin=asyncio.subprocess.PIPE,
+            cwd=cwd_str,
+            env=sanitized_env,
+        )
+        self._proc = proc
+        self._started = True
+        self._last_activity = time.monotonic()
+
+        if (
+            self._spawn_process is None
+            and (self._platform is None or self._platform == "win32")
+            and sys.platform == "win32"
+            and isinstance(getattr(proc, "pid", None), int)
+            and int(proc.pid) > 0
+        ):
+            job = WindowsJobObject()
+            if job.active:
+                job.attach_pid(int(proc.pid))
+                self._job_object = job
+
+        async def _read_stdout() -> None:
+            if proc.stdout is None:
+                return
+            async for line in iter_stream_lines(proc.stdout):
+                self._last_activity = time.monotonic()
+                parser = self._active_parser
+                if parser is not None:
+                    await parser.feed_line(line)
+
+        async def _read_stderr() -> None:
+            if proc.stderr is None:
+                return
+            async for line in iter_stream_lines(proc.stderr):
+                self._last_activity = time.monotonic()
+                safe_line = _sanitize_audit_string(line)
+                chunk = f"{safe_line}\n"
+                cb = self._active_callbacks
+                if cb is not None and cb.on_command_output is not None:
+                    res = cb.on_command_output("stderr", chunk)
+                    if inspect.isawaitable(res):
+                        await res
+                self._stderr_chunks.append(chunk)
+                self._stderr_len += len(chunk)
+                while self._stderr_len > DEFAULT_STDERR_TAIL_CHARS and len(self._stderr_chunks) > 1:
+                    removed = self._stderr_chunks.pop(0)
+                    self._stderr_len -= len(removed)
+
+        self._stdout_task = asyncio.create_task(_read_stdout(), name="warm-agy-stdout")
+        self._stderr_task = asyncio.create_task(_read_stderr(), name="warm-agy-stderr")
+        return None
+
+    async def run_turn(
+        self,
+        *,
+        prompt: str,
+        attachments: Sequence[Any] | None = None,
+        callbacks: CliRunCallbacks | None = None,
+        cancel_event: asyncio.Event | None = None,
+        inactivity_timeout_s: float | None = None,
+    ) -> CliRunResult:
+        """Execute one turn on this warm ``agy`` process, keeping it alive on success."""
+        if cancel_event is not None and cancel_event.is_set():
+            await self.close()
+            return CliRunResult(
+                ok=False,
+                adapter="antigravity",
+                exit_code=-1,
+                session_id=self.session_id,
+                error="Cancelled by user.",
+                cancelled=True,
+            )
+
+        async with self._turn_lock:
+            self._cancel_idle_timer()
+            if not self.is_alive:
+                start_err = await self.start()
+                if start_err is not None:
+                    await self.close()
+                    return CliRunResult(
+                        ok=False,
+                        adapter="antigravity",
+                        exit_code=-1,
+                        session_id=self.session_id,
+                        error=start_err,
+                    )
+
+            assert self._proc is not None
+            proc = self._proc
+            stdin = getattr(proc, "stdin", None)
+            if stdin is None:
+                await self.close()
+                return CliRunResult(
+                    ok=False,
+                    adapter="antigravity",
+                    exit_code=-1,
+                    session_id=self.session_id,
+                    error="Antigravity warm session stdin pipe is unavailable.",
+                )
+
+            self._turn_result_event.clear()
+            self._stderr_chunks.clear()
+            self._stderr_len = 0
+
+            def _on_turn_result(_turn_idx: int, _status: str) -> None:
+                self._turn_result_event.set()
+
+            parser = CliStreamParser(
+                "antigravity",
+                callbacks=callbacks,
+                on_turn_result=_on_turn_result,
+            )
+            if self.session_id:
+                parser.session_id = self.session_id
+            parser._agy_prev_cum_usage = CliUsage(
+                input_tokens=self._prev_cum_usage.input_tokens,
+                output_tokens=self._prev_cum_usage.output_tokens,
+                cache_read_tokens=self._prev_cum_usage.cache_read_tokens,
+            )
+            self._active_parser = parser
+            self._active_callbacks = callbacks
+
+            effective_prompt = format_prompt_with_attachments(prompt, attachments)
+            frame = (
+                json.dumps(
+                    {"event": "user", "message": {"content": effective_prompt}},
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+            self._last_activity = time.monotonic()
+
+            try:
+                stdin.write(frame.encode("utf-8"))
+                drain = getattr(stdin, "drain", None)
+                if callable(drain):
+                    await drain()
+            except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+                self._active_parser = None
+                self._active_callbacks = None
+                await self.close()
+                return CliRunResult(
+                    ok=False,
+                    adapter="antigravity",
+                    exit_code=int(proc.returncode) if proc.returncode is not None else -1,
+                    session_id=self.session_id,
+                    error=f"Antigravity stdin closed unexpectedly: {exc}",
+                )
+
+            eff_timeout = (
+                float(inactivity_timeout_s)
+                if inactivity_timeout_s is not None
+                else self.inactivity_timeout_s
+            )
+            inactivity_timed_out = False
+
+            async def _watch_inactivity() -> None:
+                nonlocal inactivity_timed_out
+                assert eff_timeout is not None
+                poll_s = min(0.5, max(0.01, eff_timeout / 4.0))
+                while not self._turn_result_event.is_set() and proc.returncode is None:
+                    remaining = eff_timeout - (time.monotonic() - self._last_activity)
+                    if remaining <= 0:
+                        inactivity_timed_out = True
+                        return
+                    await asyncio.sleep(min(poll_s, remaining))
+
+            wait_result = asyncio.create_task(self._turn_result_event.wait())
+            wait_exit = asyncio.create_task(proc.wait())
+            waiters: set[asyncio.Task[Any]] = {wait_result, wait_exit}
+            if self._stdout_task is not None:
+                waiters.add(self._stdout_task)
+            wait_cancel: asyncio.Task[Any] | None = None
+            if cancel_event is not None:
+                wait_cancel = asyncio.create_task(cancel_event.wait())
+                waiters.add(wait_cancel)
+            wait_inactivity: asyncio.Task[Any] | None = None
+            if eff_timeout is not None and eff_timeout > 0:
+                wait_inactivity = asyncio.create_task(_watch_inactivity())
+                waiters.add(wait_inactivity)
+
+            cancelled = False
+            try:
+                await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                # If the subprocess exited right after writing the final result frame,
+                # allow the stdout reader to finish draining BEFORE detaching the parser.
+                if (
+                    not cancelled
+                    and not inactivity_timed_out
+                    and not self._turn_result_event.is_set()
+                    and self._stdout_task is not None
+                    and not self._stdout_task.done()
+                ):
+                    with contextlib.suppress(TimeoutError, Exception):
+                        await asyncio.wait_for(asyncio.shield(self._stdout_task), timeout=0.25)
+            except asyncio.CancelledError:
+                cancelled = True
+                self._active_parser = None
+                self._active_callbacks = None
+                await self.close()
+                raise
+            finally:
+                for w in (wait_result, wait_exit, wait_cancel, wait_inactivity):
+                    if w is not None and not w.done():
+                        w.cancel()
+                        with contextlib.suppress(asyncio.CancelledError, Exception):
+                            await w
+                self._active_parser = None
+                self._active_callbacks = None
+
+            await parser.finalize()
+            if parser.session_id:
+                self.session_id = parser.session_id
+            self._prev_cum_usage = CliUsage(
+                input_tokens=parser._agy_prev_cum_usage.input_tokens,
+                output_tokens=parser._agy_prev_cum_usage.output_tokens,
+                cache_read_tokens=parser._agy_prev_cum_usage.cache_read_tokens,
+            )
+            stderr_tail = _sanitize_audit_string(
+                "".join(self._stderr_chunks)[-DEFAULT_STDERR_TAIL_CHARS:]
+            ).strip()
+
+            if cancelled:
+                await self.close()
+                return CliRunResult(
+                    ok=False,
+                    adapter="antigravity",
+                    exit_code=int(proc.returncode) if proc.returncode is not None else -1,
+                    session_id=self.session_id,
+                    final_text=parser.final_text,
+                    error="Cancelled by user.",
+                    cancelled=True,
+                    usage=parser.usage,
+                    tool_events_count=parser.tool_events_count,
+                    stderr_tail=stderr_tail,
+                    overflow_lines_dropped=parser.overflow_lines_dropped,
+                )
+
+            if inactivity_timed_out:
+                await self.close()
+                return CliRunResult(
+                    ok=False,
+                    adapter="antigravity",
+                    exit_code=int(proc.returncode) if proc.returncode is not None else -1,
+                    session_id=self.session_id,
+                    final_text=parser.final_text,
+                    error=(
+                        f"CLI adapter 'antigravity' timed out after {eff_timeout:g}s of inactivity."
+                    ),
+                    cancelled=False,
+                    usage=parser.usage,
+                    tool_events_count=parser.tool_events_count,
+                    stderr_tail=stderr_tail,
+                    overflow_lines_dropped=parser.overflow_lines_dropped,
+                )
+
+            exit_code = int(proc.returncode) if proc.returncode is not None else 0
+            err_msg = _format_adapter_error(
+                "antigravity",
+                parser.error,
+                exit_code=exit_code,
+                stderr_tail=stderr_tail,
+                had_parsed_result=parser.turns_completed > 0,
+            )
+            ok = (
+                self._turn_result_event.is_set()
+                and err_msg is None
+                and (proc.returncode is None or proc.returncode == 0)
+            )
+            if not ok and err_msg is None:
+                err_msg = _sanitize_audit_string(
+                    stderr_tail or f"antigravity exited before completing turn (code={exit_code})."
+                )
+
+            self.turns_executed += 1
+            if ok and self.is_alive:
+                self._arm_idle_timer()
+            else:
+                await self.close()
+
+            return CliRunResult(
+                ok=ok,
+                adapter="antigravity",
+                exit_code=exit_code if not ok else 0,
+                session_id=self.session_id,
+                final_text=parser.final_text,
+                error=err_msg,
+                cancelled=False,
+                usage=parser.usage,
+                tool_events_count=parser.tool_events_count,
+                stderr_tail=stderr_tail,
+                overflow_lines_dropped=parser.overflow_lines_dropped,
+            )
+
+    async def close(self) -> None:
+        """Close stdin, terminate the process tree & Job Object, and reap reader tasks."""
+        if self._closed:
+            return
+        self._closed = True
+        self._cancel_idle_timer()
+        proc = self._proc
+        job = self._job_object
+        self._job_object = None
+        if proc is not None:
+            _close_proc_stdin(proc)
+            if proc.returncode is None:
+                await terminate_process_tree(
+                    proc,
+                    grace_seconds=self._terminate_grace_s,
+                    platform=self._platform,
+                    spawn_process=self._spawn_process,
+                    job_object=job,
+                )
+            elif job is not None:
+                job.close()
+        elif job is not None:
+            job.close()
+
+        for reader in (self._stdout_task, self._stderr_task):
+            if reader is not None and not reader.done():
+                reader.cancel()
+        readers = [t for t in (self._stdout_task, self._stderr_task) if t is not None]
+        if readers:
+            await asyncio.gather(*readers, return_exceptions=True)
+        self._stdout_task = None
+        self._stderr_task = None
+        if self._on_close is not None:
+            with contextlib.suppress(Exception):
+                res = self._on_close(self)
+                if inspect.isawaitable(res):
+                    await res
+
+
 __all__ = [
     "ADAPTER_DESCRIPTORS",
     "ANTIGRAVITY_CLI_ADAPTERS",
+    "ANTIGRAVITY_STRIPPED_ENV_KEYS",
     "DEFAULT_CLI_INACTIVITY_TIMEOUT_S",
+    "DEFAULT_WARM_AGY_IDLE_TTL_S",
     "NDJSON_LINE_OVERFLOW_SENTINEL",
     "SAFE_ARGV_PROMPT_MAX_BYTES",
     "CliAdapterDescriptor",
@@ -2731,6 +3314,7 @@ __all__ = [
     "CliUsage",
     "EXTERNAL_CLI_ADAPTERS",
     "ExternalCliAdapterId",
+    "WarmAgySession",
     "build_adapter_command",
     "build_antigravity_flags",
     "discover_cli_adapters",

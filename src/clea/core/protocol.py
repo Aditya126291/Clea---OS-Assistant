@@ -55,6 +55,8 @@ HarnessRunStatus = Literal[
 ]
 HarnessApprovalScope = Literal["once", "session_workspace"]
 HarnessCommandStream = Literal["stdout", "stderr"]
+HarnessGoalMode = Literal["auto", "text_only", "workspace_mutation", "desktop_action"]
+HarnessEffortLevel = Literal["none", "low", "medium", "high", "xhigh", "max"]
 HarnessItemKind = Literal[
     "user_goal",
     "plan",
@@ -102,6 +104,7 @@ VerificationScope = Literal[
     "in_app_view",
     "browser_dom",
     "mcp",
+    "text_response",
 ]
 
 
@@ -604,6 +607,8 @@ class HarnessTokenBudget(_Model):
     input_tokens: int = Field(default=0, ge=0)
     output_tokens: int = Field(default=0, ge=0)
     cloud_tokens: int = Field(default=0, ge=0)
+    last_hop_input_tokens: int = Field(default=0, ge=0)
+    last_hop_output_tokens: int = Field(default=0, ge=0)
     local_ceiling_tokens: int = Field(default=12_288, ge=1)
     local_context_window: int = Field(default=16_384, ge=1)
 
@@ -613,6 +618,9 @@ class HarnessRunSummary(_Model):
     title: str
     status: HarnessRunStatus = "running"
     adapter: HarnessAdapterId = "clea_local"
+    active_model: str | None = None
+    effort: HarnessEffortLevel | None = None
+    goal_mode: HarnessGoalMode = "auto"
     cli_session_id: str | None = None
     attachments: list[HarnessAttachment] = Field(default_factory=list)
     interaction_mode: HarnessInteractionMode = "execute"
@@ -630,6 +638,8 @@ class HarnessRunSummary(_Model):
     input_tokens: int = Field(default=0, ge=0)
     output_tokens: int = Field(default=0, ge=0)
     cloud_tokens: int = Field(default=0, ge=0)
+    last_hop_input_tokens: int = Field(default=0, ge=0)
+    last_hop_output_tokens: int = Field(default=0, ge=0)
     latest_seq: int = Field(default=0, ge=0)
     summary: str = ""
     error: str | None = None
@@ -679,7 +689,11 @@ class HarnessRunCreateParams(_Model):
     goal: str = Field(min_length=1, max_length=4000)
     title: str | None = Field(default=None, max_length=200)
     workspace_path: str | None = None
-    adapter: HarnessAdapterId = "clea_local"
+    adapter: HarnessAdapterId | None = None
+    effort: HarnessEffortLevel | None = None
+    model: str | None = Field(default=None, max_length=128)
+    json_schema: dict[str, Any] | str | None = None
+    goal_mode: HarnessGoalMode = "auto"
     attachments: list[HarnessAttachment] = Field(default_factory=list)
     interaction_mode: HarnessInteractionMode = "execute"
     permission_mode: HarnessPermissionMode = "supervised"
@@ -2926,6 +2940,9 @@ class HarnessRunUpdatedData(_Model):
     seq: int = Field(default=0, ge=0)
     status: HarnessRunStatus = "running"
     adapter: HarnessAdapterId | None = None
+    active_model: str | None = None
+    effort: HarnessEffortLevel | None = None
+    goal_mode: HarnessGoalMode | None = None
     cli_session_id: str | None = None
     interaction_mode: HarnessInteractionMode = "execute"
     permission_mode: HarnessPermissionMode = "supervised"

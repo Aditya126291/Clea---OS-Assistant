@@ -8,6 +8,7 @@ Harness CLI agents through ``HarnessEngine`` while honoring ``ToolPolicyMetadata
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 from typing import TYPE_CHECKING, Any
 
@@ -15,6 +16,7 @@ from clea.core.policy import ToolPolicyMetadata, is_protected_path
 from clea.core.protocol import (
     HarnessAttachment,
     HarnessRunCreateParams,
+    HarnessTokenBudget,
 )
 from clea.harness.output_hub import extract_line_aligned_tail
 from clea.tools.registry import RiskLevel, ToolRegistry, _sanitize_audit_string
@@ -46,6 +48,16 @@ _VALID_PERMISSION_MODES: tuple[str, ...] = (
 )
 _VALID_MODEL_ROUTES: tuple[str, ...] = ("auto", "local_only", "cloud")
 _VALID_INTERACTION_MODES: tuple[str, ...] = ("plan", "execute")
+_VALID_EFFORTS: tuple[str, ...] = ("none", "low", "medium", "high", "xhigh", "max")
+_VALID_GOAL_MODES: tuple[str, ...] = (
+    "auto",
+    "text_only",
+    "workspace_mutation",
+    "desktop_action",
+)
+_MAX_BATCH_AGENTS = 16
+_DEFAULT_WAIT_TIMEOUT_S = 120.0
+_MAX_WAIT_TIMEOUT_S = 600.0
 
 _MAX_ITEM_TEXT_CHARS = 2_000
 _MAX_LIVE_OUTPUT_BYTES = 4 * 1024
@@ -240,39 +252,88 @@ def _lookup_run_title(harness_engine: HarnessEngine, run_id: str) -> str:
     return ""
 
 
+def _resolve_default_commander_adapter(harness_engine: HarnessEngine) -> str:
+    """Default to local ``antigravity`` when healthy on PATH, falling back to ``clea_local``.
+
+    Never selects ``antigravity_ssh`` automatically (remains strictly opt-in).
+    """
+    resolve_fn = getattr(harness_engine, "resolve_default_adapter", None)
+    if callable(resolve_fn):
+        try:
+            chosen = str(resolve_fn() or "").strip()
+            if chosen in _VALID_ADAPTERS and chosen != "antigravity_ssh":
+                return chosen
+        except Exception:
+            pass
+    list_adapters_fn = getattr(harness_engine, "list_adapters", None)
+    if callable(list_adapters_fn):
+        try:
+            for info in list(list_adapters_fn() or []):
+                aid = str(_extract_attr(info, "adapter", "") or "").strip()
+                if aid == "antigravity" and bool(_extract_attr(info, "available", False)):
+                    return "antigravity"
+        except Exception:
+            pass
+    return "clea_local"
+
+
+def _extract_token_budget_dict(snap: Any, run: Any) -> dict[str, Any]:
+    tb = _extract_attr(snap, "token_budget", None)
+    if tb is not None:
+        if hasattr(tb, "model_dump"):
+            return dict(tb.model_dump(mode="json"))
+        if isinstance(tb, dict):
+            return dict(tb)
+    return HarnessTokenBudget(
+        input_tokens=int(_extract_attr(run, "input_tokens", 0) or 0),
+        output_tokens=int(_extract_attr(run, "output_tokens", 0) or 0),
+        cloud_tokens=int(_extract_attr(run, "cloud_tokens", 0) or 0),
+        last_hop_input_tokens=int(_extract_attr(run, "last_hop_input_tokens", 0) or 0),
+        last_hop_output_tokens=int(_extract_attr(run, "last_hop_output_tokens", 0) or 0),
+    ).model_dump(mode="json")
+
+
 def register_harness_commander_tools(
     registry: ToolRegistry,
     harness_engine: HarnessEngine,
 ) -> None:
-    """Register the 4 Harness Commander orchestration tools into *registry* idempotently."""
+    """Register the Harness Commander orchestration tools into *registry* idempotently."""
 
     async def _spawn_agent_handler(
         goal: str,
         title: str | None = None,
-        adapter: str = "clea_local",
+        adapter: str | None = None,
         workspace_path: str | None = None,
         ssh_host: str | None = None,
         remote_path: str | None = None,
-        permission_mode: str = "supervised",
+        permission_mode: str | None = None,
         model_route: str = "auto",
         interaction_mode: str = "execute",
+        effort: str | None = None,
+        model: str | None = None,
+        json_schema: dict[str, Any] | str | None = None,
+        goal_mode: str | None = None,
         attachments: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
+        default_adapter = _resolve_default_commander_adapter(harness_engine)
         clean_goal = (goal or "").strip()
         if not clean_goal:
             return {
                 "ok": False,
                 "run_id": "",
                 "title": "",
-                "adapter": "clea_local",
+                "adapter": default_adapter,
                 "status": "error",
                 "workspace_path": workspace_path,
                 "summary": "",
                 "error": "Goal must not be empty.",
             }
 
-        raw_adapter = (adapter or "clea_local").strip().lower() or "clea_local"
-        clean_adapter = _ADAPTER_ALIASES.get(raw_adapter, raw_adapter)
+        raw_adapter = (adapter or "").strip().lower()
+        if not raw_adapter or raw_adapter == "auto":
+            clean_adapter = default_adapter
+        else:
+            clean_adapter = _ADAPTER_ALIASES.get(raw_adapter, raw_adapter)
         if clean_adapter not in _VALID_ADAPTERS:
             return {
                 "ok": False,
@@ -285,54 +346,6 @@ def register_harness_commander_tools(
                 "error": (
                     f"Unsupported adapter '{clean_adapter}'. "
                     f"Choose one of: {', '.join(_VALID_ADAPTERS)}."
-                ),
-            }
-
-        clean_perm = (permission_mode or "supervised").strip() or "supervised"
-        if clean_perm not in _VALID_PERMISSION_MODES:
-            return {
-                "ok": False,
-                "run_id": "",
-                "title": "",
-                "adapter": clean_adapter,
-                "status": "error",
-                "workspace_path": workspace_path,
-                "summary": "",
-                "error": (
-                    f"Unsupported permission_mode '{clean_perm}'. "
-                    f"Choose one of: {', '.join(_VALID_PERMISSION_MODES)}."
-                ),
-            }
-
-        clean_route = (model_route or "auto").strip() or "auto"
-        if clean_route not in _VALID_MODEL_ROUTES:
-            return {
-                "ok": False,
-                "run_id": "",
-                "title": "",
-                "adapter": clean_adapter,
-                "status": "error",
-                "workspace_path": workspace_path,
-                "summary": "",
-                "error": (
-                    f"Unsupported model_route '{clean_route}'. "
-                    f"Choose one of: {', '.join(_VALID_MODEL_ROUTES)}."
-                ),
-            }
-
-        clean_imode = (interaction_mode or "execute").strip() or "execute"
-        if clean_imode not in _VALID_INTERACTION_MODES:
-            return {
-                "ok": False,
-                "run_id": "",
-                "title": "",
-                "adapter": clean_adapter,
-                "status": "error",
-                "workspace_path": workspace_path,
-                "summary": "",
-                "error": (
-                    f"Unsupported interaction_mode '{clean_imode}'. "
-                    f"Choose one of: {', '.join(_VALID_INTERACTION_MODES)}."
                 ),
             }
 
@@ -361,6 +374,115 @@ def register_harness_commander_tools(
                         "location."
                     ),
                 }
+
+        has_workspace = bool(clean_workspace or clean_ssh_host)
+        raw_perm = (permission_mode or "").strip() if isinstance(permission_mode, str) else ""
+        if raw_perm:
+            clean_perm = raw_perm
+        elif has_workspace:
+            clean_perm = "auto_workspace_edits"
+        else:
+            clean_perm = "supervised"
+        if clean_perm not in _VALID_PERMISSION_MODES:
+            return {
+                "ok": False,
+                "run_id": "",
+                "title": "",
+                "adapter": clean_adapter,
+                "status": "error",
+                "workspace_path": clean_workspace,
+                "summary": "",
+                "error": (
+                    f"Unsupported permission_mode '{clean_perm}'. "
+                    f"Choose one of: {', '.join(_VALID_PERMISSION_MODES)}."
+                ),
+            }
+
+        clean_route = (model_route or "auto").strip() or "auto"
+        if clean_route not in _VALID_MODEL_ROUTES:
+            return {
+                "ok": False,
+                "run_id": "",
+                "title": "",
+                "adapter": clean_adapter,
+                "status": "error",
+                "workspace_path": clean_workspace,
+                "summary": "",
+                "error": (
+                    f"Unsupported model_route '{clean_route}'. "
+                    f"Choose one of: {', '.join(_VALID_MODEL_ROUTES)}."
+                ),
+            }
+
+        clean_imode = (interaction_mode or "execute").strip() or "execute"
+        if clean_imode not in _VALID_INTERACTION_MODES:
+            return {
+                "ok": False,
+                "run_id": "",
+                "title": "",
+                "adapter": clean_adapter,
+                "status": "error",
+                "workspace_path": clean_workspace,
+                "summary": "",
+                "error": (
+                    f"Unsupported interaction_mode '{clean_imode}'. "
+                    f"Choose one of: {', '.join(_VALID_INTERACTION_MODES)}."
+                ),
+            }
+
+        clean_goal_mode = (
+            goal_mode.strip().lower()
+            if isinstance(goal_mode, str) and goal_mode.strip()
+            else "auto"
+        )
+        if clean_goal_mode not in _VALID_GOAL_MODES:
+            return {
+                "ok": False,
+                "run_id": "",
+                "title": "",
+                "adapter": clean_adapter,
+                "status": "error",
+                "workspace_path": clean_workspace,
+                "summary": "",
+                "error": (
+                    f"Unsupported goal_mode '{clean_goal_mode}'. "
+                    f"Choose one of: {', '.join(_VALID_GOAL_MODES)}."
+                ),
+            }
+
+        clean_effort: str | None = None
+        if isinstance(effort, str) and effort.strip():
+            clean_effort = effort.strip().lower()
+            if clean_effort not in _VALID_EFFORTS:
+                return {
+                    "ok": False,
+                    "run_id": "",
+                    "title": "",
+                    "adapter": clean_adapter,
+                    "status": "error",
+                    "workspace_path": clean_workspace,
+                    "summary": "",
+                    "error": (
+                        f"Unsupported effort '{clean_effort}'. "
+                        f"Choose one of: {', '.join(_VALID_EFFORTS)}."
+                    ),
+                }
+        elif clean_adapter == "antigravity" and (
+            clean_goal_mode == "text_only" or not has_workspace
+        ):
+            clean_effort = "low"
+
+        clean_model: str | None = (
+            _sanitize_audit_string(model.strip())[:128]
+            if isinstance(model, str) and model.strip()
+            else None
+        )
+
+        clean_schema: dict[str, Any] | str | None = None
+        if isinstance(json_schema, dict) and json_schema:
+            clean_schema = json_schema
+        elif isinstance(json_schema, str) and json_schema.strip():
+            clean_schema = json_schema.strip()
 
         parsed_attachments, att_error = _normalize_attachments(attachments)
         if att_error is not None:
@@ -430,6 +552,10 @@ def register_harness_commander_tools(
             ssh_host=clean_ssh_host,
             remote_path=clean_remote_path,
             adapter=clean_adapter,  # type: ignore[arg-type]
+            effort=clean_effort,  # type: ignore[arg-type]
+            model=clean_model,
+            json_schema=clean_schema,
+            goal_mode=clean_goal_mode,  # type: ignore[arg-type]
             attachments=parsed_attachments,
             interaction_mode=clean_imode,  # type: ignore[arg-type]
             permission_mode=clean_perm,  # type: ignore[arg-type]
@@ -456,8 +582,203 @@ def register_harness_commander_tools(
             "title": _sanitize_audit_string(str(_extract_attr(run, "title", ""))),
             "adapter": str(_extract_attr(run, "adapter", clean_adapter)),
             "status": str(_extract_attr(run, "status", "running")),
+            "permission_mode": str(_extract_attr(run, "permission_mode", clean_perm)),
+            "effort": _extract_attr(run, "effort", clean_effort),
+            "goal_mode": str(_extract_attr(run, "goal_mode", clean_goal_mode)),
             "workspace_path": _extract_attr(run, "workspace_path", clean_workspace),
             "summary": _sanitize_audit_string(str(_extract_attr(run, "summary", ""))),
+        }
+
+    async def _wait_agents_handler(
+        run_ids: list[str],
+        mode: str = "all",
+        timeout_s: float = _DEFAULT_WAIT_TIMEOUT_S,
+    ) -> dict[str, Any]:
+        if not isinstance(run_ids, list) or not run_ids:
+            return {
+                "ok": False,
+                "mode": "all",
+                "timed_out": False,
+                "completed_count": 0,
+                "total_count": 0,
+                "results": [],
+                "error": "run_ids must be a non-empty list of run_id strings.",
+            }
+        cleaned_ids = [str(r or "").strip() for r in run_ids if str(r or "").strip()]
+        if not cleaned_ids:
+            return {
+                "ok": False,
+                "mode": "all",
+                "timed_out": False,
+                "completed_count": 0,
+                "total_count": 0,
+                "results": [],
+                "error": "run_ids must contain at least one non-empty run_id.",
+            }
+        clean_mode = (mode or "all").strip().lower()
+        if clean_mode not in {"all", "any"}:
+            return {
+                "ok": False,
+                "mode": clean_mode,
+                "timed_out": False,
+                "completed_count": 0,
+                "total_count": len(cleaned_ids),
+                "results": [],
+                "error": f"Unsupported wait mode '{clean_mode}'. Choose 'all' or 'any'.",
+            }
+        try:
+            eff_timeout = max(0.05, min(_MAX_WAIT_TIMEOUT_S, float(timeout_s)))
+        except (TypeError, ValueError):
+            eff_timeout = _DEFAULT_WAIT_TIMEOUT_S
+
+        wait_fn = getattr(harness_engine, "wait_for_runs", None)
+        if callable(wait_fn):
+            return await wait_fn(
+                cleaned_ids,
+                mode=clean_mode,  # type: ignore[arg-type]
+                timeout_s=eff_timeout,
+            )
+
+        # Fallback for minimal stub engines without wait_for_runs
+        outcomes: list[dict[str, Any]] = []
+        for rid in cleaned_ids:
+            snap = harness_engine.run_snapshot(rid, limit=15)
+            if snap is None:
+                outcomes.append(
+                    {
+                        "run_id": rid,
+                        "title": "",
+                        "adapter": None,
+                        "status": "not_found",
+                        "goal_verified": False,
+                        "steps_taken": 0,
+                        "max_steps": 0,
+                        "pending_approvals": [],
+                        "token_budget": HarnessTokenBudget().model_dump(mode="json"),
+                        "final_text": "",
+                        "error": f"No Harness agent found with run_id '{rid}'.",
+                    }
+                )
+                continue
+            run = _extract_attr(snap, "run")
+            raw_err = _extract_attr(run, "error", None)
+            outcomes.append(
+                {
+                    "run_id": str(_extract_attr(run, "run_id", rid)),
+                    "title": _sanitize_audit_string(str(_extract_attr(run, "title", ""))),
+                    "adapter": str(_extract_attr(run, "adapter", "clea_local")),
+                    "status": str(_extract_attr(run, "status", "")),
+                    "goal_verified": _extract_attr(run, "goal_verified", None),
+                    "steps_taken": int(_extract_attr(run, "steps_taken", 0) or 0),
+                    "max_steps": int(_extract_attr(run, "max_steps", 0) or 0),
+                    "pending_approvals": list(_extract_attr(snap, "pending_approvals", []) or []),
+                    "token_budget": _extract_token_budget_dict(snap, run),
+                    "final_text": _sanitize_audit_string(str(_extract_attr(run, "summary", ""))),
+                    "error": _sanitize_audit_string(str(raw_err)) if raw_err is not None else None,
+                }
+            )
+        settled_statuses = {"succeeded", "failed", "cancelled", "paused", "awaiting_plan"}
+        completed = sum(1 for item in outcomes if item["status"] in settled_statuses)
+        return {
+            "ok": True,
+            "mode": clean_mode,
+            "timed_out": False,
+            "completed_count": completed,
+            "total_count": len(outcomes),
+            "results": outcomes,
+        }
+
+    async def _spawn_batch_handler(
+        agents: list[dict[str, Any]],
+        wait: bool = True,
+        timeout_s: float = _DEFAULT_WAIT_TIMEOUT_S,
+    ) -> dict[str, Any]:
+        if not isinstance(agents, list) or not agents:
+            return {
+                "ok": False,
+                "waited": False,
+                "timed_out": False,
+                "spawned_count": 0,
+                "failed_spawn_count": 0,
+                "agents": [],
+                "error": "agents must be a non-empty list of agent spawn specs.",
+            }
+        if len(agents) > _MAX_BATCH_AGENTS:
+            return {
+                "ok": False,
+                "waited": False,
+                "timed_out": False,
+                "spawned_count": 0,
+                "failed_spawn_count": 0,
+                "agents": [],
+                "error": f"Too many agents in one batch ({len(agents)} > {_MAX_BATCH_AGENTS}).",
+            }
+
+        async def _spawn_one(spec: Any) -> dict[str, Any]:
+            if not isinstance(spec, dict):
+                return {
+                    "ok": False,
+                    "run_id": "",
+                    "title": "",
+                    "status": "error",
+                    "error": "Each batch agent spec must be an object.",
+                }
+            spec_effort = spec.get("effort")
+            if not (isinstance(spec_effort, str) and spec_effort.strip()):
+                # Default parallel fan-out subagents to effort="low" for fast local execution.
+                spec_effort = "low"
+            return await _spawn_agent_handler(
+                goal=str(spec.get("goal") or ""),
+                title=spec.get("title"),
+                adapter=spec.get("adapter"),
+                workspace_path=spec.get("workspace_path"),
+                ssh_host=spec.get("ssh_host"),
+                remote_path=spec.get("remote_path"),
+                permission_mode=spec.get("permission_mode"),
+                model_route=str(spec.get("model_route") or "auto"),
+                interaction_mode=str(spec.get("interaction_mode") or "execute"),
+                effort=spec_effort,
+                model=spec.get("model"),
+                json_schema=spec.get("json_schema"),
+                goal_mode=spec.get("goal_mode"),
+                attachments=spec.get("attachments"),
+            )
+
+        spawn_results = list(await asyncio.gather(*(_spawn_one(spec) for spec in agents)))
+        spawned_ids = [str(r["run_id"]) for r in spawn_results if r.get("ok") and r.get("run_id")]
+        failed_spawn_count = len(spawn_results) - len(spawned_ids)
+
+        timed_out = False
+        waited_map: dict[str, dict[str, Any]] = {}
+        if wait and spawned_ids:
+            wait_res = await _wait_agents_handler(
+                spawned_ids,
+                mode="all",
+                timeout_s=timeout_s,
+            )
+            timed_out = bool(wait_res.get("timed_out", False))
+            for item in wait_res.get("results") or []:
+                if isinstance(item, dict) and item.get("run_id"):
+                    waited_map[str(item["run_id"])] = item
+
+        merged_agents: list[dict[str, Any]] = []
+        for sres in spawn_results:
+            rid = str(sres.get("run_id") or "")
+            if rid and rid in waited_map:
+                merged = dict(sres)
+                merged.update(waited_map[rid])
+                merged["ok"] = True
+                merged_agents.append(merged)
+            else:
+                merged_agents.append(sres)
+
+        return {
+            "ok": len(spawned_ids) > 0,
+            "waited": bool(wait and spawned_ids),
+            "timed_out": timed_out,
+            "spawned_count": len(spawned_ids),
+            "failed_spawn_count": failed_spawn_count,
+            "agents": merged_agents,
         }
 
     async def _message_agent_handler(
@@ -625,12 +946,20 @@ def register_harness_commander_tools(
                 )
 
         raw_error = _extract_attr(run, "error", None)
+        pending_approvals = list(_extract_attr(snap, "pending_approvals", []) or [])
+        token_budget = _extract_token_budget_dict(snap, run)
         return {
             "ok": True,
             "run_id": str(_extract_attr(run, "run_id", rid)),
             "title": _sanitize_audit_string(str(_extract_attr(run, "title", ""))),
             "adapter": str(_extract_attr(run, "adapter", "clea_local")),
+            "active_model": _extract_attr(run, "active_model", None),
             "status": str(_extract_attr(run, "status", "")),
+            "goal_verified": _extract_attr(run, "goal_verified", None),
+            "steps_taken": int(_extract_attr(run, "steps_taken", 0) or 0),
+            "max_steps": int(_extract_attr(run, "max_steps", 0) or 0),
+            "pending_approvals": pending_approvals,
+            "token_budget": token_budget,
             "workspace_path": _extract_attr(run, "workspace_path", None),
             "summary": _sanitize_audit_string(str(_extract_attr(run, "summary", ""))),
             "error": _sanitize_audit_string(str(raw_error)) if raw_error is not None else None,
@@ -675,81 +1004,106 @@ def register_harness_commander_tools(
             "message": _sanitize_audit_string(str(result_dict.get("message") or "")),
         }
 
+    spawn_spec_properties: dict[str, Any] = {
+        "goal": {
+            "type": "string",
+            "description": "The task or prompt for the spawned agent to execute.",
+        },
+        "title": {
+            "type": "string",
+            "description": "Optional short human-readable title for the agent card.",
+        },
+        "adapter": {
+            "type": "string",
+            "enum": list(_VALID_ADAPTERS),
+            "description": (
+                "CLI backend adapter: defaults to 'antigravity' when local agy is healthy, "
+                "else 'clea_local'. Explicit options: 'antigravity', 'clea_local', "
+                "'antigravity_ssh', 'claude_code', 'codex', 'gemini_cli', 'opencode'."
+            ),
+        },
+        "workspace_path": {
+            "type": "string",
+            "description": (
+                "Optional local repository/folder path or ssh://<host>/<path> URI for the agent."
+            ),
+        },
+        "ssh_host": {
+            "type": "string",
+            "description": (
+                "Optional SSH host alias from ~/.ssh/config for remote 'antigravity_ssh' runs."
+            ),
+        },
+        "remote_path": {
+            "type": "string",
+            "description": "Optional remote POSIX workspace path for 'antigravity_ssh' runs.",
+        },
+        "effort": {
+            "type": "string",
+            "enum": list(_VALID_EFFORTS),
+            "description": (
+                "Reasoning effort for Antigravity CLI (--effort low|medium|high). "
+                "Defaults to 'low' for batch/lightweight subagents."
+            ),
+        },
+        "model": {
+            "type": "string",
+            "description": "Optional model override forwarded to the CLI adapter (--model).",
+        },
+        "json_schema": {
+            "type": ["object", "string"],
+            "description": (
+                "Optional JSON Schema object or path for structured output (--json-schema)."
+            ),
+        },
+        "goal_mode": {
+            "type": "string",
+            "enum": list(_VALID_GOAL_MODES),
+            "default": "auto",
+            "description": (
+                "Execution verification scope: 'auto', 'text_only', 'workspace_mutation', "
+                "or 'desktop_action'."
+            ),
+        },
+        "permission_mode": {
+            "type": "string",
+            "enum": list(_VALID_PERMISSION_MODES),
+            "description": (
+                "Permission mode (defaults to 'auto_workspace_edits' when workspace_path "
+                "is provided, or 'supervised' read-only/text-only when null)."
+            ),
+        },
+        "model_route": {
+            "type": "string",
+            "enum": list(_VALID_MODEL_ROUTES),
+            "default": "auto",
+            "description": "Model routing preference ('auto', 'local_only', 'cloud').",
+        },
+        "interaction_mode": {
+            "type": "string",
+            "enum": list(_VALID_INTERACTION_MODES),
+            "default": "execute",
+            "description": "Interaction mode ('execute' or 'plan').",
+        },
+        "attachments": {
+            "type": "array",
+            "items": _ATTACHMENT_ITEM_SCHEMA,
+            "description": "Optional file attachments to pass to the spawned agent.",
+        },
+    }
+
     tools_spec: list[tuple[str, str, dict[str, Any], RiskLevel, bool, ToolPolicyMetadata, Any]] = [
         (
             "harness_spawn_agent",
             (
                 "Spawn a headless Harness CLI or local Clea agent tile for a coding or "
-                "workspace goal, optionally targeting a workspace directory (or SSH URI / "
-                "ssh_host + remote_path), CLI adapter ('clea_local', 'antigravity', "
-                "'antigravity_ssh', 'claude_code', 'codex', 'gemini_cli', 'opencode'), and "
-                "file attachments."
+                "workspace goal (defaults to local 'antigravity' when healthy, else 'clea_local'), "
+                "with optional workspace_path, effort, model, json_schema, goal_mode, and "
+                "attachments."
             ),
             {
                 "type": "object",
-                "properties": {
-                    "goal": {
-                        "type": "string",
-                        "description": "The task or prompt for the spawned agent to execute.",
-                    },
-                    "title": {
-                        "type": "string",
-                        "description": "Optional short human-readable title for the agent card.",
-                    },
-                    "adapter": {
-                        "type": "string",
-                        "enum": list(_VALID_ADAPTERS),
-                        "default": "clea_local",
-                        "description": (
-                            "CLI backend adapter: 'clea_local', 'antigravity', "
-                            "'antigravity_ssh', 'claude_code', 'codex', 'gemini_cli', "
-                            "or 'opencode' (aliases: 'agy', 'agy_ssh', 'claude', 'gemini')."
-                        ),
-                    },
-                    "workspace_path": {
-                        "type": "string",
-                        "description": (
-                            "Optional local repository/folder path or ssh://<host>/<path> URI "
-                            "for the agent."
-                        ),
-                    },
-                    "ssh_host": {
-                        "type": "string",
-                        "description": (
-                            "Optional SSH host alias from ~/.ssh/config for remote "
-                            "'antigravity_ssh' runs."
-                        ),
-                    },
-                    "remote_path": {
-                        "type": "string",
-                        "description": (
-                            "Optional remote POSIX workspace path for 'antigravity_ssh' runs."
-                        ),
-                    },
-                    "permission_mode": {
-                        "type": "string",
-                        "enum": list(_VALID_PERMISSION_MODES),
-                        "default": "supervised",
-                        "description": "Permission mode for the spawned agent.",
-                    },
-                    "model_route": {
-                        "type": "string",
-                        "enum": list(_VALID_MODEL_ROUTES),
-                        "default": "auto",
-                        "description": "Model routing preference ('auto', 'local_only', 'cloud').",
-                    },
-                    "interaction_mode": {
-                        "type": "string",
-                        "enum": list(_VALID_INTERACTION_MODES),
-                        "default": "execute",
-                        "description": "Interaction mode ('execute' or 'plan').",
-                    },
-                    "attachments": {
-                        "type": "array",
-                        "items": _ATTACHMENT_ITEM_SCHEMA,
-                        "description": "Optional file attachments to pass to the spawned agent.",
-                    },
-                },
+                "properties": spawn_spec_properties,
                 "required": ["goal"],
                 "additionalProperties": False,
             },
@@ -764,6 +1118,105 @@ def register_harness_commander_tools(
                 compact_description="Spawn a headless Harness CLI or local agent for a goal.",
             ),
             _spawn_agent_handler,
+        ),
+        (
+            "harness_spawn_batch",
+            (
+                "Spawn multiple Harness subagents concurrently in a single tool call via "
+                "asyncio.gather() (defaulting effort='low' for fast parallel fan-outs) and "
+                "optionally await all outcomes via the event-driven completion barrier."
+            ),
+            {
+                "type": "object",
+                "properties": {
+                    "agents": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": _MAX_BATCH_AGENTS,
+                        "items": {
+                            "type": "object",
+                            "properties": spawn_spec_properties,
+                            "required": ["goal"],
+                            "additionalProperties": False,
+                        },
+                        "description": "List of agent specifications to spawn in parallel.",
+                    },
+                    "wait": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": (
+                            "When true (default), wait for all spawned agents via the "
+                            "event-driven barrier and return their outcomes together."
+                        ),
+                    },
+                    "timeout_s": {
+                        "type": "number",
+                        "default": _DEFAULT_WAIT_TIMEOUT_S,
+                        "minimum": 0.05,
+                        "maximum": _MAX_WAIT_TIMEOUT_S,
+                        "description": "Maximum seconds to wait when wait=true.",
+                    },
+                },
+                "required": ["agents"],
+                "additionalProperties": False,
+            },
+            RiskLevel.REVERSIBLE,
+            True,
+            ToolPolicyMetadata(
+                category="os",
+                capability_group="core",
+                effect="os_mutate",
+                parallel_safe=False,
+                expected_verification_scope="dispatch_only",
+                compact_description="Spawn N Harness agents concurrently and optionally wait.",
+            ),
+            _spawn_batch_handler,
+        ),
+        (
+            "harness_wait_agents",
+            (
+                "Wait for one or more Harness agents to reach a settled state using "
+                "event-driven asyncio.Event barriers (zero polling, zero shell sleep). "
+                "Returns status, goal_verified, steps, pending_approvals, token_budget, "
+                "and bounded final_text."
+            ),
+            {
+                "type": "object",
+                "properties": {
+                    "run_ids": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {"type": "string"},
+                        "description": "List of Harness agent run_ids to await.",
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["all", "any"],
+                        "default": "all",
+                        "description": "Wait for 'all' agents or return when 'any' settles.",
+                    },
+                    "timeout_s": {
+                        "type": "number",
+                        "default": _DEFAULT_WAIT_TIMEOUT_S,
+                        "minimum": 0.05,
+                        "maximum": _MAX_WAIT_TIMEOUT_S,
+                        "description": "Maximum seconds to wait before returning current state.",
+                    },
+                },
+                "required": ["run_ids"],
+                "additionalProperties": False,
+            },
+            RiskLevel.READ_ONLY,
+            False,
+            ToolPolicyMetadata(
+                category="os",
+                capability_group="core",
+                effect="read_only",
+                parallel_safe=True,
+                expected_verification_scope="dispatch_only",
+                compact_description="Wait for Harness agents via event barrier (no polling).",
+            ),
+            _wait_agents_handler,
         ),
         (
             "harness_message_agent",
