@@ -17,6 +17,7 @@ except ImportError:  # pragma: no cover - Clea's venv bundles httpx2 via google-
     import httpx2 as httpx  # type: ignore[no-redef]
 
 from clea.providers.base import LLMProvider, Message, StreamChunk, TokenUsage, ToolCall
+from clea.providers.ollama_health import OllamaHealthCache, get_ollama_health_cache
 from clea.tools.registry import ToolDefinition
 
 logger = logging.getLogger(__name__)
@@ -640,6 +641,7 @@ class OpenAICompatProvider(LLMProvider):
         compact_tool_schemas: bool | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
         client: httpx.AsyncClient | None = None,
+        health_cache: OllamaHealthCache | None = None,
     ) -> None:
         self.base_url = (base_url or DEFAULT_OPENAI_COMPAT_BASE_URL).strip().rstrip("/")
         self.endpoint_url = _normalize_completions_url(self.base_url)
@@ -659,6 +661,7 @@ class OpenAICompatProvider(LLMProvider):
         )
         self._transport = transport
         self._injected_client = client
+        self._health_cache = health_cache
         self._tools_cache_key: tuple[bool, tuple[tuple[str, str, int], ...]] | None = None
         self._tools_cache_refs: tuple[ToolDefinition, ...] | None = None
         self._tools_cache_value: list[dict[str, Any]] | None = None
@@ -679,6 +682,23 @@ class OpenAICompatProvider(LLMProvider):
     @property
     def model_name(self) -> str:
         return self.model
+
+    def _effective_health_cache(self) -> OllamaHealthCache | None:
+        """Return the active Ollama health cache for localhost endpoints."""
+        if not is_localhost_url(self.base_url):
+            return None
+        if self._health_cache is not None:
+            return self._health_cache
+        if self._transport is None and self._injected_client is None:
+            return get_ollama_health_cache()
+        return None
+
+    def is_endpoint_offline(self) -> bool:
+        """Return True in <1ms if this localhost endpoint is in COOLDOWN_OFFLINE."""
+        cache = self._effective_health_cache()
+        if cache is None:
+            return False
+        return cache.is_offline(self.base_url)
 
     def _build_timeout(self) -> httpx.Timeout:
         return httpx.Timeout(
@@ -732,6 +752,14 @@ class OpenAICompatProvider(LLMProvider):
         response_format: dict[str, Any] | None = None,
     ) -> AsyncIterator[StreamChunk]:
         """Execute one OpenAI-compatible Chat Completions turn and yield Clea StreamChunks."""
+        cache = self._effective_health_cache()
+        if cache is not None and cache.is_offline(self.base_url):
+            rem = cache.remaining_cooldown_seconds(self.base_url)
+            raise OpenAICompatError(
+                f"Local planner endpoint unreachable ({self.base_url}); "
+                f"Ollama health cache in COOLDOWN_OFFLINE ({rem:.0f}s remaining)."
+            )
+
         payload = self._build_payload(
             messages=messages,
             tools=tools,
@@ -759,6 +787,8 @@ class OpenAICompatProvider(LLMProvider):
                         headers=headers,
                     )
         except (httpx.ConnectError, httpx.ConnectTimeout, ConnectionRefusedError) as exc:
+            if cache is not None:
+                cache.mark_offline(self.base_url, error=str(exc))
             if is_localhost_url(self.base_url):
                 raise OpenAICompatError(
                     f"Local planner endpoint unreachable ({self.base_url}); "
@@ -768,6 +798,8 @@ class OpenAICompatProvider(LLMProvider):
                 f"OpenAI-compatible endpoint unreachable ({self.base_url}): {exc}"
             ) from exc
         except httpx.TimeoutException as exc:
+            if cache is not None:
+                cache.mark_offline(self.base_url, error=str(exc))
             raise TimeoutError(
                 f"OpenAI-compatible request to {self.base_url} timed out after "
                 f"{self.timeout_s:.1f}s (model={self.model})."
@@ -790,6 +822,9 @@ class OpenAICompatProvider(LLMProvider):
                 f"HTTP {response.status_code} from {self.base_url} (model={self.model}): {detail}",
                 status_code=response.status_code,
             )
+
+        if cache is not None:
+            cache.mark_healthy(self.base_url)
 
         try:
             data = response.json()

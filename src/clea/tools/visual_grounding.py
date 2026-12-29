@@ -30,6 +30,7 @@ from google.genai import types
 from PIL import Image, ImageDraw, ImageFont
 from pydantic import BaseModel, field_validator
 
+from clea.core.router import is_local_only_route
 from clea.providers.gemini import DEFAULT_GEMINI_MODEL
 from clea.tools.vision import (
     MAX_VISION_DIMENSION,
@@ -1379,6 +1380,21 @@ def locate_visual_target(
         target_description, app_name, action, min_confidence, timeout_s
     )
 
+    backend = grounder_backend or get_default_vision_grounder_backend()
+    if is_local_only_route() and isinstance(backend, GeminiVisionGrounderBackend):
+        return {
+            "ok": False,
+            "found": False,
+            "status": "blocked_local_only",
+            "error": "local_only_cloud_blocked",
+            "reason": (
+                "Cloud visual grounding (locate_visual_target) is blocked when "
+                "model_route='local_only'."
+            ),
+            "action": norm_action,
+            "goal_verified": False,
+        }
+
     ctx, early_err = _prepare_visual_grounding_capture(
         cleaned_app=cleaned_app,
         norm_action=norm_action,
@@ -1400,7 +1416,6 @@ def locate_visual_target(
         }
 
     resolved_model = resolve_vision_ground_model(model)
-    backend = grounder_backend or get_default_vision_grounder_backend()
 
     def _invoke_backend() -> dict[str, Any] | VisualGroundResult:
         locate_kwargs: dict[str, Any] = {
@@ -1498,6 +1513,24 @@ async def locate_visual_target_async(
         target_description, app_name, action, min_confidence, timeout_s
     )
 
+    backend = grounder_backend or get_default_vision_grounder_backend()
+    if is_local_only_route() and isinstance(backend, GeminiVisionGrounderBackend):
+        return (
+            {
+                "ok": False,
+                "found": False,
+                "status": "blocked_local_only",
+                "error": "local_only_cloud_blocked",
+                "reason": (
+                    "Cloud visual grounding (locate_visual_target) is blocked when "
+                    "model_route='local_only'."
+                ),
+                "action": norm_action,
+                "goal_verified": False,
+            },
+            None,
+        )
+
     # Phase 1: fast local DWM screenshot capture (lock-free)
     ctx, early_err = await asyncio.to_thread(
         _prepare_visual_grounding_capture,
@@ -1526,7 +1559,6 @@ async def locate_visual_target_async(
 
     # Phase 2: lock-free cloud Gemini inference with strict hard timeout & cancellation
     resolved_model = resolve_vision_ground_model(model)
-    backend = grounder_backend or get_default_vision_grounder_backend()
 
     async def _run_inference() -> dict[str, Any] | VisualGroundResult:
         _check_cancelled(cancel_event)

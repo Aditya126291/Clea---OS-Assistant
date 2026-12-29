@@ -135,6 +135,7 @@ class ChatSendParams(_Model):
     text: str = ""
     image: ChatImageAttachment | None = None
     source: ChatSource = "chat"
+    active_workspace_path: str | None = None
 
 
 class ChatFocusParams(_Model):
@@ -1591,6 +1592,7 @@ class ToolInfo(_Model):
 class PermissionTierInfo(_Model):
     tier: RiskTier
     policy: Literal["auto_allow", "ask", "ask_confirm"]
+    description: str = ""
 
 
 class SettingsGetResult(_Model):
@@ -1603,6 +1605,7 @@ class SettingsGetResult(_Model):
     approval_timeout_seconds: float
     tools: list[ToolInfo]
     permission_tiers: list[PermissionTierInfo]
+    permission_mode: HarnessPermissionMode | None = None
 
 
 class VoiceStartCallResult(_Model):

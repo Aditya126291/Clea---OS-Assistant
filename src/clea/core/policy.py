@@ -236,6 +236,7 @@ def derive_default_policy(tool_name: str, risk_level: RiskLevel) -> ToolPolicyMe
         capability_group="mcp" if category == "mcp" else "core",
         effect=effect,
         parallel_safe=(effect == "read_only" and category == "mcp"),
+        dynamic_effect_fn=(norm if norm in _DYNAMIC_EFFECT_RESOLVERS else None),
     )
 
 
