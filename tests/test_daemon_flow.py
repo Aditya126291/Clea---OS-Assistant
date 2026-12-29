@@ -183,9 +183,9 @@ async def test_daemon_streams_reply_runs_tool_and_writes_daily_log(tmp_path: Pat
                 "usage",
                 "tool_call_started",
                 "tool_call_finished",
+                "assistant_token",
+                "assistant_token",
                 "usage",
-                "assistant_token",
-                "assistant_token",
                 "task_status",
             ]
             assert isinstance(events[0], TaskStatusEvent)
@@ -195,6 +195,7 @@ async def test_daemon_streams_reply_runs_tool_and_writes_daily_log(tmp_path: Pat
             assert events[2].data.risk_level == "read_only"
             assert isinstance(events[3], ToolCallFinishedEvent)
             assert events[3].data.is_error is False
+            assert isinstance(events[4], AssistantTokenEvent)
             assert isinstance(events[5], AssistantTokenEvent)
             assert isinstance(events[7], TaskStatusEvent)
             assert events[7].data.status == "succeeded"
