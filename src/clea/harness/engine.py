@@ -79,7 +79,12 @@ from clea.core.protocol import (
     VerificationScope,
     new_id,
 )
-from clea.core.router import ModelRouter
+from clea.core.router import (
+    CloudBudgetTracker,
+    ModelRouter,
+    estimate_wire_request_tokens,
+    scoped_model_route,
+)
 from clea.core.task_planner import TaskPlanner
 from clea.harness.checkpoints import CheckpointService
 from clea.harness.cli_runner import (
@@ -205,6 +210,8 @@ _LOCAL_UNREACHABLE_MARKERS: tuple[str, ...] = (
     "connecterror",
     "ensure ollama is running",
     "actively refused",
+    "cooldown_offline",
+    "ollama_offline",
 )
 
 
@@ -231,15 +238,22 @@ def _is_local_provider_unreachable(
 
 
 class _MeteredProvider(LLMProvider):
-    """Wraps an ``LLMProvider`` to report per-hop token usage back to ``HarnessEngine``."""
+    """Wraps an ``LLMProvider`` to enforce shared cloud budget caps and report per-hop usage."""
 
     def __init__(
         self,
         inner: LLMProvider,
         on_usage: Callable[[TokenUsage], Awaitable[None] | None],
+        *,
+        budget_tracker: CloudBudgetTracker | None = None,
+        run_id: str = "",
+        is_cloud: bool = False,
     ) -> None:
         self._inner = inner
         self._on_usage = on_usage
+        self._budget_tracker = budget_tracker
+        self._run_id = run_id
+        self._is_cloud = is_cloud
         self.provider_name = getattr(inner, "provider_name", "unknown")
         self.compact_tool_schemas = getattr(inner, "compact_tool_schemas", False)
 
@@ -254,6 +268,26 @@ class _MeteredProvider(LLMProvider):
         tools: list[ToolDefinition],
         system_prompt: str,
     ) -> AsyncIterator[StreamChunk]:
+        if self._is_cloud and self._budget_tracker is not None and self._run_id:
+            est_in = estimate_wire_request_tokens(
+                system_prompt=system_prompt,
+                messages=messages,
+                tools=tools,
+                provider=self._inner,
+            )
+            allowed, soft_warn, block_reason = self._budget_tracker.check(
+                self._run_id,
+                estimated_input_tokens=est_in,
+            )
+            if soft_warn and allowed:
+                logger.warning(
+                    "harness_cloud_budget_warning run_id=%s est_input_tokens=%d",
+                    self._run_id,
+                    est_in,
+                )
+            if not allowed:
+                raise RuntimeError(block_reason or "Cloud token budget exceeded.")
+
         async for chunk in self._inner.stream_turn(
             messages=messages,
             tools=tools,
@@ -754,21 +788,33 @@ class HarnessEngine:
         else:
             router = self.model_router
 
+        local_offline = False
+        if self._local_provider is not None:
+            offline_fn = getattr(self._local_provider, "is_endpoint_offline", None)
+            if callable(offline_fn):
+                with contextlib.suppress(Exception):
+                    local_offline = bool(offline_fn())
+
         decision = router.decide(
             run_id=run_id,
             force_cloud=force_cloud,
-            local_available=self._local_provider is not None,
+            local_available=(self._local_provider is not None and not local_offline),
+            local_unavailable=local_offline,
         )
         if decision.route == "cloud" and decision.cloud_budget_allowed:
             if self._cloud_provider is not None:
                 return (self._cloud_provider, "cloud")
-            if self._local_provider is not None:
+            if self._local_provider is not None and not local_offline:
                 return (self._local_provider, "local")
             return (None, "cloud")
-        if self._local_provider is not None:
+        if model_route == "local_only" and local_offline:
+            return (None, "local")
+        if self._local_provider is not None and not local_offline:
             return (self._local_provider, "local")
         if model_route != "local_only" and self._cloud_provider is not None:
             return (self._cloud_provider, "cloud")
+        if self._local_provider is not None:
+            return (self._local_provider, "local")
         return (None, "local")
 
     async def _maybe_fallback_to_cloud(self, active: _ActiveRun, reason: str) -> bool:
@@ -1108,10 +1154,19 @@ class HarnessEngine:
                 f"No LLM provider is available for route '{provider_route}'."
             )
 
-        async def _on_usage(usage: TokenUsage) -> None:
-            await self._record_usage(run_id, provider_route, usage)
+        is_cloud = provider_route == "cloud" or getattr(provider, "provider_name", "") == "gemini"
+        effective_route = "cloud" if is_cloud else provider_route
 
-        return _MeteredProvider(provider, _on_usage)
+        async def _on_usage(usage: TokenUsage) -> None:
+            await self._record_usage(run_id, effective_route, usage)
+
+        return _MeteredProvider(
+            provider,
+            _on_usage,
+            budget_tracker=self.model_router.budget,
+            run_id=run_id,
+            is_cloud=is_cloud,
+        )
 
     def _make_planner_for_run(
         self,
@@ -1383,7 +1438,7 @@ class HarnessEngine:
         *,
         goal: str,
         task_id: str | None = None,
-        max_steps: int = 12,
+        max_steps: int = 35,
         title: str | None = None,
         permission_mode: RuntimePermissionMode = RuntimePermissionMode.AUTO_SAFE,
         model_route: HarnessModelRoute = "auto",
@@ -1491,12 +1546,17 @@ class HarnessEngine:
 
         started = time.perf_counter()
         cancel_finalized = False
+
+        async def _run_scoped_planner() -> TaskRunResult:
+            with scoped_model_route(active.model_route):
+                return await active.planner.run_task(
+                    active.goal,
+                    task_id=rid,
+                    max_steps=active.max_steps,
+                )
+
         inner_task = asyncio.create_task(
-            active.planner.run_task(
-                active.goal,
-                task_id=rid,
-                max_steps=active.max_steps,
-            ),
+            _run_scoped_planner(),
             name=f"harness-voice-run-{rid[:8]}",
         )
         active.task = inner_task
@@ -1530,11 +1590,7 @@ class HarnessEngine:
                 )
             ):
                 inner_task = asyncio.create_task(
-                    active.planner.run_task(
-                        active.goal,
-                        task_id=rid,
-                        max_steps=active.max_steps,
-                    ),
+                    _run_scoped_planner(),
                     name=f"harness-voice-run-cloud-{rid[:8]}",
                 )
                 active.task = inner_task
@@ -1637,6 +1693,7 @@ class HarnessEngine:
         cmd_item_announced = False
         streamed_text_parts: list[str] = []
         tool_item_ids: dict[str, str] = {}
+        current_turn_finalized = False
 
         await self._persist_and_emit_item(
             rid,
@@ -1648,6 +1705,54 @@ class HarnessEngine:
                 text="",
             ),
         )
+
+        async def _on_turn_start(turn_num: int) -> None:
+            nonlocal resp_item_id, current_turn_finalized
+            if turn_num <= 1:
+                return
+            await self.delta_coalescer.flush_run(rid)
+            resp_item_id = f"resp-{new_id()[:8]}"
+            streamed_text_parts.clear()
+            current_turn_finalized = False
+            active.checkpoint_captured_this_turn = False
+            await self._persist_and_emit_item(
+                rid,
+                HarnessTimelineItem(
+                    item_id=resp_item_id,
+                    kind="summary",
+                    status="streaming",
+                    title=adapter_label,
+                    text="",
+                ),
+            )
+
+        async def _on_turn_complete(turn_num: int, turn_status: str) -> None:
+            nonlocal current_turn_finalized
+            del turn_num
+            await self.delta_coalescer.flush_run(rid)
+            turn_ok = str(turn_status or "").strip().upper() not in {
+                "ERROR",
+                "FAILED",
+                "CANCELLED",
+                "CANCELED",
+            }
+            resolved_text = "".join(streamed_text_parts).strip() or (
+                "Turn completed." if turn_ok else "Turn failed."
+            )
+            await self._persist_and_emit_item(
+                rid,
+                HarnessTimelineItem(
+                    item_id=resp_item_id,
+                    kind="summary",
+                    status="completed" if turn_ok else "failed",
+                    title=adapter_label,
+                    text=resolved_text,
+                    goal_verified=True if turn_ok else False,
+                ),
+            )
+            current_turn_finalized = True
+            if turn_ok:
+                await self._capture_workspace_checkpoint(active)
 
         async def _on_session_id(sid: str) -> None:
             active.cli_session_id = sid
@@ -1747,6 +1852,8 @@ class HarnessEngine:
                 on_tool_event=_on_tool_event,
                 on_command_output=_on_command_output,
                 on_usage=_on_usage,
+                on_turn_start=_on_turn_start,
+                on_turn_complete=_on_turn_complete,
             ),
             "cancel_event": active.cancel_event,
             "spawn_process": self._cli_spawn_process,
@@ -1800,19 +1907,47 @@ class HarnessEngine:
             or cli_result.error
             or "Turn completed."
         )
-        await self._persist_and_emit_item(
-            rid,
-            HarnessTimelineItem(
-                item_id=resp_item_id,
-                kind="summary",
-                status="completed" if cli_result.ok else "failed",
-                title=adapter_label,
-                text=final_text,
-                goal_verified=True if cli_result.ok else False,
-                duration_ms=duration_ms,
-            ),
-        )
-        return (cli_result.ok, False, final_text, cli_result.error)
+        if not current_turn_finalized:
+            await self._persist_and_emit_item(
+                rid,
+                HarnessTimelineItem(
+                    item_id=resp_item_id,
+                    kind="summary",
+                    status="completed" if cli_result.ok else "failed",
+                    title=adapter_label,
+                    text=final_text,
+                    goal_verified=True if cli_result.ok else False,
+                    duration_ms=duration_ms,
+                ),
+            )
+
+        effective_error = cli_result.error
+        if not cli_result.ok:
+            drained_queued = len(active.queued_cli_turns)
+            if drained_queued > 0:
+                active.queued_cli_turns.clear()
+            total_aborted = int(getattr(cli_result, "aborted_followups", 0) or 0) + drained_queued
+            if total_aborted > 0:
+                followup_msg = (
+                    f"Turn failed ({effective_error or final_text}); "
+                    f"{total_aborted} queued follow-up turn(s) were not executed."
+                )
+                await self._persist_and_emit_item(
+                    rid,
+                    HarnessTimelineItem(
+                        item_id=f"followup-err-{new_id()[:8]}",
+                        kind="summary",
+                        status="failed",
+                        title="Queued follow-up aborted",
+                        text=followup_msg,
+                        goal_verified=False,
+                    ),
+                )
+                if not effective_error or "follow-up" not in effective_error.lower():
+                    effective_error = followup_msg
+                final_text = followup_msg
+
+        return (cli_result.ok, False, final_text, effective_error)
 
     async def _execute_cli_run(
         self,
@@ -1899,35 +2034,36 @@ class HarnessEngine:
             active.turn_step_budget if active.turn_step_budget is not None else active.max_steps
         )
         try:
-            try:
-                result = await active.planner.run_task(
-                    effective_goal,
-                    task_id=rid,
-                    max_steps=run_step_budget,
-                )
-            except Exception as first_exc:
-                if _is_local_provider_unreachable(
-                    exc=first_exc
-                ) and await self._maybe_fallback_to_cloud(active, str(first_exc)):
+            with scoped_model_route(active.model_route):
+                try:
                     result = await active.planner.run_task(
                         effective_goal,
                         task_id=rid,
                         max_steps=run_step_budget,
                     )
-                else:
-                    raise
+                except Exception as first_exc:
+                    if _is_local_provider_unreachable(
+                        exc=first_exc
+                    ) and await self._maybe_fallback_to_cloud(active, str(first_exc)):
+                        result = await active.planner.run_task(
+                            effective_goal,
+                            task_id=rid,
+                            max_steps=run_step_budget,
+                        )
+                    else:
+                        raise
 
-            if _is_local_provider_unreachable(
-                result=result
-            ) and await self._maybe_fallback_to_cloud(
-                active,
-                result.error or result.summary or "Local planner endpoint unreachable",
-            ):
-                result = await active.planner.run_task(
-                    effective_goal,
-                    task_id=rid,
-                    max_steps=run_step_budget,
-                )
+                if _is_local_provider_unreachable(
+                    result=result
+                ) and await self._maybe_fallback_to_cloud(
+                    active,
+                    result.error or result.summary or "Local planner endpoint unreachable",
+                ):
+                    result = await active.planner.run_task(
+                        effective_goal,
+                        task_id=rid,
+                        max_steps=run_step_budget,
+                    )
             await self.delta_coalescer.flush_run(rid)
 
             if active.cancel_requested or result.status == "cancelled":
@@ -2534,13 +2670,13 @@ class HarnessEngine:
                     interaction_mode=imode,
                     permission_mode=eff_pmode,
                     workspace_root=ws_root,
-                    max_steps=int(run_raw.get("max_steps") or 12),
+                    max_steps=int(run_raw.get("max_steps") or load_harness_max_steps()),
                     hook_pipeline=dummy_pipe,
                 )
                 active = _ActiveRun(
                     run_id=run_id,
                     goal=str(run_raw.get("goal") or ""),
-                    max_steps=int(run_raw.get("max_steps") or 12),
+                    max_steps=int(run_raw.get("max_steps") or load_harness_max_steps()),
                     interaction_mode=imode,
                     permission_mode=eff_pmode,
                     model_route=eff_route,

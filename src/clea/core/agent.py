@@ -4,13 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
+import inspect
 import json
 import logging
+import os
 import re
 import time
 import urllib.parse
+from collections import deque
 from collections.abc import Awaitable, Callable, Coroutine
+from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from clea.config import load_commander_max_steps, load_routing_config
 from clea.core.circuit_breaker import (
@@ -18,6 +24,7 @@ from clea.core.circuit_breaker import (
 )
 from clea.core.hooks import (
     ArgValidationHook,
+    AttemptNode,
     ContextBudgetHook,
     EscalationHintHook,
     GroundingEnforcementHook,
@@ -27,10 +34,17 @@ from clea.core.hooks import (
     InterruptStopHook,
     RuntimePolicyApprovalHook,
     SnapshotSupersedeHook,
+    TurnOutcomeLedger,
     VerificationHonestyHook,
+    looks_like_unverified_success_claim,
 )
 from clea.core.policy import RuntimePermissionMode, RuntimePolicyEngine
-from clea.core.router import ModelRouter, is_desktop_operator_goal
+from clea.core.router import (
+    ModelRouter,
+    estimate_wire_tools_tokens,
+    is_desktop_operator_goal,
+    scoped_model_route,
+)
 from clea.core.sessions import Session
 from clea.memory.facts import FactBankReconciler
 from clea.memory.store import MemoryStore
@@ -49,7 +63,7 @@ from clea.tools.action_harness import (
 )
 from clea.tools.cdp_bridge import CDPBridge
 from clea.tools.guards import FocusPreconditionBackend, MediaVerificationBackend
-from clea.tools.registry import ConfirmationCallback, ToolDefinition, ToolRegistry
+from clea.tools.registry import ConfirmationCallback, RiskLevel, ToolDefinition, ToolRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +87,12 @@ def _estimate_history_tokens(messages: list[Message]) -> int:
 TextDeltaHandler = Callable[[str], Awaitable[None]]
 ToolStartHandler = Callable[[ToolCall], Awaitable[None]]
 ToolEndHandler = Callable[[ToolCall, str, bool], Awaitable[None]]
+UsageHandler = Callable[[TokenUsage], Awaitable[None] | None]
+
+DEFAULT_TURN_WATCHDOG_TIMEOUT_S = 300.0
+_ROLLING_FAILURE_WINDOW_SIZE = 6
+_ROLLING_FAILURE_ABORT_THRESHOLD = 5
+_EMERGENCY_OFFLOAD_BYTES = 2048
 
 _BASE_SYSTEM_PROMPT = (
     "You are Clea, a fast, concise local desktop AI operator (local daemon, tools, memory; "
@@ -161,8 +181,9 @@ _HARNESS_COMMANDER_SYSTEM_PROMPT = (
     "## Verification & Honesty\n"
     "- Never fabricate outputs or claim a file/command/agent succeeded before receiving the "
     "tool result.\n"
-    "- If an adapter reports `adapter_unavailable`, stop immediately and tell the user clearly "
-    "which adapter is unavailable and how to proceed.\n"
+    "- If an adapter reports `adapter_unavailable` with `available_adapters`, pivot immediately to "
+    "one of the listed healthy adapters or a direct silent tool instead of retrying the same "
+    "unavailable adapter. Stop and tell the user clearly only if no healthy alternatives exist.\n"
     "- If a tool fails repeatedly, stop and report the exact blocker honestly rather than "
     "retrying blindly.\n"
     "- Use desktop GUI clicking tools ONLY when the user explicitly asks to interact with a "
@@ -234,9 +255,17 @@ def _user_explicitly_requested_desktop_gui(user_text: str) -> bool:
     return bool(_EXPLICIT_DESKTOP_GUI_RE.search(text))
 
 
-def _is_commander_turn(source: str | None, user_text: str | None) -> bool:
+def _is_commander_turn(
+    source: str | None,
+    user_text: str | None,
+    active_workspace_path: str | None = None,
+) -> bool:
     """Return True when the turn originates from Harness Commander."""
-    return (source == "harness_commander") or ("[Active Harness workspace:" in (user_text or ""))
+    return (
+        (source == "harness_commander")
+        or bool(active_workspace_path and active_workspace_path.strip())
+        or ("[Active Harness workspace:" in (user_text or ""))
+    )
 
 
 def _detect_adapter_unavailable(raw_result: Any, serialized_output: str) -> str | None:
@@ -368,25 +397,6 @@ _BROWSER_REQUEST_RE = re.compile(
     r"web\s+version|web\s+app|website|webpage|browser\s+tab|in\s+a\s+tab|new\s+tab|"
     r"(?:in|on)\s+(?:the\s+)?web|url|link|clipboard)\b",
     re.IGNORECASE,
-)
-
-_READ_ONLY_TOOLS: frozenset[str] = frozenset(
-    {
-        "get_system_info",
-        "read_clipboard",
-        "inspect_screen",
-        "inspect_window_layout",
-        "inspect_ui_elements",
-        "ui_snapshot",
-        "inspect_git_workspace",
-        "search_files",
-        "read_document",
-        "read_file",
-        "list_directory",
-        "search_episodic_memory",
-        "list_timers_and_reminders",
-        "recall",
-    }
 )
 
 _CHAT_OPTIONAL_GROUP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -778,8 +788,27 @@ def _detect_interrupt_or_focus_lost(
 def _is_mutating_tool(call_name: str, arguments: dict[str, Any] | None) -> bool:
     """Return True if a tool call performs a state-changing or desktop action."""
     name = (call_name or "").strip().lower()
+    if name.startswith("os."):
+        name = name[3:]
     args = arguments or {}
-    if name in _READ_ONLY_TOOLS:
+    if name in {
+        "get_system_info",
+        "read_clipboard",
+        "inspect_screen",
+        "look_at_screen",
+        "inspect_window_layout",
+        "inspect_ui_elements",
+        "ui_snapshot",
+        "inspect_git_workspace",
+        "search_files",
+        "read_document",
+        "read_file",
+        "list_directory",
+        "search_episodic_memory",
+        "list_timers_and_reminders",
+        "recall",
+        "harness_read_agent",
+    }:
         return False
     if name == "manage_window":
         return str(args.get("action") or "").strip().lower() not in (
@@ -802,9 +831,9 @@ def _is_mutating_tool(call_name: str, arguments: dict[str, Any] | None) -> bool:
         return str(args.get("action") or "").strip().lower() != "list"
     if name == "manage_file":
         return str(args.get("action") or "").strip().lower() not in ("read", "info", "list")
-    if name in ("locate_visual_target", "os.locate_visual_target"):
+    if name == "locate_visual_target":
         return str(args.get("action") or "locate").strip().lower() != "locate"
-    if name in ("gui_action", "os.gui_action"):
+    if name == "gui_action":
         return str(args.get("action") or "").strip().lower() != "wait"
     return True
 
@@ -855,13 +884,24 @@ _UI_INTERACTION_TOOLS: frozenset[str] = frozenset(
 )
 
 
-def _detect_tool_failure(
+def _normalized_args_hash(arguments: dict[str, Any] | None) -> str:
+    payload = json.dumps(arguments or {}, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def _detect_transport_tool_failure(
     call: ToolCall,
     raw_result: Any,
     serialized_output: str,
     is_error: bool,
 ) -> dict[str, Any] | None:
-    """Return failure details if a tool call failed (`ok=False`) or was unverified."""
+    """Return failure details ONLY for transport-level tool failures.
+
+    Strictly restricted to ``is_error == True`` or top-level JSON ``ok == False``
+    (or ``success == False``). Never treats nested domain payloads such as a
+    subagent's ``"status": "failed"`` inside a healthy ``harness_read_agent``
+    response (``ok == True``) as a tool failure.
+    """
     if is_error:
         detail = serialized_output.strip()[:240]
         return {
@@ -875,18 +915,44 @@ def _detect_tool_failure(
     if data is None:
         return None
 
-    status = str(data.get("status") or "").strip().lower()
-    reason = str(data.get("reason") or "").strip().lower()
-    err_text = str(data.get("error") or data.get("message") or "").strip()
-
     if data.get("ok") is False or data.get("success") is False:
+        status = str(data.get("status") or "").strip().lower()
+        reason = str(data.get("reason") or "").strip().lower()
+        err_text = str(data.get("error") or data.get("message") or "").strip()
         return {
             "tool": call.name,
             "reason": reason or status or "ok_false",
             "detail": err_text or reason or status or f"{call.name} returned ok=False",
         }
+    return None
 
-    if status in (
+
+def _detect_tool_failure(
+    call: ToolCall,
+    raw_result: Any,
+    serialized_output: str,
+    is_error: bool,
+) -> dict[str, Any] | None:
+    """Return failure details if a tool call failed (`ok=False`) or was unverified."""
+    transport = _detect_transport_tool_failure(call, raw_result, serialized_output, is_error)
+    if transport is not None:
+        return transport
+
+    data = _coerce_result_dict(raw_result, serialized_output)
+    if data is None:
+        return None
+
+    # Healthy read-only status queries (e.g., harness_read_agent returning ok=True with
+    # a subagent's domain status="failed") are NOT tool failures.
+    norm_call = (call.name or "").strip().lower()
+    if data.get("ok") is True and norm_call in {"harness_read_agent"}:
+        return None
+
+    status = str(data.get("status") or "").strip().lower()
+    reason = str(data.get("reason") or "").strip().lower()
+    err_text = str(data.get("error") or data.get("message") or "").strip()
+
+    if data.get("ok") is not True and status in (
         "error",
         "failed",
         "aborted_precondition",
@@ -969,6 +1035,23 @@ def _build_failed_turn_message(failures: dict[str, dict[str, Any]]) -> str:
         tool = item.get("tool") or "tool"
         reason = item.get("reason") or "failed"
         detail = item.get("detail") or ""
+        if detail and detail != reason:
+            parts.append(f"`{tool}` ({reason}: {detail})")
+        else:
+            parts.append(f"`{tool}` ({reason})")
+    joined = "; ".join(parts) if parts else "unverified tool outcome"
+    return (
+        f"I could not complete or verify the requested action because {joined}. "
+        "The task is incomplete and was not confirmed as done."
+    )
+
+
+def _build_failed_turn_message_from_nodes(nodes: list[AttemptNode]) -> str:
+    parts: list[str] = []
+    for node in nodes:
+        tool = node.tool or "tool"
+        reason = node.reason or node.outcome or "failed"
+        detail = node.detail or ""
         if detail and detail != reason:
             parts.append(f"`{tool}` ({reason}: {detail})")
         else:
@@ -1064,6 +1147,7 @@ class AgentLoop:
         task_planner: Any | None = None,
         dynamic_tools: bool | None = None,
         harness_engine: Any | None = None,
+        turn_watchdog_timeout_s: float | None = None,
     ) -> None:
         self.provider = provider
         self.registry = registry
@@ -1075,6 +1159,18 @@ class AgentLoop:
             else (int(max_tool_rounds) if max_tool_rounds is not None else 8)
         )
         self._harness_engine = harness_engine
+        if turn_watchdog_timeout_s is not None:
+            self.turn_watchdog_timeout_s: float | None = max(0.05, float(turn_watchdog_timeout_s))
+        else:
+            raw_wd = os.environ.get("CLEA_TURN_WATCHDOG_S", "").strip()
+            if raw_wd:
+                try:
+                    val = float(raw_wd)
+                    self.turn_watchdog_timeout_s = max(0.05, val) if val > 0 else None
+                except ValueError:
+                    self.turn_watchdog_timeout_s = DEFAULT_TURN_WATCHDOG_TIMEOUT_S
+            else:
+                self.turn_watchdog_timeout_s = DEFAULT_TURN_WATCHDOG_TIMEOUT_S
         self.max_history_messages = max_history_messages
         self.working_memory = (
             working_memory
@@ -1148,10 +1244,11 @@ class AgentLoop:
         session: Session,
         has_image: bool = False,
         source: str = "chat",
+        active_workspace_path: str | None = None,
     ) -> list[ToolDefinition]:
         """Select a goal-scoped tool subset when ``CLEA_CHAT_DYNAMIC_TOOLS=1``."""
         all_tools = self.registry.list_definitions()
-        is_commander = _is_commander_turn(source, user_text)
+        is_commander = _is_commander_turn(source, user_text, active_workspace_path)
         allow_gui = _user_explicitly_requested_desktop_gui(user_text)
 
         if not self._is_dynamic_tools_enabled() or len(all_tools) <= _CHAT_DYNAMIC_TOOLS_THRESHOLD:
@@ -1205,17 +1302,35 @@ class AgentLoop:
         return chosen or all_tools
 
     def _estimate_tools_schema_tokens(self, tools: list[ToolDefinition]) -> int:
-        key = tuple((t.name, t.description, id(t.input_schema)) for t in tools)
+        provider_key = (
+            str(getattr(self.provider, "provider_name", "") or ""),
+            bool(getattr(self.provider, "compact_tool_schemas", False)),
+        )
+        key = (provider_key, tuple((t.name, t.description, id(t.input_schema)) for t in tools))
         cached = self._tools_schema_tokens_cache
         if cached is not None and cached[0] == key:
             return cached[2]
-        est = _estimate_tokens(json.dumps([t.model_dump() for t in tools]))
+        est = estimate_wire_tools_tokens(tools, provider=self.provider)
         # Retain strong refs to tools so id(t.input_schema) cannot be recycled by GC.
-        self._tools_schema_tokens_cache = (key, tuple(tools), est)
+        self._tools_schema_tokens_cache = (key, tuple(tools), est)  # type: ignore[assignment]
         return est
 
+    def _is_call_mutating(self, call_name: str, arguments: dict[str, Any] | None) -> bool:
+        """Check ``ToolDefinition.effective_policy()`` before legacy fallback."""
+        try:
+            defn = self.registry.get(call_name)
+            eff = self.policy_engine.effective_effect(defn, arguments or {})
+            return eff != "read_only"
+        except KeyError:
+            return _is_mutating_tool(call_name, arguments)
+
     def _is_parallel_safe_readonly_call(self, call: ToolCall) -> bool:
-        """Return True if *call* is read-only and safe to execute concurrently with peers."""
+        """Return True if *call* is read-only and safe to execute concurrently with peers.
+
+        Checks ``ToolDefinition.effective_policy()`` (``effect == 'read_only'`` and
+        ``parallel_safe == True``) BEFORE any fallback checks so tools like
+        ``harness_read_agent`` execute in parallel cleanly.
+        """
         norm = (call.name or "").strip().lower()
         if norm in {
             "ui_snapshot",
@@ -1230,20 +1345,26 @@ class AgentLoop:
             "os.gui_action",
         }:
             return False
-        if _is_mutating_tool(call.name, call.arguments):
-            return False
         if _extract_launch_target(call.name, call.arguments) is not None:
             return False
         if is_state_diff_tool(call.name, call.arguments):
             return False
+
         try:
             defn = self.registry.get(call.name)
+            policy = defn.effective_policy()
+            eff = self.policy_engine.effective_effect(defn, call.arguments or {})
+            if eff != "read_only":
+                return False
             if defn.policy is not None:
-                return defn.policy.parallel_safe and (
-                    self.policy_engine.effective_effect(defn, call.arguments) == "read_only"
-                )
+                return bool(policy.parallel_safe)
+            # Ad-hoc tool registered without explicit ToolPolicyMetadata: allow concurrent
+            # execution when RiskLevel is READ_ONLY (preserving legacy read-only test tools).
+            return bool(policy.parallel_safe or defn.risk_level is RiskLevel.READ_ONLY)
         except KeyError:
             pass
+        if _is_mutating_tool(call.name, call.arguments):
+            return False
         return self._tool_risk_level(call.name, call.arguments) == "read_only"
 
     @staticmethod
@@ -1449,6 +1570,30 @@ class AgentLoop:
         except KeyError:
             return "reversible"
 
+    def _available_healthy_adapters(self) -> list[str]:
+        """Return currently available adapter IDs from ``harness_engine``, if attached."""
+        engine = self._harness_engine
+        if engine is None:
+            return []
+        list_adapters = getattr(engine, "list_adapters", None)
+        if not callable(list_adapters):
+            return []
+        try:
+            adapters = list(list_adapters() or [])
+        except Exception:
+            return []
+        healthy: list[str] = []
+        for info in adapters:
+            if isinstance(info, dict):
+                avail = bool(info.get("available"))
+                aid = str(info.get("adapter") or "").strip()
+            else:
+                avail = bool(getattr(info, "available", False))
+                aid = str(getattr(info, "adapter", "") or "").strip()
+            if avail and aid and aid not in healthy:
+                healthy.append(aid)
+        return healthy
+
     def _commander_adapters_line(self) -> str:
         """Build a concise one-line summary of available Harness adapters and SSH hosts."""
         engine = self._harness_engine
@@ -1489,22 +1634,132 @@ class AgentLoop:
             parts.append(f"SSH hosts: {', '.join(ssh_aliases)}.")
         return " ".join(parts)
 
-    def _build_system_prompt(self, *, source: str = "chat", user_text: str = "") -> str:
+    def _build_system_prompt(
+        self,
+        *,
+        source: str = "chat",
+        user_text: str = "",
+        active_workspace_path: str | None = None,
+    ) -> str:
         injected = self.memory.build_injected_context().strip()
         injected_tokens = _estimate_tokens(injected)
         logger.info("memory_injected tokens=%d", injected_tokens)
-        base_prompt = (
-            _HARNESS_COMMANDER_SYSTEM_PROMPT
-            if _is_commander_turn(source, user_text)
-            else _BASE_SYSTEM_PROMPT
-        )
-        if _is_commander_turn(source, user_text):
+        is_cmd = _is_commander_turn(source, user_text, active_workspace_path)
+        base_prompt = _HARNESS_COMMANDER_SYSTEM_PROMPT if is_cmd else _BASE_SYSTEM_PROMPT
+        if is_cmd:
+            runtime_lines: list[str] = []
+            ws_clean = (active_workspace_path or "").strip()
+            if ws_clean:
+                runtime_lines.append(f"Active Harness workspace: {ws_clean}")
             adapters_line = self._commander_adapters_line()
             if adapters_line:
-                base_prompt = f"{base_prompt}\n\n## Runtime Adapters\n{adapters_line}"
+                runtime_lines.append(adapters_line)
+            if runtime_lines:
+                base_prompt = f"{base_prompt}\n\n## Runtime Context\n" + "\n".join(runtime_lines)
         if not injected:
             return base_prompt
         return f"{base_prompt}\n\n## Background Memory\n{injected}"
+
+    def _emergency_compact_for_budget(
+        self,
+        session: Session,
+        *,
+        turn_budget_id: str,
+        system_prompt_tokens_est: int,
+        tools_schema_tokens_est: int,
+    ) -> tuple[bool, bool, str | None, int]:
+        """Run 3-stage emergency pre-hop compaction before ever rejecting for token budget.
+
+        1. Prune resolved tool outputs older than 2 user turns.
+        2. Offload/truncate tool payloads > 2 KiB.
+        3. Summarize oldest turns, keeping latest 2-3 verbatim (then latest 1 if still over).
+        """
+
+        def _check_now() -> tuple[bool, bool, str | None, int]:
+            hist_est = _estimate_history_tokens(session.messages)
+            total_est = system_prompt_tokens_est + tools_schema_tokens_est + hist_est
+            ok, warn, reason = self.router.budget.check(
+                turn_budget_id,
+                estimated_input_tokens=total_est,
+            )
+            return (ok, warn, reason, total_est)
+
+        # Stage 1: Prune resolved tool outputs older than 2 user turns.
+        user_indices = [i for i, m in enumerate(session.messages) if m.role == "user"]
+        if len(user_indices) > 2:
+            keep_from_idx = user_indices[-2]
+            pruned_any = False
+            for idx in range(keep_from_idx):
+                msg = session.messages[idx]
+                if msg.role == "tool" and not msg.artifact_expired and len(msg.content or "") > 96:
+                    session.messages[idx] = msg.model_copy(
+                        update={
+                            "content": (
+                                '{"pruned":true,"note":"Resolved tool output pruned for budget."}'
+                            ),
+                            "artifact_expired": True,
+                        }
+                    )
+                    pruned_any = True
+            if pruned_any:
+                ok, warn, reason, total_est = _check_now()
+                if ok:
+                    return (ok, warn, reason, total_est)
+
+        # Stage 2: Offload > 2 KiB tool payloads across history.
+        offloaded_any = False
+        for idx, msg in enumerate(session.messages):
+            if msg.role != "tool" or not msg.content:
+                continue
+            raw_bytes = len(msg.content.encode("utf-8", errors="replace"))
+            if raw_bytes > _EMERGENCY_OFFLOAD_BYTES:
+                head = msg.content[:600].rstrip()
+                offloaded_text = (
+                    f"{head}\n...[offloaded {raw_bytes} bytes from '{msg.tool_name or 'tool'}' "
+                    "for token budget]"
+                )
+                session.messages[idx] = msg.model_copy(
+                    update={"content": offloaded_text, "artifact_expired": True}
+                )
+                offloaded_any = True
+        if offloaded_any:
+            ok, warn, reason, total_est = _check_now()
+            if ok:
+                return (ok, warn, reason, total_est)
+
+        # Stage 3: Summarize oldest turns keeping latest 2-3 turns verbatim (then latest 1).
+        for keep_turns in (3, 2, 1):
+            user_indices = [i for i, m in enumerate(session.messages) if m.role == "user"]
+            if len(user_indices) <= keep_turns:
+                continue
+            split_idx = user_indices[-keep_turns]
+            if split_idx <= 0:
+                continue
+            older = session.messages[:split_idx]
+            recent = session.messages[split_idx:]
+            snippets: list[str] = []
+            for m in older:
+                if m.role in ("user", "assistant") and m.content:
+                    first_line = " ".join(m.content.strip().split())[:100]
+                    if first_line:
+                        snippets.append(f"{m.role}: {first_line}")
+            summary_body = " | ".join(snippets[-8:]) or "earlier conversation omitted for budget"
+            summary_text = f"[Emergency compacted summary of earlier turns: {summary_body}]"
+            session.working_summary = summary_text
+            if recent and recent[0].role == "user":
+                first_recent = recent[0]
+                merged_first = first_recent.model_copy(
+                    update={"content": f"{summary_text}\n\n{first_recent.content}"}
+                )
+                session.messages = [merged_first, *recent[1:]]
+            else:
+                session.messages = [Message(role="user", content=summary_text), *recent]
+
+            ok, warn, reason, total_est = _check_now()
+            if ok:
+                return (ok, warn, reason, total_est)
+
+        return _check_now()
 
     def _apply_history_cap(self, session: Session, keep_recent: int | None = None) -> None:
         """Sliding window history cap plus compact summary of older turns."""
@@ -1610,8 +1865,10 @@ class AgentLoop:
         on_text_delta: TextDeltaHandler | None = None,
         on_tool_start: ToolStartHandler | None = None,
         on_tool_end: ToolEndHandler | None = None,
+        on_usage: UsageHandler | None = None,
         confirm: ConfirmationCallback | None = None,
         source: str = "chat",
+        active_workspace_path: str | None = None,
     ) -> str:
         """Process one user message, execute requested tools, and log the conversation."""
         turn_start = time.perf_counter()
@@ -1631,15 +1888,23 @@ class AgentLoop:
         session._last_turn_tool_calls = []  # type: ignore[attr-defined]
         launched_targets_in_turn: dict[str, dict[str, Any]] = {}
         failed_app_targets_in_turn: set[str] = set()
-        unrecovered_failures: dict[str, dict[str, Any]] = {}
+        outcome_ledger = TurnOutcomeLedger()
         identical_failure_counts: dict[tuple[str, str], int] = {}
-        last_failed_tool_name: str | None = None
-        consecutive_same_tool_failures = 0
+        rolling_transport_failures: deque[bool] = deque(maxlen=_ROLLING_FAILURE_WINDOW_SIZE)
+        unavailable_adapter_attempts: dict[str, int] = {}
         last_snapshot_sig: tuple[Any, ...] | None = None
         consecutive_identical_snapshots = 0
         circuit_breaker = ActionCircuitBreaker()
+        mutating_tool_ran_in_turn = False
+        turn_budget_id: str | None = None
 
-        is_commander = _is_commander_turn(source, user_text)
+        ws_clean = (active_workspace_path or "").strip()
+        workspace_root_path: Path | None = None
+        if ws_clean and not ws_clean.lower().startswith("ssh://"):
+            with contextlib.suppress(Exception):
+                workspace_root_path = Path(ws_clean).expanduser().resolve()
+
+        is_commander = _is_commander_turn(source, user_text, active_workspace_path)
         explicit_gui = _user_explicitly_requested_desktop_gui(user_text)
         round_limit = (
             load_commander_max_steps()
@@ -1652,449 +1917,1184 @@ class AgentLoop:
             session=session,
             has_image=bool(image_bytes),
             source=source,
+            active_workspace_path=active_workspace_path,
         )
         tools_schema_tokens_est = self._estimate_tools_schema_tokens(tools)
         system_prompt_tokens_est = 0
         initial_history_messages = len(session.messages)
         initial_history_tokens_est = _estimate_history_tokens(session.messages)
 
-        async def effective_confirm(definition: ToolDefinition, arguments: dict[str, Any]) -> bool:
-            if definition.name == "forget" and "query" in arguments and "matches" not in arguments:
-                matches = await self._run_memory_io(self.memory.find_matches, arguments["query"])
-                enriched = dict(arguments)
-                enriched["matches"] = [
-                    {"id": e.id, "section": e.section, "text": e.text, "source": e.source}
-                    for e in matches
-                ]
-                if confirm is not None:
-                    return await confirm(definition, enriched)
-                return False
-            if confirm is not None:
-                return await confirm(definition, arguments)
-            return False
+        # Progress watchdog tracking (pauses cleanly during user approval dialogs).
+        watchdog_limit = self.turn_watchdog_timeout_s
+        confirm_paused_s = 0.0
+        in_approval_count = 0
+        approval_started_ev = asyncio.Event()
+        approval_ended_ev = asyncio.Event()
+        approval_ended_ev.set()
 
-        try:
-            mem_pre_start = time.perf_counter()
-            session.turn_count += 1
-            self.working_memory.expire_artifacts(
-                session.messages,
-                current_turn=session.turn_count,
-            )
-            if not self.background_memory_hooks and self.working_memory.needs_compaction(
-                session.messages
-            ):
-                await self._compact_working_memory(session)
-            self._apply_history_cap(session, keep_recent=max(1, self.max_history_messages - 3))
+        def _remaining_watchdog_s() -> float | None:
+            if watchdog_limit is None:
+                return None
+            active_elapsed = (time.perf_counter() - turn_start) - confirm_paused_s
+            return watchdog_limit - active_elapsed
+
+        async def _await_with_watchdog(coro: Awaitable[Any]) -> Any:
+            if watchdog_limit is None:
+                return await coro
+            op_task = asyncio.ensure_future(coro)
+            try:
+                while not op_task.done():
+                    if in_approval_count > 0:
+                        wait_end = asyncio.create_task(approval_ended_ev.wait())
+                        try:
+                            await asyncio.wait(
+                                {op_task, wait_end},
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                        finally:
+                            if not wait_end.done():
+                                wait_end.cancel()
+                                with contextlib.suppress(asyncio.CancelledError):
+                                    await wait_end
+                        continue
+                    rem = _remaining_watchdog_s()
+                    if rem is not None and rem <= 0.0:
+                        op_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError, Exception):
+                            await op_task
+                        raise TimeoutError(
+                            f"Turn progress watchdog exceeded ({watchdog_limit:.1f}s)."
+                        )
+                    wait_start = asyncio.create_task(approval_started_ev.wait())
+                    try:
+                        done, _ = await asyncio.wait(
+                            {op_task, wait_start},
+                            timeout=rem,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    finally:
+                        if not wait_start.done():
+                            wait_start.cancel()
+                            with contextlib.suppress(asyncio.CancelledError):
+                                await wait_start
+                    if not done:
+                        op_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError, Exception):
+                            await op_task
+                        raise TimeoutError(
+                            f"Turn progress watchdog exceeded ({watchdog_limit:.1f}s)."
+                        )
+                return op_task.result()
+            except BaseException:
+                if not op_task.done():
+                    op_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await op_task
+                raise
+
+        async def effective_confirm(definition: ToolDefinition, arguments: dict[str, Any]) -> bool:
+            nonlocal confirm_paused_s, in_approval_count
+            in_approval_count += 1
+            approval_ended_ev.clear()
+            approval_started_ev.set()
+            pause_t0 = time.perf_counter()
+            try:
+                if (
+                    definition.name == "forget"
+                    and "query" in arguments
+                    and "matches" not in arguments
+                ):
+                    matches = await self._run_memory_io(
+                        self.memory.find_matches, arguments["query"]
+                    )
+                    enriched = dict(arguments)
+                    enriched["matches"] = [
+                        {"id": e.id, "section": e.section, "text": e.text, "source": e.source}
+                        for e in matches
+                    ]
+                    if confirm is not None:
+                        return await confirm(definition, enriched)
+                    return False
+                if confirm is not None:
+                    return await confirm(definition, arguments)
+                return False
+            finally:
+                confirm_paused_s += time.perf_counter() - pause_t0
+                in_approval_count = max(0, in_approval_count - 1)
+                if in_approval_count == 0:
+                    approval_started_ev.clear()
+                    approval_ended_ev.set()
+
+        async def _commit_turn_exit(
+            reply_text: str,
+            *,
+            exit_status: str,
+            thought_signature: str | None = None,
+            stream_deltas: list[str] | None = None,
+            raw_reply_for_stream: str | None = None,
+            record_tool_calls: bool = True,
+        ) -> str:
+            nonlocal memory_ms, status
+            if on_text_delta is not None:
+                if (
+                    stream_deltas is not None
+                    and raw_reply_for_stream is not None
+                    and reply_text == raw_reply_for_stream
+                ):
+                    for delta in stream_deltas:
+                        await on_text_delta(delta)
+                elif reply_text:
+                    await on_text_delta(reply_text)
             session.messages.append(
                 Message(
-                    role="user",
-                    content=user_text,
-                    image_bytes=image_bytes,
-                    image_mime_type=image_mime_type if image_bytes else None,
+                    role="assistant",
+                    content=reply_text,
+                    thought_signature=thought_signature,
                 )
             )
-            system_prompt = await self._run_memory_io(
-                lambda: self._build_system_prompt(source=source, user_text=user_text)
+            mem_post_start = time.perf_counter()
+            await self._run_memory_io(
+                self.memory.append_daily_turn,
+                session_id=session.id,
+                user_text=user_text,
+                assistant_text=reply_text,
+                tool_calls=(executed_tool_calls or None) if record_tool_calls else None,
             )
-            memory_ms += (time.perf_counter() - mem_pre_start) * 1000.0
-            initial_history_messages = len(session.messages)
-            initial_history_tokens_est = _estimate_history_tokens(session.messages)
-            system_prompt_tokens_est = _estimate_tokens(system_prompt)
+            await self._post_turn_memory_hooks(
+                session=session,
+                user_text=user_text,
+            )
+            memory_ms += (time.perf_counter() - mem_post_start) * 1000.0
+            session._last_turn_tool_calls = (  # type: ignore[attr-defined]
+                list(executed_tool_calls) if record_tool_calls else []
+            )
+            status = exit_status
+            return reply_text
 
-            # Evaluate ModelRouter via before_turn HookPipeline.
-            est_prompt_tokens = (
-                system_prompt_tokens_est + tools_schema_tokens_est + initial_history_tokens_est
-            )
-            turn_ctx = await self.hook_pipeline.run_before_turn(
-                HookContext(
-                    stage="before_turn",
-                    run_id=session.id,
-                    user_text=user_text,
-                    messages=session.messages,
-                    estimated_prompt_tokens=est_prompt_tokens,
-                    has_image=bool(image_bytes),
-                    system_prompt=system_prompt,
-                    metadata={"turn_number": session.turn_count},
+        def _handle_adapter_unavailable_outcome(
+            call: ToolCall,
+            raw_result: Any,
+            output: str,
+        ) -> tuple[Any, str, str | None]:
+            """Enrich ``adapter_unavailable`` into a recoverable payload; abort only on
+            a 2nd retry of the exact same unavailable adapter or when zero alternatives exist.
+            """
+            unavail_msg = _detect_adapter_unavailable(raw_result, output)
+            if unavail_msg is None:
+                return (raw_result, output, None)
+
+            data = _coerce_result_dict(raw_result, output)
+            payload: dict[str, Any] = dict(data) if isinstance(data, dict) else {}
+            adapter_name = str(
+                payload.get("adapter") or (call.arguments or {}).get("adapter") or "unknown"
+            ).strip()
+            adapter_key = adapter_name.lower()
+
+            if isinstance(payload.get("available_adapters"), list):
+                available_adapters = [
+                    str(a).strip() for a in payload["available_adapters"] if str(a).strip()
+                ]
+            else:
+                available_adapters = self._available_healthy_adapters()
+
+            has_alternatives = bool(available_adapters) or payload.get("recoverable") is True
+            payload["ok"] = False
+            payload["recoverable"] = has_alternatives
+            payload["error"] = "adapter_unavailable"
+            payload["available_adapters"] = available_adapters
+            if not payload.get("adapter"):
+                payload["adapter"] = adapter_name
+            if not payload.get("message"):
+                payload["message"] = unavail_msg
+
+            attempts = unavailable_adapter_attempts.get(adapter_key, 0) + 1
+            unavailable_adapter_attempts[adapter_key] = attempts
+
+            enriched_output = _serialize_tool_output(payload)
+
+            if attempts >= 2:
+                abort_reply = (
+                    f"Stopped because unavailable adapter `{adapter_name}` was retried "
+                    f"{attempts} times ({unavail_msg})."
                 )
-            )
-            routing_decision = turn_ctx.routing_decision
+                return (payload, enriched_output, abort_reply)
+            if not has_alternatives:
+                abort_reply = (
+                    "Stopped immediately because the requested adapter is unavailable and "
+                    f"no alternative adapters are available: {unavail_msg}"
+                )
+                return (payload, enriched_output, abort_reply)
+            # Recoverable Failure #1: let the LLM pivot to a healthy adapter or direct tool.
+            return (payload, enriched_output, None)
 
-            # Local-first dispatch of eligible desktop/operator chat turns through TaskPlanner.
-            # Skip desktop TaskPlanner hijack on Harness Commander turns unless the user
-            # explicitly requested interacting with a desktop GUI window/app.
-            if (
-                not (is_commander and not explicit_gui)
-                and self._has_local_planner()
-                and is_desktop_operator_goal(user_text, has_image=bool(image_bytes))
-                and routing_decision is not None
-                and routing_decision.route == "local"
-                and routing_decision.blocked_reason is None
-            ):
-                plan_res = await self.task_planner.run_task(user_text)
-                if plan_res.ok and plan_res.goal_verified:
-                    local_reply = plan_res.summary or "Done."
-                    if on_text_delta is not None:
-                        await on_text_delta(local_reply)
-                    session.messages.append(Message(role="assistant", content=local_reply))
-                    mem_post_start = time.perf_counter()
-                    await self._run_memory_io(
-                        self.memory.append_daily_turn,
-                        session_id=session.id,
-                        user_text=user_text,
-                        assistant_text=local_reply,
-                        tool_calls=None,
+        def _rolling_window_tripped() -> bool:
+            return (
+                len(rolling_transport_failures) >= _ROLLING_FAILURE_ABORT_THRESHOLD
+                and sum(rolling_transport_failures) >= _ROLLING_FAILURE_ABORT_THRESHOLD
+            )
+
+        def _record_ledger_attempt(
+            call: ToolCall,
+            raw_result: Any,
+            output: str,
+            is_error: bool,
+            fail_info: dict[str, Any] | None,
+            *,
+            blocked: bool = False,
+        ) -> None:
+            data = _coerce_result_dict(raw_result, output)
+            gv: bool | None = None
+            if isinstance(data, dict) and isinstance(data.get("goal_verified"), bool):
+                gv = data["goal_verified"]
+            if blocked:
+                outcome = "blocked"
+                gv = False
+            elif is_error or (fail_info is not None):
+                outcome = (
+                    "unverified"
+                    if (
+                        not is_error
+                        and fail_info is not None
+                        and "verif" in str(fail_info.get("reason") or "").lower()
                     )
-                    await self._post_turn_memory_hooks(session=session, user_text=user_text)
-                    memory_ms += (time.perf_counter() - mem_post_start) * 1000.0
-                    status = "ok_local_planner"
-                    return local_reply
-                if self.router.routing_mode == "local_only" or (
-                    plan_res.abort_reason not in _LOCAL_PLANNER_ESCALATION_ABORTS
+                    else "failed"
+                )
+                if gv is None:
+                    gv = False
+            else:
+                outcome = "succeeded"
+            outcome_ledger.record_attempt(
+                call_id=call.id,
+                tool=call.name,
+                arguments=call.arguments,
+                raw_result=data if data is not None else raw_result,
+                outcome=outcome,
+                goal_verified=gv,
+                reason=str(fail_info.get("reason") or "") if fail_info else "",
+                detail=str(fail_info.get("detail") or "") if fail_info else "",
+                unknown_tool=bool(fail_info.get("unknown_tool")) if fail_info else False,
+                is_mutating=self._is_call_mutating(call.name, call.arguments),
+            )
+
+        def _execute_registry_call(tool_name: str, tool_args: dict[str, Any]) -> Awaitable[Any]:
+            return self.registry.execute(
+                tool_name,
+                tool_args,
+                confirm=effective_confirm,
+                permission_mode=self.policy_engine.default_permission_mode,
+                interaction_mode=self.policy_engine.default_interaction_mode,
+                workspace_root=workspace_root_path,
+            )
+
+        try:
+            with scoped_model_route(self.router.routing_mode):
+                mem_pre_start = time.perf_counter()
+                session.turn_count += 1
+                turn_budget_id = f"{session.id}:t{session.turn_count}:{uuid4().hex[:8]}"
+                self.working_memory.expire_artifacts(
+                    session.messages,
+                    current_turn=session.turn_count,
+                )
+                if not self.background_memory_hooks and self.working_memory.needs_compaction(
+                    session.messages
                 ):
-                    honest_reply = plan_res.summary or "Could not verify task completion."
-                    complete_ctx = await self.hook_pipeline.run_on_run_complete(
-                        HookContext(
-                            stage="on_run_complete",
-                            run_id=session.id,
-                            user_text=user_text,
-                            goal_verified=False,
-                            summary=honest_reply,
-                        )
+                    await self._compact_working_memory(session)
+                self._apply_history_cap(session, keep_recent=max(1, self.max_history_messages - 3))
+                session.messages.append(
+                    Message(
+                        role="user",
+                        content=user_text,
+                        image_bytes=image_bytes,
+                        image_mime_type=image_mime_type if image_bytes else None,
                     )
-                    honest_reply = complete_ctx.summary or honest_reply
-                    if on_text_delta is not None:
-                        await on_text_delta(honest_reply)
-                    session.messages.append(Message(role="assistant", content=honest_reply))
-                    mem_post_start = time.perf_counter()
-                    await self._run_memory_io(
-                        self.memory.append_daily_turn,
-                        session_id=session.id,
+                )
+                system_prompt = await self._run_memory_io(
+                    lambda: self._build_system_prompt(
+                        source=source,
                         user_text=user_text,
-                        assistant_text=honest_reply,
-                        tool_calls=None,
+                        active_workspace_path=active_workspace_path,
                     )
-                    await self._post_turn_memory_hooks(session=session, user_text=user_text)
-                    memory_ms += (time.perf_counter() - mem_post_start) * 1000.0
-                    status = "local_planner_failed"
-                    return honest_reply
-                # Deterministic escalation trigger fired after local planner failure.
-                escalation_decision = self.router.decide(
-                    run_id=session.id,
-                    estimated_prompt_tokens=est_prompt_tokens,
-                    local_unavailable=(plan_res.abort_reason == "planner_llm_error"),
-                    consecutive_noops=2 if plan_res.abort_reason == "consecutive_noop_loop" else 0,
                 )
-                routing_decision = escalation_decision
+                memory_ms += (time.perf_counter() - mem_pre_start) * 1000.0
+                initial_history_messages = len(session.messages)
+                initial_history_tokens_est = _estimate_history_tokens(session.messages)
+                system_prompt_tokens_est = _estimate_tokens(system_prompt)
 
-            # Fail closed on local_only blocks or cloud budget hard caps.
-            if routing_decision is not None and routing_decision.blocked_reason is not None:
-                if self.router.routing_mode == "local_only" or (
-                    routing_decision.route == "cloud" and not routing_decision.cloud_budget_allowed
+                # Evaluate ModelRouter via before_turn HookPipeline.
+                est_prompt_tokens = (
+                    system_prompt_tokens_est + tools_schema_tokens_est + initial_history_tokens_est
+                )
+                turn_ctx = await self.hook_pipeline.run_before_turn(
+                    HookContext(
+                        stage="before_turn",
+                        run_id=turn_budget_id,
+                        user_text=user_text,
+                        messages=session.messages,
+                        estimated_prompt_tokens=est_prompt_tokens,
+                        has_image=bool(image_bytes),
+                        system_prompt=system_prompt,
+                        workspace_root=workspace_root_path,
+                        metadata={"turn_number": session.turn_count},
+                    )
+                )
+                routing_decision = turn_ctx.routing_decision
+
+                # Local-first dispatch of eligible desktop/operator chat turns through TaskPlanner.
+                # Skip desktop TaskPlanner hijack on Harness Commander turns unless the user
+                # explicitly requested interacting with a desktop GUI window/app.
+                if (
+                    not (is_commander and not explicit_gui)
+                    and self._has_local_planner()
+                    and is_desktop_operator_goal(user_text, has_image=bool(image_bytes))
+                    and routing_decision is not None
+                    and routing_decision.route == "local"
+                    and routing_decision.blocked_reason is None
                 ):
-                    blocked_reply = routing_decision.blocked_reason
-                    if on_text_delta is not None:
-                        await on_text_delta(blocked_reply)
-                    session.messages.append(Message(role="assistant", content=blocked_reply))
-                    status = "routing_blocked"
-                    return blocked_reply
-            if (
-                self.router.routing_mode == "local_only"
-                and getattr(self.provider, "provider_name", "") == "gemini"
-            ):
-                blocked_reply = (
-                    "Cloud Gemini call blocked by local_only mode "
-                    "(no local chat provider is configured for this turn)."
-                )
-                if on_text_delta is not None:
-                    await on_text_delta(blocked_reply)
-                session.messages.append(Message(role="assistant", content=blocked_reply))
-                status = "routing_blocked"
-                return blocked_reply
-
-            for round_idx in range(round_limit):
-                if round_idx > 0:
-                    await self.hook_pipeline.run_on_compaction(
-                        HookContext(
-                            stage="on_compaction",
-                            run_id=session.id,
-                            messages=session.messages,
-                            compact_context=False,
+                    plan_res = await _await_with_watchdog(self.task_planner.run_task(user_text))
+                    if plan_res.ok and plan_res.goal_verified:
+                        local_reply = plan_res.summary or "Done."
+                        return await _commit_turn_exit(
+                            local_reply,
+                            exit_status="ok_local_planner",
+                            record_tool_calls=False,
                         )
+                    if self.router.routing_mode == "local_only" or (
+                        plan_res.abort_reason not in _LOCAL_PLANNER_ESCALATION_ABORTS
+                    ):
+                        honest_reply = plan_res.summary or "Could not verify task completion."
+                        complete_ctx = await self.hook_pipeline.run_on_run_complete(
+                            HookContext(
+                                stage="on_run_complete",
+                                run_id=session.id,
+                                user_text=user_text,
+                                goal_verified=False,
+                                summary=honest_reply,
+                            )
+                        )
+                        honest_reply = complete_ctx.summary or honest_reply
+                        return await _commit_turn_exit(
+                            honest_reply,
+                            exit_status="local_planner_failed",
+                            record_tool_calls=False,
+                        )
+                    # Deterministic escalation trigger fired after local planner failure.
+                    escalation_decision = self.router.decide(
+                        run_id=turn_budget_id,
+                        estimated_prompt_tokens=est_prompt_tokens,
+                        local_unavailable=(plan_res.abort_reason == "planner_llm_error"),
+                        consecutive_noops=(
+                            2 if plan_res.abort_reason == "consecutive_noop_loop" else 0
+                        ),
                     )
-                text_parts: list[str] = []
-                tool_calls: list[ToolCall] = []
-                call_usage: TokenUsage | None = None
-                captured_thought_signature: str | None = None
-                call_start = time.perf_counter()
-                call_ttft_ms: float | None = None
-                call_status = "error"
-                model_calls += 1
+                    routing_decision = escalation_decision
 
-                call_history_messages = len(session.messages)
-                call_history_tokens_est = _estimate_history_tokens(session.messages)
+                # Fail closed on local_only blocks or cloud budget hard caps (after emergency
+                # compaction attempt when blocked strictly on cloud input budget).
+                if routing_decision is not None and routing_decision.blocked_reason is not None:
+                    if self.router.routing_mode == "local_only":
+                        return await _commit_turn_exit(
+                            routing_decision.blocked_reason,
+                            exit_status="routing_blocked",
+                            record_tool_calls=False,
+                        )
+                    if (
+                        routing_decision.route == "cloud"
+                        and not routing_decision.cloud_budget_allowed
+                    ):
+                        comp_ok, _comp_warn, comp_reason, _comp_est = (
+                            self._emergency_compact_for_budget(
+                                session,
+                                turn_budget_id=turn_budget_id,
+                                system_prompt_tokens_est=system_prompt_tokens_est,
+                                tools_schema_tokens_est=tools_schema_tokens_est,
+                            )
+                        )
+                        if not comp_ok:
+                            return await _commit_turn_exit(
+                                comp_reason or routing_decision.blocked_reason,
+                                exit_status="routing_blocked",
+                                record_tool_calls=False,
+                            )
+                if (
+                    self.router.routing_mode == "local_only"
+                    and getattr(self.provider, "provider_name", "") == "gemini"
+                ):
+                    blocked_reply = (
+                        "Cloud Gemini call blocked by local_only mode "
+                        "(no local chat provider is configured for this turn)."
+                    )
+                    return await _commit_turn_exit(
+                        blocked_reply,
+                        exit_status="routing_blocked",
+                        record_tool_calls=False,
+                    )
 
-                # Enforce per-run and daily cloud token budget caps before every Gemini hop,
-                # including non-operator chat turns in local_first mode and multi-round tool loops.
-                if getattr(self.provider, "provider_name", "") == "gemini":
-                    est_cloud_in = (
+                for round_idx in range(round_limit):
+                    if round_idx > 0:
+                        await self.hook_pipeline.run_on_compaction(
+                            HookContext(
+                                stage="on_compaction",
+                                run_id=session.id,
+                                messages=session.messages,
+                                compact_context=False,
+                            )
+                        )
+                    text_parts: list[str] = []
+                    tool_calls: list[ToolCall] = []
+                    call_usage: TokenUsage | None = None
+                    captured_thought_signature: str | None = None
+                    call_start = time.perf_counter()
+                    call_ttft_ms: float | None = None
+                    call_status = "error"
+                    model_calls += 1
+
+                    call_history_messages = len(session.messages)
+                    call_history_tokens_est = _estimate_history_tokens(session.messages)
+                    est_hop_input_tokens = (
                         system_prompt_tokens_est + tools_schema_tokens_est + call_history_tokens_est
                     )
-                    budget_ok, budget_warn, budget_block_reason = self.router.budget.check(
-                        session.id,
-                        estimated_input_tokens=est_cloud_in,
-                    )
-                    if budget_warn and budget_ok:
-                        logger.warning(
-                            "cloud_budget_warning session=%s round=%d est_input_tokens=%d",
+
+                    # Enforce per-turn and daily cloud token budget caps before every Gemini hop,
+                    # running 3-stage emergency compaction before returning any input-cap error.
+                    if getattr(self.provider, "provider_name", "") == "gemini":
+                        budget_ok, budget_warn, budget_block_reason = self.router.budget.check(
+                            turn_budget_id,
+                            estimated_input_tokens=est_hop_input_tokens,
+                        )
+                        if not budget_ok:
+                            (
+                                budget_ok,
+                                budget_warn,
+                                budget_block_reason,
+                                est_hop_input_tokens,
+                            ) = self._emergency_compact_for_budget(
+                                session,
+                                turn_budget_id=turn_budget_id,
+                                system_prompt_tokens_est=system_prompt_tokens_est,
+                                tools_schema_tokens_est=tools_schema_tokens_est,
+                            )
+                            call_history_messages = len(session.messages)
+                            call_history_tokens_est = _estimate_history_tokens(session.messages)
+                        if budget_warn and budget_ok:
+                            logger.warning(
+                                "cloud_budget_warning session=%s turn_budget=%s round=%d "
+                                "est_input_tokens=%d",
+                                session.id,
+                                turn_budget_id,
+                                round_idx + 1,
+                                est_hop_input_tokens,
+                            )
+                        if not budget_ok:
+                            blocked_reply = budget_block_reason or "Cloud token budget exceeded."
+                            return await _commit_turn_exit(
+                                blocked_reply,
+                                exit_status="routing_blocked",
+                            )
+
+                    async def _consume_provider_stream(
+                        _call_start: float = call_start,
+                        _text_parts: list[str] = text_parts,
+                        _tool_calls: list[ToolCall] = tool_calls,
+                    ) -> None:
+                        nonlocal call_usage, captured_thought_signature, ttft_ms, call_ttft_ms
+                        async for chunk in self.provider.stream_turn(
+                            messages=session.messages,
+                            tools=tools,
+                            system_prompt=system_prompt,
+                        ):
+                            if getattr(chunk, "thought_signature", None):
+                                captured_thought_signature = chunk.thought_signature
+                            if chunk.type == "text_delta" and chunk.text:
+                                now = time.perf_counter()
+                                if ttft_ms is None:
+                                    ttft_ms = (now - turn_start) * 1000.0
+                                if call_ttft_ms is None:
+                                    call_ttft_ms = (now - _call_start) * 1000.0
+                                _text_parts.append(chunk.text)
+                            elif chunk.type == "tool_call" and chunk.tool_call is not None:
+                                _tool_calls.append(chunk.tool_call)
+                            elif chunk.type == "done" and chunk.usage is not None:
+                                call_usage = chunk.usage
+
+                    try:
+                        await _await_with_watchdog(_consume_provider_stream())
+                        call_status = "ok"
+                    finally:
+                        call_ms = (time.perf_counter() - call_start) * 1000.0
+                        call_durations_ms.append(round(call_ms, 1))
+                        if call_usage is not None:
+                            call_usages.append(call_usage)
+                            if getattr(self.provider, "provider_name", "") == "gemini":
+                                self.router.record_cloud_usage(
+                                    turn_budget_id,
+                                    input_tokens=call_usage.input_tokens or 0,
+                                    output_tokens=call_usage.output_tokens or 0,
+                                )
+
+                        if (call_status == "ok" or call_usage is not None) and on_usage is not None:
+                            emitted_usage = call_usage or TokenUsage(
+                                input_tokens=est_hop_input_tokens,
+                                output_tokens=_estimate_tokens("".join(text_parts)),
+                            )
+                            with contextlib.suppress(Exception):
+                                res = on_usage(emitted_usage)
+                                if inspect.isawaitable(res):
+                                    await res
+
+                        logger.info(
+                            "model_call session=%s round=%d status=%s duration_ms=%.1f ttft_ms=%s "
+                            "history_messages=%d history_tokens_est=%d tools=%d "
+                            "input_tokens=%s output_tokens=%s thought_tokens=%s",
                             session.id,
                             round_idx + 1,
-                            est_cloud_in,
+                            call_status,
+                            call_ms,
+                            f"{call_ttft_ms:.1f}" if call_ttft_ms is not None else "null",
+                            call_history_messages,
+                            call_history_tokens_est,
+                            len(tools),
+                            call_usage.input_tokens if call_usage else None,
+                            call_usage.output_tokens if call_usage else None,
+                            call_usage.thought_tokens if call_usage else None,
                         )
-                    if not budget_ok:
-                        blocked_reply = budget_block_reason or "Cloud token budget exceeded."
-                        if on_text_delta is not None:
-                            await on_text_delta(blocked_reply)
-                        session.messages.append(Message(role="assistant", content=blocked_reply))
-                        status = "routing_blocked"
-                        return blocked_reply
 
-                try:
-                    async for chunk in self.provider.stream_turn(
-                        messages=session.messages,
-                        tools=tools,
-                        system_prompt=system_prompt,
-                    ):
-                        if getattr(chunk, "thought_signature", None):
-                            captured_thought_signature = chunk.thought_signature
-                        if chunk.type == "text_delta" and chunk.text:
-                            now = time.perf_counter()
-                            if ttft_ms is None:
-                                ttft_ms = (now - turn_start) * 1000.0
-                            if call_ttft_ms is None:
-                                call_ttft_ms = (now - call_start) * 1000.0
-                            text_parts.append(chunk.text)
-                        elif chunk.type == "tool_call" and chunk.tool_call is not None:
-                            tool_calls.append(chunk.tool_call)
-                        elif chunk.type == "done" and chunk.usage is not None:
-                            call_usage = chunk.usage
-                    call_status = "ok"
-                finally:
-                    call_ms = (time.perf_counter() - call_start) * 1000.0
-                    call_durations_ms.append(round(call_ms, 1))
-                    if call_usage is not None:
-                        call_usages.append(call_usage)
-                        if getattr(self.provider, "provider_name", "") == "gemini":
-                            self.router.record_cloud_usage(
-                                session.id,
-                                input_tokens=call_usage.input_tokens or 0,
-                                output_tokens=call_usage.output_tokens or 0,
+                    raw_turn_text = "".join(text_parts)
+
+                    if not tool_calls:
+                        turn_text = _dedupe_response_text(raw_turn_text)
+                        unrecovered_nodes = outcome_ledger.unrecovered_failures(mutating_only=True)
+                        provenance_failed = outcome_ledger.subagent_provenance_failed()
+                        if (
+                            unrecovered_nodes
+                            and not provenance_failed
+                            and (
+                                not _is_honest_failure_response(turn_text)
+                                or looks_like_unverified_success_claim(turn_text)
+                            )
+                        ):
+                            turn_text = _build_failed_turn_message_from_nodes(unrecovered_nodes)
+                        complete_ctx = await self.hook_pipeline.run_on_run_complete(
+                            HookContext(
+                                stage="on_run_complete",
+                                run_id=session.id,
+                                user_text=user_text,
+                                goal_verified=outcome_ledger.effective_goal_verified(),
+                                summary=turn_text,
+                                outcome_ledger=outcome_ledger,
+                            )
+                        )
+                        turn_text = complete_ctx.summary or turn_text
+
+                        return await _commit_turn_exit(
+                            turn_text,
+                            exit_status="ok",
+                            thought_signature=captured_thought_signature,
+                            stream_deltas=text_parts,
+                            raw_reply_for_stream=raw_turn_text,
+                        )
+
+                    ordered_calls = _prioritize_app_first_calls(tool_calls, user_text)
+                    assistant_tool_msg = Message(
+                        role="assistant",
+                        content="",
+                        tool_calls=ordered_calls,
+                        thought_signature=captured_thought_signature,
+                    )
+                    session.messages.append(assistant_tool_msg)
+
+                    executed_in_round: list[ToolCall] = []
+
+                    def _canonical_call_key(c: ToolCall) -> tuple[str, str]:
+                        return (
+                            (c.name or "").strip().lower(),
+                            _normalized_args_hash(c.arguments),
+                        )
+
+                    # Execute tool calls sequentially for mutating/stateful actions, while
+                    # batching ANY contiguous run of >= 2 strictly parallel-safe read-only calls
+                    # concurrently on demand (preserving exact callback and message order).
+                    prefetched_readonly: dict[
+                        int, tuple[Any, str, bool, bytes | None, str | None, float]
+                    ] = {}
+                    pre_hook_cache: dict[int, HookContext] = {}
+
+                    async def _exec_readonly_one(
+                        cand: ToolCall,
+                    ) -> tuple[Any, str, bool, bytes | None, str | None, float]:
+                        t0 = time.perf_counter()
+                        try:
+                            raw_r = await _await_with_watchdog(
+                                _execute_registry_call(cand.name, cand.arguments)
+                            )
+                            img_b: bytes | None = None
+                            img_m: str | None = None
+                            if isinstance(raw_r, dict) and "attachment" in raw_r:
+                                tool_att = raw_r["attachment"]
+                                if isinstance(tool_att, dict):
+                                    img_b = tool_att.get("data") or tool_att.get("bytes")
+                                    img_m = tool_att.get("mime_type", "image/png")
+                                clean_r = {k: v for k, v in raw_r.items() if k != "attachment"}
+                                out_s = _serialize_tool_output(clean_r)
+                            else:
+                                out_s = _serialize_tool_output(raw_r)
+                            return (
+                                raw_r,
+                                out_s,
+                                False,
+                                img_b,
+                                img_m,
+                                (time.perf_counter() - t0) * 1000.0,
+                            )
+                        except TimeoutError:
+                            raise
+                        except Exception as exc:
+                            return (
+                                None,
+                                f"Tool error: {exc}",
+                                True,
+                                None,
+                                None,
+                                (time.perf_counter() - t0) * 1000.0,
                             )
 
-                    logger.info(
-                        "model_call session=%s round=%d status=%s duration_ms=%.1f ttft_ms=%s "
-                        "history_messages=%d history_tokens_est=%d tools=%d "
-                        "input_tokens=%s output_tokens=%s thought_tokens=%s",
-                        session.id,
-                        round_idx + 1,
-                        call_status,
-                        call_ms,
-                        f"{call_ttft_ms:.1f}" if call_ttft_ms is not None else "null",
-                        call_history_messages,
-                        call_history_tokens_est,
-                        len(tools),
-                        call_usage.input_tokens if call_usage else None,
-                        call_usage.output_tokens if call_usage else None,
-                        call_usage.thought_tokens if call_usage else None,
-                    )
+                    for call_idx, call in enumerate(ordered_calls):
+                        executed_in_round.append(call)
+                        call_sig = _canonical_call_key(call)
 
-                raw_turn_text = "".join(text_parts)
-
-                if not tool_calls:
-                    turn_text = _dedupe_response_text(raw_turn_text)
-                    if unrecovered_failures and not _is_honest_failure_response(turn_text):
-                        turn_text = _build_failed_turn_message(unrecovered_failures)
-                    complete_ctx = await self.hook_pipeline.run_on_run_complete(
-                        HookContext(
-                            stage="on_run_complete",
-                            run_id=session.id,
-                            user_text=user_text,
-                            goal_verified=False if unrecovered_failures else None,
-                            summary=turn_text,
-                        )
-                    )
-                    turn_text = complete_ctx.summary or turn_text
-
-                    if on_text_delta is not None:
-                        if turn_text == raw_turn_text:
-                            for delta in text_parts:
-                                await on_text_delta(delta)
-                        elif turn_text:
-                            await on_text_delta(turn_text)
-
-                    session.messages.append(
-                        Message(
-                            role="assistant",
-                            content=turn_text,
-                            thought_signature=captured_thought_signature,
-                        )
-                    )
-                    mem_post_start = time.perf_counter()
-                    await self._run_memory_io(
-                        self.memory.append_daily_turn,
-                        session_id=session.id,
-                        user_text=user_text,
-                        assistant_text=turn_text,
-                        tool_calls=executed_tool_calls or None,
-                    )
-                    await self._post_turn_memory_hooks(
-                        session=session,
-                        user_text=user_text,
-                    )
-                    memory_ms += (time.perf_counter() - mem_post_start) * 1000.0
-                    session._last_turn_tool_calls = list(executed_tool_calls)  # type: ignore[attr-defined]
-                    status = "ok"
-                    return turn_text
-
-                ordered_calls = _prioritize_app_first_calls(tool_calls, user_text)
-                assistant_tool_msg = Message(
-                    role="assistant",
-                    content="",
-                    tool_calls=ordered_calls,
-                    thought_signature=captured_thought_signature,
-                )
-                session.messages.append(assistant_tool_msg)
-
-                executed_in_round: list[ToolCall] = []
-
-                def _canonical_call_key(c: ToolCall) -> tuple[str, str]:
-                    return (
-                        (c.name or "").strip().lower(),
-                        json.dumps(c.arguments or {}, sort_keys=True, default=str)[:240],
-                    )
-
-                # Execute tool calls sequentially for mutating/stateful actions, while
-                # batching ANY contiguous run of >= 2 strictly parallel-safe read-only calls
-                # concurrently on demand (preserving exact callback and message order).
-                prefetched_readonly: dict[
-                    int, tuple[Any, str, bool, bytes | None, str | None, float]
-                ] = {}
-                pre_hook_cache: dict[int, HookContext] = {}
-
-                async def _exec_readonly_one(
-                    cand: ToolCall,
-                ) -> tuple[Any, str, bool, bytes | None, str | None, float]:
-                    t0 = time.perf_counter()
-                    try:
-                        raw_r = await self.registry.execute(
-                            cand.name,
-                            cand.arguments,
-                            confirm=effective_confirm,
-                        )
-                        img_b: bytes | None = None
-                        img_m: str | None = None
-                        if isinstance(raw_r, dict) and "attachment" in raw_r:
-                            tool_att = raw_r["attachment"]
-                            if isinstance(tool_att, dict):
-                                img_b = tool_att.get("data") or tool_att.get("bytes")
-                                img_m = tool_att.get("mime_type", "image/png")
-                            clean_r = {k: v for k, v in raw_r.items() if k != "attachment"}
-                            out_s = _serialize_tool_output(clean_r)
-                        else:
-                            out_s = _serialize_tool_output(raw_r)
-                        return (
-                            raw_r,
-                            out_s,
-                            False,
-                            img_b,
-                            img_m,
-                            (time.perf_counter() - t0) * 1000.0,
-                        )
-                    except Exception as exc:
-                        return (
-                            None,
-                            f"Tool error: {exc}",
-                            True,
-                            None,
-                            None,
-                            (time.perf_counter() - t0) * 1000.0,
-                        )
-
-                for call_idx, call in enumerate(ordered_calls):
-                    executed_in_round.append(call)
-                    call_sig = _canonical_call_key(call)
-
-                    if call_idx not in prefetched_readonly and (call_idx + 1) < len(ordered_calls):
-                        parallel_candidates: list[tuple[int, ToolCall]] = []
-                        seen_in_run: dict[tuple[str, str], int] = {}
-                        for scan_idx in range(call_idx, len(ordered_calls)):
-                            cand = ordered_calls[scan_idx]
-                            cand_sig = _canonical_call_key(cand)
-                            if (
-                                self._is_parallel_safe_readonly_call(cand)
-                                and circuit_breaker.check_before_tool(cand.name, cand.arguments)
-                                is None
-                                and (
-                                    identical_failure_counts.get(cand_sig, 0)
-                                    + seen_in_run.get(cand_sig, 0)
+                        if call_idx not in prefetched_readonly and (call_idx + 1) < len(
+                            ordered_calls
+                        ):
+                            parallel_candidates: list[tuple[int, ToolCall]] = []
+                            seen_in_run: dict[tuple[str, str], int] = {}
+                            for scan_idx in range(call_idx, len(ordered_calls)):
+                                cand = ordered_calls[scan_idx]
+                                cand_sig = _canonical_call_key(cand)
+                                if (
+                                    self._is_parallel_safe_readonly_call(cand)
+                                    and circuit_breaker.check_before_tool(cand.name, cand.arguments)
+                                    is None
+                                    and (
+                                        identical_failure_counts.get(cand_sig, 0)
+                                        + seen_in_run.get(cand_sig, 0)
+                                    )
+                                    < 2
+                                ):
+                                    cand_pre_ctx = pre_hook_cache.get(scan_idx)
+                                    if cand_pre_ctx is None:
+                                        pre_hook_fn = self.hook_pipeline.run_before_tool_call
+                                        cand_pre_ctx = await pre_hook_fn(
+                                            HookContext(
+                                                stage="before_tool_call",
+                                                run_id=session.id,
+                                                user_text=user_text,
+                                                tool_name=cand.name,
+                                                arguments=dict(cand.arguments or {}),
+                                                tool_definition=next(
+                                                    (t for t in tools if t.name == cand.name), None
+                                                ),
+                                                interaction_mode=self.policy_engine.default_interaction_mode,
+                                                permission_mode=self.policy_engine.default_permission_mode,
+                                                workspace_root=workspace_root_path,
+                                            )
+                                        )
+                                        pre_hook_cache[scan_idx] = cand_pre_ctx
+                                    if cand_pre_ctx.blocked_payload is not None:
+                                        break
+                                    if cand_pre_ctx.arguments != (cand.arguments or {}):
+                                        cand = cand.model_copy(
+                                            update={"arguments": cand_pre_ctx.arguments}
+                                        )
+                                    parallel_candidates.append((scan_idx, cand))
+                                    seen_in_run[cand_sig] = seen_in_run.get(cand_sig, 0) + 1
+                                else:
+                                    break
+                            if len(parallel_candidates) >= 2:
+                                if on_tool_start is not None:
+                                    for _, cand in parallel_candidates:
+                                        await on_tool_start(cand)
+                                batch_t0 = time.perf_counter()
+                                gathered_ro = await asyncio.gather(
+                                    *(_exec_readonly_one(cand) for _, cand in parallel_candidates)
                                 )
-                                < 2
+                                tool_ms += (time.perf_counter() - batch_t0) * 1000.0
+                                for (orig_idx, _cand), item in zip(
+                                    parallel_candidates, gathered_ro, strict=True
+                                ):
+                                    prefetched_readonly[orig_idx] = item
+
+                        if call_idx in prefetched_readonly:
+                            cached_pre = pre_hook_cache.pop(call_idx, None)
+                            if cached_pre is not None and cached_pre.arguments != (
+                                call.arguments or {}
                             ):
-                                cand_pre_ctx = pre_hook_cache.get(scan_idx)
-                                if cand_pre_ctx is None:
-                                    cand_pre_ctx = await self.hook_pipeline.run_before_tool_call(
-                                        HookContext(
-                                            stage="before_tool_call",
-                                            run_id=session.id,
-                                            user_text=user_text,
-                                            tool_name=cand.name,
-                                            arguments=dict(cand.arguments or {}),
-                                            tool_definition=next(
-                                                (t for t in tools if t.name == cand.name), None
-                                            ),
-                                            interaction_mode=self.policy_engine.default_interaction_mode,
-                                            permission_mode=self.policy_engine.default_permission_mode,
+                                call = call.model_copy(update={"arguments": cached_pre.arguments})
+                            (
+                                raw_result,
+                                output,
+                                is_error,
+                                tool_image_bytes,
+                                tool_image_mime,
+                                _one_ms,
+                            ) = prefetched_readonly[call_idx]
+                            post_ro_ctx = await self.hook_pipeline.run_after_tool_call(
+                                HookContext(
+                                    stage="after_tool_call",
+                                    run_id=session.id,
+                                    user_text=user_text,
+                                    tool_name=call.name,
+                                    arguments=call.arguments or {},
+                                    raw_result=raw_result,
+                                    is_error=is_error,
+                                )
+                            )
+                            if post_ro_ctx.result_mutated and isinstance(
+                                post_ro_ctx.raw_result, dict
+                            ):
+                                raw_result = post_ro_ctx.raw_result
+                                if "attachment" in raw_result:
+                                    clean_result = {
+                                        k: v for k, v in raw_result.items() if k != "attachment"
+                                    }
+                                    output = _serialize_tool_output(clean_result)
+                                else:
+                                    output = _serialize_tool_output(raw_result)
+                            tools_executed += 1
+                            verifier_ms += _extract_verifier_ms(raw_result, output)
+
+                            raw_result, output, ro_unavail_abort = (
+                                _handle_adapter_unavailable_outcome(call, raw_result, output)
+                            )
+                            ro_transport_fail = _detect_transport_tool_failure(
+                                call, raw_result, output, is_error
+                            )
+                            ro_fail_info = _detect_tool_failure(call, raw_result, output, is_error)
+                            effective_ro_is_error = bool(is_error or ro_transport_fail is not None)
+
+                            executed_tool_calls.append(
+                                {
+                                    "name": call.name,
+                                    "arguments": call.arguments,
+                                    "risk_level": self._tool_risk_level(call.name, call.arguments),
+                                    "is_error": effective_ro_is_error,
+                                }
+                            )
+                            rolling_transport_failures.append(ro_transport_fail is not None)
+                            if ro_transport_fail is not None:
+                                fail_count = identical_failure_counts.get(call_sig, 0) + 1
+                                identical_failure_counts[call_sig] = fail_count
+                                if (
+                                    fail_count >= 2
+                                    and not is_error
+                                    and isinstance(raw_result, dict)
+                                    and "anti_loop_hint" not in raw_result
+                                ):
+                                    raw_result = dict(raw_result)
+                                    raw_result["anti_loop_hint"] = (
+                                        f"'{call.name}' has failed {fail_count} times with "
+                                        "identical arguments. Change strategy immediately or "
+                                        "report honestly."
+                                    )
+                                    if "attachment" in raw_result:
+                                        clean_result = {
+                                            k: v for k, v in raw_result.items() if k != "attachment"
+                                        }
+                                        output = _serialize_tool_output(clean_result)
+                                    else:
+                                        output = _serialize_tool_output(raw_result)
+                            else:
+                                identical_failure_counts.pop(call_sig, None)
+
+                            _record_ledger_attempt(call, raw_result, output, is_error, ro_fail_info)
+                            circuit_breaker.record_outcome(
+                                call.name,
+                                call.arguments,
+                                result=raw_result,
+                                is_error=effective_ro_is_error,
+                                state_diff=None,
+                            )
+                            if on_tool_end is not None:
+                                await on_tool_end(call, output, effective_ro_is_error)
+                            tool_msg = Message(
+                                role="tool",
+                                content=output,
+                                tool_call_id=call.id,
+                                tool_name=call.name,
+                                is_error=is_error,
+                                image_bytes=tool_image_bytes,
+                                image_mime_type=tool_image_mime,
+                            )
+                            self.working_memory.tag_tool_artifact(
+                                tool_msg,
+                                turn_number=session.turn_count,
+                            )
+                            session.messages.append(tool_msg)
+                            if ro_unavail_abort is not None:
+                                assistant_tool_msg.tool_calls = list(executed_in_round)
+                                return await _commit_turn_exit(
+                                    ro_unavail_abort,
+                                    exit_status="adapter_unavailable",
+                                )
+                            if ro_transport_fail is not None and (
+                                _rolling_window_tripped()
+                                or identical_failure_counts.get(call_sig, 0) >= 3
+                            ):
+                                assistant_tool_msg.tool_calls = list(executed_in_round)
+                                last_err = str(
+                                    ro_transport_fail.get("detail")
+                                    or ro_transport_fail.get("reason")
+                                    or "error"
+                                )
+                                abort_reply = (
+                                    f"Stopped immediately because tool failures tripped the "
+                                    f"circuit breaker on `{call.name}` "
+                                    f"({sum(rolling_transport_failures)}/"
+                                    f"{len(rolling_transport_failures)} recent calls failed). "
+                                    f"Last error: {last_err}"
+                                )
+                                return await _commit_turn_exit(
+                                    abort_reply,
+                                    exit_status="stall_aborted",
+                                )
+                            continue
+
+                        # Hard click / snapshot-failure circuit breaker & shared HookPipeline guards
+                        call_norm_pre = (call.name or "").strip().lower()
+                        is_snapshot_call = call_norm_pre in {"ui_snapshot", "os.ui_snapshot"}
+                        pre_tool_ctx = pre_hook_cache.pop(call_idx, None)
+                        if pre_tool_ctx is None:
+                            pre_tool_ctx = await self.hook_pipeline.run_before_tool_call(
+                                HookContext(
+                                    stage="before_tool_call",
+                                    run_id=session.id,
+                                    user_text=user_text,
+                                    tool_name=call.name,
+                                    arguments=dict(call.arguments or {}),
+                                    tool_definition=next(
+                                        (t for t in tools if t.name == call.name), None
+                                    ),
+                                    interaction_mode=self.policy_engine.default_interaction_mode,
+                                    permission_mode=self.policy_engine.default_permission_mode,
+                                    workspace_root=workspace_root_path,
+                                )
+                            )
+                        if pre_tool_ctx.arguments != (call.arguments or {}):
+                            call = call.model_copy(update={"arguments": pre_tool_ctx.arguments})
+                        blocked_payload = pre_tool_ctx.blocked_payload
+                        if blocked_payload is None:
+                            blocked_payload = circuit_breaker.check_before_tool(
+                                call.name, call.arguments
+                            )
+                        if (
+                            blocked_payload is None
+                            and identical_failure_counts.get(call_sig, 0) >= 2
+                        ):
+                            blocked_payload = {
+                                "ok": False,
+                                "status": "blocked_repeated_failure",
+                                "error": "repeated_identical_failure",
+                                "reason": (
+                                    f"Tool '{call.name}' already failed twice consecutively with "
+                                    "identical arguments in this turn."
+                                ),
+                                "hint": (
+                                    "Do NOT repeat the same failing call again. Switch to a "
+                                    "different tool, refresh state with ui_snapshot(), adjust "
+                                    "arguments, or report the blocker honestly to the user."
+                                ),
+                            }
+                        if (
+                            blocked_payload is None
+                            and is_snapshot_call
+                            and consecutive_identical_snapshots >= 2
+                            and last_snapshot_sig is not None
+                            and last_snapshot_sig[:3]
+                            == (
+                                str((call.arguments or {}).get("app_name") or "").strip().lower(),
+                                bool((call.arguments or {}).get("include_ocr")),
+                                bool((call.arguments or {}).get("interactive_only")),
+                            )
+                        ):
+                            blocked_payload = {
+                                "ok": False,
+                                "status": "blocked_repeated_snapshot",
+                                "error": "consecutive_snapshot_spin",
+                                "reason": (
+                                    "ui_snapshot() returned identical state "
+                                    f"{consecutive_identical_snapshots} times with no intervening "
+                                    "action."
+                                ),
+                                "hint": (
+                                    "Do NOT call ui_snapshot() again. Act on an existing ref "
+                                    "(b#/e#/o#), escalate to locate_visual_target(), navigate via "
+                                    "open_url(), or report the blocker honestly."
+                                ),
+                            }
+                        if blocked_payload is not None:
+                            is_plan_block = bool(
+                                pre_tool_ctx.policy_decision is not None
+                                and pre_tool_ctx.policy_decision.blocked_by_plan_mode
+                            )
+                            if on_tool_start is not None:
+                                await on_tool_start(call)
+                            output = _serialize_tool_output(blocked_payload)
+                            if on_tool_end is not None:
+                                await on_tool_end(call, output, not is_plan_block)
+                            tool_msg = Message(
+                                role="tool",
+                                content=output,
+                                tool_call_id=call.id,
+                                tool_name=call.name,
+                                is_error=not is_plan_block,
+                            )
+                            self.working_memory.tag_tool_artifact(
+                                tool_msg,
+                                turn_number=session.turn_count,
+                            )
+                            session.messages.append(tool_msg)
+                            if not is_plan_block:
+                                _record_ledger_attempt(
+                                    call,
+                                    blocked_payload,
+                                    output,
+                                    True,
+                                    {
+                                        "tool": call.name,
+                                        "reason": str(
+                                            blocked_payload.get("error")
+                                            or "blocked_by_circuit_breaker"
+                                        ),
+                                        "detail": str(blocked_payload.get("reason") or ""),
+                                    },
+                                    blocked=True,
+                                )
+                            continue
+
+                        launch_info = _extract_launch_target(call.name, call.arguments)
+                        raw_url_arg = str(
+                            (call.arguments or {}).get("url")
+                            or (call.arguments or {}).get("target")
+                            or ""
+                        ).strip()
+                        is_deep_url_call = (
+                            launch_info is not None
+                            and launch_info[0] == "url"
+                            and _is_deep_web_url(raw_url_arg)
+                        )
+                        dedup_key = (
+                            _canonical_deep_url_key(launch_info[1], raw_url_arg)
+                            if is_deep_url_call and launch_info is not None and launch_info[1]
+                            else (launch_info[1] if launch_info is not None else "")
+                        )
+
+                        # Per-turn single-target launch deduplication
+                        if launch_info is not None:
+                            launch_kind, norm_target = launch_info
+                            if dedup_key and dedup_key in launched_targets_in_turn:
+                                if on_tool_start is not None:
+                                    await on_tool_start(call)
+                                dedup_result = {
+                                    "ok": True,
+                                    "status": "deduplicated",
+                                    "deduplicated": True,
+                                    "target": norm_target,
+                                    "original_launch": launched_targets_in_turn[dedup_key],
+                                    "message": (
+                                        f"Target '{norm_target}' was already launched or focused "
+                                        "in this turn; skipped duplicate launch."
+                                    ),
+                                }
+                                output = _serialize_tool_output(dedup_result)
+                                if on_tool_end is not None:
+                                    await on_tool_end(call, output, False)
+                                tool_msg = Message(
+                                    role="tool",
+                                    content=output,
+                                    tool_call_id=call.id,
+                                    tool_name=call.name,
+                                    is_error=False,
+                                )
+                                self.working_memory.tag_tool_artifact(
+                                    tool_msg,
+                                    turn_number=session.turn_count,
+                                )
+                                session.messages.append(tool_msg)
+                                continue
+
+                        if on_tool_start is not None:
+                            await on_tool_start(call)
+                        is_error = False
+                        tool_image_bytes = None
+                        tool_image_mime = None
+                        raw_result: Any = None
+                        handled_via_app_first = False
+
+                        should_capture_diff = is_state_diff_tool(call.name, call.arguments)
+                        should_include_media = self._should_include_media_for_call(
+                            call.name, call.arguments
+                        )
+                        is_custom_scheme_url = call.name.strip().lower() in {
+                            "open_url",
+                            "os.open_url",
+                        } and is_custom_protocol_uri(raw_url_arg)
+                        before_state = (
+                            await self._capture_desktop_state(
+                                allow_live_cdp=not is_custom_scheme_url,
+                                include_media=should_include_media,
+                            )
+                            if should_capture_diff
+                            else None
+                        )
+
+                        # Installed-App-First redirect for root/shorthand URLs without explicit
+                        # browser request.
+                        if launch_info is not None:
+                            launch_kind, norm_target = launch_info
+                            if (
+                                launch_kind == "url"
+                                and not is_deep_url_call
+                                and norm_target
+                                and norm_target not in failed_app_targets_in_turn
+                                and not _user_explicitly_requested_browser(
+                                    user_text, call.arguments
+                                )
+                                and self._has_tool("open_or_focus_app")
+                            ):
+                                t_start = time.perf_counter()
+                                try:
+                                    mutating_tool_ran_in_turn = True
+                                    app_res = await _await_with_watchdog(
+                                        _execute_registry_call(
+                                            "open_or_focus_app",
+                                            {"app_name": norm_target},
                                         )
                                     )
-                                    pre_hook_cache[scan_idx] = cand_pre_ctx
-                                if cand_pre_ctx.blocked_payload is not None:
-                                    break
-                                if cand_pre_ctx.arguments != (cand.arguments or {}):
-                                    cand = cand.model_copy(
-                                        update={"arguments": cand_pre_ctx.arguments}
-                                    )
-                                parallel_candidates.append((scan_idx, cand))
-                                seen_in_run[cand_sig] = seen_in_run.get(cand_sig, 0) + 1
-                            else:
-                                break
-                        if len(parallel_candidates) >= 2:
-                            if on_tool_start is not None:
-                                for _, cand in parallel_candidates:
-                                    await on_tool_start(cand)
-                            batch_t0 = time.perf_counter()
-                            gathered_ro = await asyncio.gather(
-                                *(_exec_readonly_one(cand) for _, cand in parallel_candidates)
-                            )
-                            tool_ms += (time.perf_counter() - batch_t0) * 1000.0
-                            for (orig_idx, _cand), item in zip(
-                                parallel_candidates, gathered_ro, strict=True
-                            ):
-                                prefetched_readonly[orig_idx] = item
+                                    tool_ms += (time.perf_counter() - t_start) * 1000.0
+                                    tools_executed += 1
+                                    app_out = _serialize_tool_output(app_res)
+                                    verifier_ms += _extract_verifier_ms(app_res, app_out)
+                                    if _detect_tool_failure(call, app_res, app_out, False) is None:
+                                        raw_result = app_res
+                                        output = app_out
+                                        handled_via_app_first = True
+                                        app_args = {"app_name": norm_target}
+                                        executed_tool_calls.append(
+                                            {
+                                                "name": "open_or_focus_app",
+                                                "arguments": app_args,
+                                                "risk_level": self._tool_risk_level(
+                                                    "open_or_focus_app", app_args
+                                                ),
+                                            }
+                                        )
+                                        launched_targets_in_turn[dedup_key or norm_target] = {
+                                            "tool": "open_or_focus_app",
+                                            "kind": "app",
+                                            "target": norm_target,
+                                        }
+                                    else:
+                                        failed_app_targets_in_turn.add(norm_target)
+                                except TimeoutError:
+                                    raise
+                                except Exception:
+                                    tool_ms += (time.perf_counter() - t_start) * 1000.0
+                                    tools_executed += 1
+                                    failed_app_targets_in_turn.add(norm_target)
 
-                    if call_idx in prefetched_readonly:
-                        cached_pre = pre_hook_cache.pop(call_idx, None)
-                        if cached_pre is not None and cached_pre.arguments != (
-                            call.arguments or {}
-                        ):
-                            call = call.model_copy(update={"arguments": cached_pre.arguments})
-                        (
-                            raw_result,
-                            output,
-                            is_error,
-                            tool_image_bytes,
-                            tool_image_mime,
-                            _one_ms,
-                        ) = prefetched_readonly[call_idx]
-                        post_ro_ctx = await self.hook_pipeline.run_after_tool_call(
+                        if not handled_via_app_first:
+                            if self._is_call_mutating(call.name, call.arguments):
+                                mutating_tool_ran_in_turn = True
+                            executed_tool_calls.append(
+                                {
+                                    "name": call.name,
+                                    "arguments": call.arguments,
+                                    "risk_level": self._tool_risk_level(call.name, call.arguments),
+                                }
+                            )
+                            t_start = time.perf_counter()
+                            try:
+                                raw_result = await _await_with_watchdog(
+                                    _execute_registry_call(call.name, call.arguments)
+                                )
+                                if isinstance(raw_result, dict) and "attachment" in raw_result:
+                                    tool_att = raw_result["attachment"]
+                                    if isinstance(tool_att, dict):
+                                        tool_image_bytes = tool_att.get("data") or tool_att.get(
+                                            "bytes"
+                                        )
+                                        tool_image_mime = tool_att.get("mime_type", "image/png")
+                                    clean_result = {
+                                        k: v for k, v in raw_result.items() if k != "attachment"
+                                    }
+                                    output = _serialize_tool_output(clean_result)
+                                else:
+                                    output = _serialize_tool_output(raw_result)
+                                verifier_ms += _extract_verifier_ms(raw_result, output)
+                            except TimeoutError:
+                                raise
+                            except Exception as exc:
+                                is_error = True
+                                output = f"Tool error: {exc}"
+                            finally:
+                                tool_ms += (time.perf_counter() - t_start) * 1000.0
+                                tools_executed += 1
+
+                            if launch_info is not None:
+                                launch_kind, norm_target = launch_info
+                                if norm_target:
+                                    if (
+                                        not is_error
+                                        and _detect_tool_failure(call, raw_result, output, is_error)
+                                        is None
+                                    ):
+                                        launched_targets_in_turn[dedup_key or norm_target] = {
+                                            "tool": call.name,
+                                            "kind": launch_kind,
+                                            "target": norm_target,
+                                        }
+                                    elif launch_kind == "app":
+                                        failed_app_targets_in_turn.add(norm_target)
+
+                        # Capture post-action desktop/CDP/media state_diff and update breaker
+                        merged_state_diff: dict[str, Any] | None = None
+                        if should_capture_diff:
+                            after_allow_live_cdp = not (
+                                is_custom_scheme_url
+                                or (
+                                    isinstance(raw_result, dict)
+                                    and str(raw_result.get("resolution_layer") or "")
+                                    .strip()
+                                    .lower()
+                                    in {"url_protocol", "custom_protocol"}
+                                )
+                            )
+                            after_state = await self._capture_desktop_state(
+                                allow_live_cdp=after_allow_live_cdp,
+                                include_media=should_include_media,
+                            )
+                            captured_diff = (
+                                compute_state_diff(before_state, after_state)
+                                if (before_state is not None or after_state is not None)
+                                else None
+                            )
+                            merged_state_diff = merge_tool_state_diff(captured_diff, raw_result)
+                            if (
+                                merged_state_diff is not None
+                                and not is_error
+                                and isinstance(raw_result, dict)
+                                and ("state_diff" not in raw_result or captured_diff is not None)
+                            ):
+                                raw_result = dict(raw_result)
+                                raw_result["state_diff"] = merged_state_diff
+                                if "attachment" in raw_result:
+                                    clean_result = {
+                                        k: v for k, v in raw_result.items() if k != "attachment"
+                                    }
+                                    output = _serialize_tool_output(clean_result)
+                                else:
+                                    output = _serialize_tool_output(raw_result)
+
+                        # Run shared HookPipeline after_tool_call stage
+                        post_tool_ctx = await self.hook_pipeline.run_after_tool_call(
                             HookContext(
                                 stage="after_tool_call",
                                 run_id=session.id,
@@ -2103,10 +3103,13 @@ class AgentLoop:
                                 arguments=call.arguments or {},
                                 raw_result=raw_result,
                                 is_error=is_error,
+                                state_diff=merged_state_diff,
                             )
                         )
-                        if post_ro_ctx.result_mutated and isinstance(post_ro_ctx.raw_result, dict):
-                            raw_result = post_ro_ctx.raw_result
+                        if post_tool_ctx.result_mutated and isinstance(
+                            post_tool_ctx.raw_result, dict
+                        ):
+                            raw_result = post_tool_ctx.raw_result
                             if "attachment" in raw_result:
                                 clean_result = {
                                     k: v for k, v in raw_result.items() if k != "attachment"
@@ -2114,37 +3117,27 @@ class AgentLoop:
                                 output = _serialize_tool_output(clean_result)
                             else:
                                 output = _serialize_tool_output(raw_result)
-                        tools_executed += 1
-                        verifier_ms += _extract_verifier_ms(raw_result, output)
-                        executed_tool_calls.append(
-                            {
-                                "name": call.name,
-                                "arguments": call.arguments,
-                                "risk_level": self._tool_risk_level(call.name, call.arguments),
-                                "is_error": bool(is_error),
-                            }
+
+                        raw_result, output, seq_unavail_abort = _handle_adapter_unavailable_outcome(
+                            call, raw_result, output
                         )
-                        ro_fail_info = (
-                            _detect_tool_failure(call, raw_result, output, is_error)
-                            if not is_error
-                            else {
-                                "tool": call.name,
-                                "reason": "tool_error",
-                                "detail": output.strip()[:240],
-                            }
+
+                        # Transport-level failure tracking for circuit breakers (strictly
+                        # is_error == True or top-level ok == False / success == False).
+                        transport_fail_info = _detect_transport_tool_failure(
+                            call, raw_result, output, is_error
                         )
-                        if ro_fail_info is not None:
+                        step_failure_info = _detect_tool_failure(call, raw_result, output, is_error)
+                        effective_is_error = bool(is_error or transport_fail_info is not None)
+                        rolling_transport_failures.append(transport_fail_info is not None)
+
+                        if transport_fail_info is not None:
                             fail_count = identical_failure_counts.get(call_sig, 0) + 1
                             identical_failure_counts[call_sig] = fail_count
-                            if call_sig[0] == last_failed_tool_name:
-                                consecutive_same_tool_failures += 1
-                            else:
-                                last_failed_tool_name = call_sig[0]
-                                consecutive_same_tool_failures = 1
                             if (
-                                fail_count >= 2
-                                and not is_error
+                                not is_error
                                 and isinstance(raw_result, dict)
+                                and fail_count >= 2
                                 and "anti_loop_hint" not in raw_result
                             ):
                                 raw_result = dict(raw_result)
@@ -2161,17 +3154,68 @@ class AgentLoop:
                                     output = _serialize_tool_output(raw_result)
                         else:
                             identical_failure_counts.pop(call_sig, None)
-                            last_failed_tool_name = None
-                            consecutive_same_tool_failures = 0
+
+                        # Detect consecutive identical no-progress ui_snapshot spins
+                        if is_snapshot_call:
+                            snap_sig = (
+                                snapshot_progress_signature(call.arguments, raw_result)
+                                if not is_error and isinstance(raw_result, dict)
+                                else None
+                            )
+                            if snap_sig is not None and snap_sig == last_snapshot_sig:
+                                consecutive_identical_snapshots += 1
+                                if (
+                                    consecutive_identical_snapshots >= 2
+                                    and isinstance(raw_result, dict)
+                                    and "anti_loop_hint" not in raw_result
+                                ):
+                                    raw_result = dict(raw_result)
+                                    raw_result["no_progress_snapshot_streak"] = (
+                                        consecutive_identical_snapshots
+                                    )
+                                    raw_result["anti_loop_hint"] = (
+                                        "ui_snapshot returned identical state twice with no "
+                                        "intervening action. Do NOT call ui_snapshot again—act on "
+                                        "an existing ref (b#/e#/o#), escalate to "
+                                        "locate_visual_target, navigate via open_url, or report "
+                                        "the blocker."
+                                    )
+                                    if "attachment" in raw_result:
+                                        clean_result = {
+                                            k: v for k, v in raw_result.items() if k != "attachment"
+                                        }
+                                        output = _serialize_tool_output(clean_result)
+                                    else:
+                                        output = _serialize_tool_output(raw_result)
+                            elif snap_sig is not None:
+                                last_snapshot_sig = snap_sig
+                                consecutive_identical_snapshots = 1
+                            else:
+                                last_snapshot_sig = None
+                                consecutive_identical_snapshots = 0
+                        elif self._is_call_mutating(call.name, call.arguments) or call_norm_pre in {
+                            "locate_visual_target",
+                            "os.locate_visual_target",
+                        }:
+                            last_snapshot_sig = None
+                            consecutive_identical_snapshots = 0
+
+                        _record_ledger_attempt(
+                            call, raw_result, output, is_error, step_failure_info
+                        )
                         circuit_breaker.record_outcome(
                             call.name,
                             call.arguments,
                             result=raw_result,
-                            is_error=is_error,
-                            state_diff=None,
+                            is_error=effective_is_error,
+                            state_diff=merged_state_diff,
                         )
+
                         if on_tool_end is not None:
-                            await on_tool_end(call, output, is_error)
+                            await on_tool_end(call, output, effective_is_error)
+                        if executed_tool_calls:
+                            executed_tool_calls[-1]["is_error"] = effective_is_error
+
                         tool_msg = Message(
                             role="tool",
                             content=output,
@@ -2186,659 +3230,126 @@ class AgentLoop:
                             turn_number=session.turn_count,
                         )
                         session.messages.append(tool_msg)
-                        ro_unavail_msg = _detect_adapter_unavailable(raw_result, output)
-                        if ro_unavail_msg is not None:
-                            assistant_tool_msg.tool_calls = list(executed_in_round)
-                            abort_reply = (
-                                "Stopped immediately because the requested adapter is "
-                                f"unavailable: {ro_unavail_msg}"
-                            )
-                            if on_text_delta is not None:
-                                await on_text_delta(abort_reply)
-                            session.messages.append(Message(role="assistant", content=abort_reply))
-                            mem_post_start = time.perf_counter()
-                            await self._run_memory_io(
-                                self.memory.append_daily_turn,
-                                session_id=session.id,
-                                user_text=user_text,
-                                assistant_text=abort_reply,
-                                tool_calls=executed_tool_calls or None,
-                            )
-                            await self._post_turn_memory_hooks(
-                                session=session,
-                                user_text=user_text,
-                            )
-                            memory_ms += (time.perf_counter() - mem_post_start) * 1000.0
-                            session._last_turn_tool_calls = list(executed_tool_calls)  # type: ignore[attr-defined]
-                            status = "adapter_unavailable"
-                            return abort_reply
-                        if ro_fail_info is not None and consecutive_same_tool_failures >= 3:
-                            assistant_tool_msg.tool_calls = list(executed_in_round)
-                            last_err = str(
-                                ro_fail_info.get("detail") or ro_fail_info.get("reason") or "error"
-                            )
-                            abort_reply = (
-                                f"Stopped immediately because tool `{call.name}` failed "
-                                f"{consecutive_same_tool_failures} times in a row. "
-                                f"Last error: {last_err}"
-                            )
-                            if on_text_delta is not None:
-                                await on_text_delta(abort_reply)
-                            session.messages.append(Message(role="assistant", content=abort_reply))
-                            mem_post_start = time.perf_counter()
-                            await self._run_memory_io(
-                                self.memory.append_daily_turn,
-                                session_id=session.id,
-                                user_text=user_text,
-                                assistant_text=abort_reply,
-                                tool_calls=executed_tool_calls or None,
-                            )
-                            await self._post_turn_memory_hooks(
-                                session=session,
-                                user_text=user_text,
-                            )
-                            memory_ms += (time.perf_counter() - mem_post_start) * 1000.0
-                            session._last_turn_tool_calls = list(executed_tool_calls)  # type: ignore[attr-defined]
-                            status = "stall_aborted"
-                            return abort_reply
-                        continue
 
-                    # Hard click / snapshot-failure circuit breaker & shared HookPipeline guards
-                    call_norm_pre = (call.name or "").strip().lower()
-                    is_snapshot_call = call_norm_pre in {"ui_snapshot", "os.ui_snapshot"}
-                    pre_tool_ctx = pre_hook_cache.pop(call_idx, None)
-                    if pre_tool_ctx is None:
-                        pre_tool_ctx = await self.hook_pipeline.run_before_tool_call(
-                            HookContext(
-                                stage="before_tool_call",
-                                run_id=session.id,
-                                user_text=user_text,
-                                tool_name=call.name,
-                                arguments=dict(call.arguments or {}),
-                                tool_definition=next(
-                                    (t for t in tools if t.name == call.name), None
-                                ),
-                                interaction_mode=self.policy_engine.default_interaction_mode,
-                                permission_mode=self.policy_engine.default_permission_mode,
-                            )
-                        )
-                    if pre_tool_ctx.arguments != (call.arguments or {}):
-                        call = call.model_copy(update={"arguments": pre_tool_ctx.arguments})
-                    blocked_payload = pre_tool_ctx.blocked_payload
-                    if blocked_payload is None:
-                        blocked_payload = circuit_breaker.check_before_tool(
-                            call.name, call.arguments
-                        )
-                    if blocked_payload is None and identical_failure_counts.get(call_sig, 0) >= 2:
-                        blocked_payload = {
-                            "ok": False,
-                            "status": "blocked_repeated_failure",
-                            "error": "repeated_identical_failure",
-                            "reason": (
-                                f"Tool '{call.name}' already failed twice consecutively with "
-                                "identical arguments in this turn."
-                            ),
-                            "hint": (
-                                "Do NOT repeat the same failing call again. Switch to a different "
-                                "tool, refresh state with ui_snapshot(), adjust arguments, or "
-                                "report the blocker honestly to the user."
-                            ),
-                        }
-                    if (
-                        blocked_payload is None
-                        and is_snapshot_call
-                        and consecutive_identical_snapshots >= 2
-                        and last_snapshot_sig is not None
-                        and last_snapshot_sig[:3]
-                        == (
-                            str((call.arguments or {}).get("app_name") or "").strip().lower(),
-                            bool((call.arguments or {}).get("include_ocr")),
-                            bool((call.arguments or {}).get("interactive_only")),
-                        )
-                    ):
-                        blocked_payload = {
-                            "ok": False,
-                            "status": "blocked_repeated_snapshot",
-                            "error": "consecutive_snapshot_spin",
-                            "reason": (
-                                "ui_snapshot() returned identical state "
-                                f"{consecutive_identical_snapshots} times with no intervening "
-                                "action."
-                            ),
-                            "hint": (
-                                "Do NOT call ui_snapshot() again. Act on an existing ref "
-                                "(b#/e#/o#), escalate to locate_visual_target(), navigate via "
-                                "open_url(), or report the blocker honestly."
-                            ),
-                        }
-                    if blocked_payload is not None:
-                        is_plan_block = bool(
-                            pre_tool_ctx.policy_decision is not None
-                            and pre_tool_ctx.policy_decision.blocked_by_plan_mode
-                        )
-                        if on_tool_start is not None:
-                            await on_tool_start(call)
-                        output = _serialize_tool_output(blocked_payload)
-                        if on_tool_end is not None:
-                            await on_tool_end(call, output, not is_plan_block)
-                        tool_msg = Message(
-                            role="tool",
-                            content=output,
-                            tool_call_id=call.id,
-                            tool_name=call.name,
-                            is_error=not is_plan_block,
-                        )
-                        self.working_memory.tag_tool_artifact(
-                            tool_msg,
-                            turn_number=session.turn_count,
-                        )
-                        session.messages.append(tool_msg)
-                        if not is_plan_block and _is_mutating_tool(call.name, call.arguments):
-                            unrecovered_failures[_tool_target_key(call.name, call.arguments)] = {
-                                "tool": call.name,
-                                "reason": "blocked_by_circuit_breaker",
-                                "detail": str(blocked_payload.get("reason") or ""),
-                            }
-                        continue
-
-                    launch_info = _extract_launch_target(call.name, call.arguments)
-                    raw_url_arg = str(
-                        (call.arguments or {}).get("url")
-                        or (call.arguments or {}).get("target")
-                        or ""
-                    ).strip()
-                    is_deep_url_call = (
-                        launch_info is not None
-                        and launch_info[0] == "url"
-                        and _is_deep_web_url(raw_url_arg)
-                    )
-                    dedup_key = (
-                        _canonical_deep_url_key(launch_info[1], raw_url_arg)
-                        if is_deep_url_call and launch_info is not None and launch_info[1]
-                        else (launch_info[1] if launch_info is not None else "")
-                    )
-
-                    # Fix 2: Per-turn single-target launch deduplication (deep URLs use full
-                    # path+query keys so navigating to a deep link inside an already-focused
-                    # PWA is never mistakenly deduplicated against open_or_focus_app).
-                    if launch_info is not None:
-                        launch_kind, norm_target = launch_info
-                        if dedup_key and dedup_key in launched_targets_in_turn:
-                            if on_tool_start is not None:
-                                await on_tool_start(call)
-                            dedup_result = {
-                                "ok": True,
-                                "status": "deduplicated",
-                                "deduplicated": True,
-                                "target": norm_target,
-                                "original_launch": launched_targets_in_turn[dedup_key],
-                                "message": (
-                                    f"Target '{norm_target}' was already launched or focused in "
-                                    "this turn; skipped duplicate launch."
-                                ),
-                            }
-                            output = _serialize_tool_output(dedup_result)
-                            if on_tool_end is not None:
-                                await on_tool_end(call, output, False)
-                            tool_msg = Message(
-                                role="tool",
-                                content=output,
-                                tool_call_id=call.id,
-                                tool_name=call.name,
-                                is_error=False,
-                            )
-                            self.working_memory.tag_tool_artifact(
-                                tool_msg,
-                                turn_number=session.turn_count,
-                            )
-                            session.messages.append(tool_msg)
-                            continue
-
-                    if on_tool_start is not None:
-                        await on_tool_start(call)
-                    is_error = False
-                    tool_image_bytes = None
-                    tool_image_mime = None
-                    raw_result: Any = None
-                    handled_via_app_first = False
-
-                    should_capture_diff = is_state_diff_tool(call.name, call.arguments)
-                    should_include_media = self._should_include_media_for_call(
-                        call.name, call.arguments
-                    )
-                    is_custom_scheme_url = call.name.strip().lower() in {
-                        "open_url",
-                        "os.open_url",
-                    } and is_custom_protocol_uri(raw_url_arg)
-                    before_state = (
-                        await self._capture_desktop_state(
-                            allow_live_cdp=not is_custom_scheme_url,
-                            include_media=should_include_media,
-                        )
-                        if should_capture_diff
-                        else None
-                    )
-
-                    # Fix 2: Installed-App-First redirect for root/shorthand URLs without explicit
-                    # browser request; deep URLs flow directly into open_url so Layer-3 CDP can
-                    # navigate inside an installed Chromium PWA.
-                    if launch_info is not None:
-                        launch_kind, norm_target = launch_info
-                        if (
-                            launch_kind == "url"
-                            and not is_deep_url_call
-                            and norm_target
-                            and norm_target not in failed_app_targets_in_turn
-                            and not _user_explicitly_requested_browser(user_text, call.arguments)
-                            and self._has_tool("open_or_focus_app")
-                        ):
-                            t_start = time.perf_counter()
-                            try:
-                                app_res = await self.registry.execute(
-                                    "open_or_focus_app",
-                                    {"app_name": norm_target},
-                                    confirm=effective_confirm,
-                                )
-                                tool_ms += (time.perf_counter() - t_start) * 1000.0
-                                tools_executed += 1
-                                app_out = _serialize_tool_output(app_res)
-                                verifier_ms += _extract_verifier_ms(app_res, app_out)
-                                if _detect_tool_failure(call, app_res, app_out, False) is None:
-                                    raw_result = app_res
-                                    output = app_out
-                                    handled_via_app_first = True
-                                    app_args = {"app_name": norm_target}
-                                    executed_tool_calls.append(
-                                        {
-                                            "name": "open_or_focus_app",
-                                            "arguments": app_args,
-                                            "risk_level": self._tool_risk_level(
-                                                "open_or_focus_app", app_args
-                                            ),
-                                        }
-                                    )
-                                    launched_targets_in_turn[dedup_key or norm_target] = {
-                                        "tool": "open_or_focus_app",
-                                        "kind": "app",
-                                        "target": norm_target,
-                                    }
-                                else:
-                                    failed_app_targets_in_turn.add(norm_target)
-                            except Exception:
-                                tool_ms += (time.perf_counter() - t_start) * 1000.0
-                                tools_executed += 1
-                                failed_app_targets_in_turn.add(norm_target)
-
-                    if not handled_via_app_first:
-                        executed_tool_calls.append(
-                            {
-                                "name": call.name,
-                                "arguments": call.arguments,
-                                "risk_level": self._tool_risk_level(call.name, call.arguments),
-                            }
-                        )
-                        t_start = time.perf_counter()
-                        try:
-                            raw_result = await self.registry.execute(
-                                call.name,
-                                call.arguments,
-                                confirm=effective_confirm,
-                            )
-                            if isinstance(raw_result, dict) and "attachment" in raw_result:
-                                tool_att = raw_result["attachment"]
-                                if isinstance(tool_att, dict):
-                                    tool_image_bytes = tool_att.get("data") or tool_att.get("bytes")
-                                    tool_image_mime = tool_att.get("mime_type", "image/png")
-                                clean_result = {
-                                    k: v for k, v in raw_result.items() if k != "attachment"
-                                }
-                                output = _serialize_tool_output(clean_result)
-                            else:
-                                output = _serialize_tool_output(raw_result)
-                            verifier_ms += _extract_verifier_ms(raw_result, output)
-                        except Exception as exc:
-                            is_error = True
-                            output = f"Tool error: {exc}"
-                        finally:
-                            tool_ms += (time.perf_counter() - t_start) * 1000.0
-                            tools_executed += 1
-
-                        if launch_info is not None:
-                            launch_kind, norm_target = launch_info
-                            if norm_target:
-                                if (
-                                    not is_error
-                                    and _detect_tool_failure(call, raw_result, output, is_error)
-                                    is None
-                                ):
-                                    launched_targets_in_turn[dedup_key or norm_target] = {
-                                        "tool": call.name,
-                                        "kind": launch_kind,
-                                        "target": norm_target,
-                                    }
-                                elif launch_kind == "app":
-                                    failed_app_targets_in_turn.add(norm_target)
-
-                    # Capture post-action desktop/CDP/media state_diff and update circuit breaker
-                    merged_state_diff: dict[str, Any] | None = None
-                    if should_capture_diff:
-                        after_allow_live_cdp = not (
-                            is_custom_scheme_url
-                            or (
-                                isinstance(raw_result, dict)
-                                and str(raw_result.get("resolution_layer") or "").strip().lower()
-                                in {"url_protocol", "custom_protocol"}
-                            )
-                        )
-                        after_state = await self._capture_desktop_state(
-                            allow_live_cdp=after_allow_live_cdp,
-                            include_media=should_include_media,
-                        )
-                        captured_diff = (
-                            compute_state_diff(before_state, after_state)
-                            if (before_state is not None or after_state is not None)
-                            else None
-                        )
-                        merged_state_diff = merge_tool_state_diff(captured_diff, raw_result)
-                        if (
-                            merged_state_diff is not None
-                            and not is_error
-                            and isinstance(raw_result, dict)
-                            and ("state_diff" not in raw_result or captured_diff is not None)
-                        ):
-                            raw_result = dict(raw_result)
-                            raw_result["state_diff"] = merged_state_diff
-                            if "attachment" in raw_result:
-                                clean_result = {
-                                    k: v for k, v in raw_result.items() if k != "attachment"
-                                }
-                                output = _serialize_tool_output(clean_result)
-                            else:
-                                output = _serialize_tool_output(raw_result)
-
-                    # Run shared HookPipeline after_tool_call stage (stale_ref recovery hint,
-                    # view_changed=False -> locate_visual_target escalation, interrupt detection).
-                    post_tool_ctx = await self.hook_pipeline.run_after_tool_call(
-                        HookContext(
-                            stage="after_tool_call",
-                            run_id=session.id,
-                            user_text=user_text,
-                            tool_name=call.name,
-                            arguments=call.arguments or {},
-                            raw_result=raw_result,
-                            is_error=is_error,
-                            state_diff=merged_state_diff,
-                        )
-                    )
-                    if post_tool_ctx.result_mutated and isinstance(post_tool_ctx.raw_result, dict):
-                        raw_result = post_tool_ctx.raw_result
-                        if "attachment" in raw_result:
-                            clean_result = {
-                                k: v for k, v in raw_result.items() if k != "attachment"
-                            }
-                            output = _serialize_tool_output(clean_result)
-                        else:
-                            output = _serialize_tool_output(raw_result)
-
-                    # Track repeated identical failures and consecutive same-tool failures
-                    step_failure_info = _detect_tool_failure(call, raw_result, output, is_error)
-                    if step_failure_info is not None:
-                        fail_count = identical_failure_counts.get(call_sig, 0) + 1
-                        identical_failure_counts[call_sig] = fail_count
-                        if call_sig[0] == last_failed_tool_name:
-                            consecutive_same_tool_failures += 1
-                        else:
-                            last_failed_tool_name = call_sig[0]
-                            consecutive_same_tool_failures = 1
-                        if (
-                            not is_error
-                            and isinstance(raw_result, dict)
-                            and fail_count >= 2
-                            and "anti_loop_hint" not in raw_result
-                        ):
-                            raw_result = dict(raw_result)
-                            raw_result["anti_loop_hint"] = (
-                                f"'{call.name}' has failed {fail_count} times with identical "
-                                "arguments. Change strategy immediately or report honestly."
-                            )
-                            if "attachment" in raw_result:
-                                clean_result = {
-                                    k: v for k, v in raw_result.items() if k != "attachment"
-                                }
-                                output = _serialize_tool_output(clean_result)
-                            else:
-                                output = _serialize_tool_output(raw_result)
-                    else:
-                        identical_failure_counts.pop(call_sig, None)
-                        last_failed_tool_name = None
-                        consecutive_same_tool_failures = 0
-
-                    # Detect consecutive identical no-progress ui_snapshot spins
-                    if is_snapshot_call:
-                        snap_sig = (
-                            snapshot_progress_signature(call.arguments, raw_result)
-                            if not is_error and isinstance(raw_result, dict)
-                            else None
-                        )
-                        if snap_sig is not None and snap_sig == last_snapshot_sig:
-                            consecutive_identical_snapshots += 1
-                            if (
-                                consecutive_identical_snapshots >= 2
-                                and isinstance(raw_result, dict)
-                                and "anti_loop_hint" not in raw_result
-                            ):
-                                raw_result = dict(raw_result)
-                                raw_result["no_progress_snapshot_streak"] = (
-                                    consecutive_identical_snapshots
-                                )
-                                raw_result["anti_loop_hint"] = (
-                                    "ui_snapshot returned identical state twice with no "
-                                    "intervening action. Do NOT call ui_snapshot again—act on "
-                                    "an existing ref (b#/e#/o#), escalate to "
-                                    "locate_visual_target, navigate via open_url, or report "
-                                    "the blocker."
-                                )
-                                if "attachment" in raw_result:
-                                    clean_result = {
-                                        k: v for k, v in raw_result.items() if k != "attachment"
-                                    }
-                                    output = _serialize_tool_output(clean_result)
-                                else:
-                                    output = _serialize_tool_output(raw_result)
-                        elif snap_sig is not None:
-                            last_snapshot_sig = snap_sig
-                            consecutive_identical_snapshots = 1
-                        else:
-                            last_snapshot_sig = None
-                            consecutive_identical_snapshots = 0
-                    elif _is_mutating_tool(call.name, call.arguments) or call_norm_pre in {
-                        "locate_visual_target",
-                        "os.locate_visual_target",
-                    }:
-                        last_snapshot_sig = None
-                        consecutive_identical_snapshots = 0
-
-                    circuit_breaker.record_outcome(
-                        call.name,
-                        call.arguments,
-                        result=raw_result,
-                        is_error=is_error,
-                        state_diff=merged_state_diff,
-                    )
-
-                    if on_tool_end is not None:
-                        await on_tool_end(call, output, is_error)
-                    if executed_tool_calls:
-                        executed_tool_calls[-1]["is_error"] = bool(is_error)
-
-                    tool_msg = Message(
-                        role="tool",
-                        content=output,
-                        tool_call_id=call.id,
-                        tool_name=call.name,
-                        is_error=is_error,
-                        image_bytes=tool_image_bytes,
-                        image_mime_type=tool_image_mime,
-                    )
-                    self.working_memory.tag_tool_artifact(
-                        tool_msg,
-                        turn_number=session.turn_count,
-                    )
-                    session.messages.append(tool_msg)
-
-                    # Fix 4.1(a): Stop immediately on user_interrupted=True or focus_lost
-                    interrupt_info = _detect_interrupt_or_focus_lost(
-                        call.name,
-                        raw_result,
-                        output,
-                    )
-                    if interrupt_info is not None:
-                        assistant_tool_msg.tool_calls = list(executed_in_round)
-                        interrupted_reply = _build_interrupted_turn_message(interrupt_info)
-                        if on_text_delta is not None:
-                            await on_text_delta(interrupted_reply)
-                        session.messages.append(
-                            Message(role="assistant", content=interrupted_reply)
-                        )
-                        mem_post_start = time.perf_counter()
-                        await self._run_memory_io(
-                            self.memory.append_daily_turn,
-                            session_id=session.id,
-                            user_text=user_text,
-                            assistant_text=interrupted_reply,
-                            tool_calls=executed_tool_calls or None,
-                        )
-                        await self._post_turn_memory_hooks(
-                            session=session,
-                            user_text=user_text,
-                        )
-                        memory_ms += (time.perf_counter() - mem_post_start) * 1000.0
-                        session._last_turn_tool_calls = list(executed_tool_calls)  # type: ignore[attr-defined]
-                        status = "interrupted"
-                        return interrupted_reply
-
-                    # Smart stall detection: abort immediately on adapter_unavailable
-                    unavail_msg = _detect_adapter_unavailable(raw_result, output)
-                    if unavail_msg is not None:
-                        assistant_tool_msg.tool_calls = list(executed_in_round)
-                        abort_reply = (
-                            f"Stopped immediately because the requested adapter is unavailable: "
-                            f"{unavail_msg}"
-                        )
-                        if on_text_delta is not None:
-                            await on_text_delta(abort_reply)
-                        session.messages.append(Message(role="assistant", content=abort_reply))
-                        mem_post_start = time.perf_counter()
-                        await self._run_memory_io(
-                            self.memory.append_daily_turn,
-                            session_id=session.id,
-                            user_text=user_text,
-                            assistant_text=abort_reply,
-                            tool_calls=executed_tool_calls or None,
-                        )
-                        await self._post_turn_memory_hooks(
-                            session=session,
-                            user_text=user_text,
-                        )
-                        memory_ms += (time.perf_counter() - mem_post_start) * 1000.0
-                        session._last_turn_tool_calls = list(executed_tool_calls)  # type: ignore[attr-defined]
-                        status = "adapter_unavailable"
-                        return abort_reply
-
-                    # Smart stall detection: abort immediately after 3 consecutive failures
-                    # of the same tool name (even if arguments vary).
-                    if step_failure_info is not None and consecutive_same_tool_failures >= 3:
-                        assistant_tool_msg.tool_calls = list(executed_in_round)
-                        last_err = str(
-                            step_failure_info.get("detail")
-                            or step_failure_info.get("reason")
-                            or "error"
-                        )
-                        abort_reply = (
-                            f"Stopped immediately because tool `{call.name}` failed "
-                            f"{consecutive_same_tool_failures} times in a row. "
-                            f"Last error: {last_err}"
-                        )
-                        if on_text_delta is not None:
-                            await on_text_delta(abort_reply)
-                        session.messages.append(Message(role="assistant", content=abort_reply))
-                        mem_post_start = time.perf_counter()
-                        await self._run_memory_io(
-                            self.memory.append_daily_turn,
-                            session_id=session.id,
-                            user_text=user_text,
-                            assistant_text=abort_reply,
-                            tool_calls=executed_tool_calls or None,
-                        )
-                        await self._post_turn_memory_hooks(
-                            session=session,
-                            user_text=user_text,
-                        )
-                        memory_ms += (time.perf_counter() - mem_post_start) * 1000.0
-                        session._last_turn_tool_calls = list(executed_tool_calls)  # type: ignore[attr-defined]
-                        status = "stall_aborted"
-                        return abort_reply
-
-                    # Fix 4.1(b): Track unrecovered mutating tool failures / unverified outcomes
-                    if _is_mutating_tool(call.name, call.arguments):
-                        target_key = _tool_target_key(call.name, call.arguments)
-                        tool_key = call.name.strip().lower()
-                        failure_info = _detect_tool_failure(
-                            call,
+                        # Stop immediately on user_interrupted=True or focus_lost
+                        interrupt_info = _detect_interrupt_or_focus_lost(
+                            call.name,
                             raw_result,
                             output,
-                            is_error,
                         )
-                        if failure_info is not None:
-                            unrecovered_failures[target_key] = failure_info
-                        else:
-                            unrecovered_failures.pop(target_key, None)
-                            is_ui_tool = tool_key in _UI_INTERACTION_TOOLS
-                            for k, prev_fail in list(unrecovered_failures.items()):
-                                prev_tool = str(prev_fail.get("tool") or "").strip().lower()
-                                if (
-                                    k.startswith(f"{tool_key}:")
-                                    or (launch_info is not None and k == f"launch:{launch_info[1]}")
-                                    or prev_fail.get("unknown_tool") is True
-                                    or (is_ui_tool and prev_tool in _UI_INTERACTION_TOOLS)
-                                ):
-                                    unrecovered_failures.pop(k, None)
+                        if interrupt_info is not None:
+                            assistant_tool_msg.tool_calls = list(executed_in_round)
+                            interrupted_reply = _build_interrupted_turn_message(interrupt_info)
+                            return await _commit_turn_exit(
+                                interrupted_reply,
+                                exit_status="interrupted",
+                            )
 
-            if unrecovered_failures:
-                failure_part = _build_failed_turn_message(unrecovered_failures)
-                fallback = (
-                    f"I reached the maximum number of tool steps without finishing. {failure_part}"
+                        # Recoverable adapter_unavailable only aborts on retry #2 of the exact
+                        # same unavailable adapter or when zero alternatives exist.
+                        if seq_unavail_abort is not None:
+                            assistant_tool_msg.tool_calls = list(executed_in_round)
+                            return await _commit_turn_exit(
+                                seq_unavail_abort,
+                                exit_status="adapter_unavailable",
+                            )
+
+                        # Rolling failure window (>=5 transport failures in last 6 calls across
+                        # ANY tools) or >=3 identical failing calls abort cleanly while allowing
+                        # valid argument pivots.
+                        if transport_fail_info is not None and (
+                            _rolling_window_tripped()
+                            or identical_failure_counts.get(call_sig, 0) >= 3
+                        ):
+                            assistant_tool_msg.tool_calls = list(executed_in_round)
+                            last_err = str(
+                                transport_fail_info.get("detail")
+                                or transport_fail_info.get("reason")
+                                or "error"
+                            )
+                            abort_reply = (
+                                f"Stopped immediately because tool failures tripped the circuit "
+                                f"breaker on `{call.name}` ({sum(rolling_transport_failures)}/"
+                                f"{len(rolling_transport_failures)} recent calls failed). "
+                                f"Last error: {last_err}"
+                            )
+                            return await _commit_turn_exit(
+                                abort_reply,
+                                exit_status="stall_aborted",
+                            )
+
+                unrecovered_nodes = outcome_ledger.unrecovered_failures(mutating_only=True)
+                if outcome_ledger.subagent_provenance_failed():
+                    provenance_part = outcome_ledger.unverified_subagent_reason() or ""
+                    fallback = (
+                        "I reached the maximum number of tool steps without finishing. "
+                        f"{provenance_part}"
+                    ).strip()
+                elif unrecovered_nodes:
+                    failure_part = _build_failed_turn_message_from_nodes(unrecovered_nodes)
+                    fallback = (
+                        f"I reached the maximum number of tool steps without finishing. "
+                        f"{failure_part}"
+                    )
+                else:
+                    fallback = (
+                        "I reached the maximum number of tool steps without finishing. "
+                        "The task is incomplete and could not be verified as done."
+                    )
+                return await _commit_turn_exit(
+                    fallback,
+                    exit_status="max_tool_rounds",
                 )
+        except (Exception, asyncio.CancelledError) as exc:
+            if not mutating_tool_ran_in_turn:
+                session.messages = pre_turn_messages
+                session.turn_count = pre_turn_turn_count
+                session.working_summary = pre_turn_working_summary
             else:
-                fallback = (
-                    "I reached the maximum number of tool steps without finishing. "
-                    "The task is incomplete and could not be verified as done."
+                # Preserve real mutating tool history instead of wiping session.messages
+                # wholesale; trim any dangling unpaired tool_calls so next turn stays valid.
+                answered_ids = {
+                    m.tool_call_id for m in session.messages if m.role == "tool" and m.tool_call_id
+                }
+                while (
+                    session.messages
+                    and session.messages[-1].role == "assistant"
+                    and session.messages[-1].tool_calls
+                ):
+                    paired = [tc for tc in session.messages[-1].tool_calls if tc.id in answered_ids]
+                    if paired:
+                        session.messages[-1] = session.messages[-1].model_copy(
+                            update={"tool_calls": paired}
+                        )
+                        break
+                    session.messages.pop()
+                # Also ensure any assistant tool_call message earlier in this turn only retains
+                # tool_calls that actually received a matching tool response.
+                for idx in range(len(pre_turn_messages), len(session.messages)):
+                    msg = session.messages[idx]
+                    if msg.role == "assistant" and msg.tool_calls:
+                        paired = [tc for tc in msg.tool_calls if tc.id in answered_ids]
+                        if len(paired) != len(msg.tool_calls):
+                            session.messages[idx] = msg.model_copy(update={"tool_calls": paired})
+                err_label = (
+                    "cancelled"
+                    if isinstance(exc, asyncio.CancelledError)
+                    else f"{type(exc).__name__}: {exc}"
                 )
-            if on_text_delta is not None:
-                await on_text_delta(fallback)
-            session.messages.append(Message(role="assistant", content=fallback))
-            mem_post_start = time.perf_counter()
-            await self._run_memory_io(
-                self.memory.append_daily_turn,
-                session_id=session.id,
-                user_text=user_text,
-                assistant_text=fallback,
-                tool_calls=executed_tool_calls or None,
-            )
-            await self._post_turn_memory_hooks(
-                session=session,
-                user_text=user_text,
-            )
-            memory_ms += (time.perf_counter() - mem_post_start) * 1000.0
-            session._last_turn_tool_calls = list(executed_tool_calls)  # type: ignore[attr-defined]
-            status = "max_tool_rounds"
-            return fallback
-        except (Exception, asyncio.CancelledError):
-            session.messages = pre_turn_messages
-            session.turn_count = pre_turn_turn_count
-            session.working_summary = pre_turn_working_summary
+                session.messages.append(
+                    Message(
+                        role="assistant",
+                        content=(
+                            f"[Turn ended early ({err_label}) after executing "
+                            f"{len(executed_tool_calls)} tool call(s).]"
+                        ),
+                    )
+                )
+                session._last_turn_tool_calls = list(executed_tool_calls)  # type: ignore[attr-defined]
             raise
         finally:
+            if turn_budget_id is not None:
+                self.router.budget.reset_run(turn_budget_id)
             for m in session.messages:
                 if getattr(m, "image_bytes", None) is not None:
                     m.image_bytes = None

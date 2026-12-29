@@ -22,13 +22,15 @@ import re
 import shlex
 import shutil
 import sys
+import tempfile
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
 from clea.tools.registry import _sanitize_audit_string, _sanitize_audit_value
-from clea.tools.subprocess_utils import create_subprocess_hidden
+from clea.tools.subprocess_utils import WindowsJobObject, create_subprocess_hidden
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +71,10 @@ DEFAULT_STDERR_TAIL_CHARS = 8_192
 DEFAULT_ATTACHMENT_TOTAL_CHARS = 24_000
 DEFAULT_ATTACHMENT_PREVIEW_CHARS = 8_000
 DEFAULT_TERMINATE_GRACE_S = 0.5
+DEFAULT_CLI_INACTIVITY_TIMEOUT_S = 300.0
+SAFE_ARGV_PROMPT_MAX_BYTES = 2048
+NDJSON_LINE_OVERFLOW_SENTINEL = "__CLEA_NDJSON_LINE_OVERFLOW__:"
+_VALID_ANTIGRAVITY_EFFORTS: frozenset[str] = frozenset({"low", "medium", "high"})
 
 _SESSION_ID_CONTROL_RE = re.compile(r"[\r\n\x00]")
 _SSH_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$")
@@ -198,6 +204,8 @@ class CliRunCallbacks:
     on_tool_event: Callable[[CliToolEvent], Awaitable[None] | None] | None = None
     on_command_output: Callable[[OutputStream, str], Awaitable[None] | None] | None = None
     on_usage: Callable[[CliUsage], Awaitable[None] | None] | None = None
+    on_turn_start: Callable[[int], Awaitable[None] | None] | None = None
+    on_turn_complete: Callable[[int, str], Awaitable[None] | None] | None = None
 
 
 @dataclass(slots=True)
@@ -214,6 +222,8 @@ class CliRunResult:
     usage: CliUsage = field(default_factory=CliUsage)
     tool_events_count: int = 0
     stderr_tail: str = ""
+    aborted_followups: int = 0
+    overflow_lines_dropped: int = 0
 
 
 SpawnProcessFn = Callable[..., Awaitable[asyncio.subprocess.Process]]
@@ -566,6 +576,8 @@ def build_antigravity_flags(
     permission_mode: str = "supervised",
     interaction_mode: str = "execute",
     resume_session_id: str | None = None,
+    *,
+    effort: str | None = None,
 ) -> list[str]:
     """Map Harness permission/interaction modes to safe ``agy`` CLI flags.
 
@@ -586,10 +598,73 @@ def build_antigravity_flags(
     else:
         flags = ["--sandbox"]
 
+    cleaned_effort = str(effort or "").strip().lower()
+    if cleaned_effort in _VALID_ANTIGRAVITY_EFFORTS:
+        flags.extend(["--effort", cleaned_effort])
+
     safe_resume = _sanitize_session_id(resume_session_id)
     if safe_resume:
         flags.extend(["--conversation", safe_resume])
     return flags
+
+
+def map_claude_permission_mode(
+    permission_mode: str = "supervised",
+    *,
+    interaction_mode: str = "execute",
+) -> Literal["plan", "default", "acceptEdits", "bypassPermissions"]:
+    """Map Harness (interaction_mode, permission_mode) to Claude Code ``--permission-mode``."""
+    imode = str(interaction_mode or "execute").strip().lower()
+    pmode = str(permission_mode or "supervised").strip().lower()
+    if imode == "plan":
+        return "plan"
+    if pmode == "full_access":
+        return "bypassPermissions"
+    if pmode in {"auto_workspace_edits", "auto_safe"}:
+        return "acceptEdits"
+    return "default"
+
+
+def map_gemini_approval_mode(
+    permission_mode: str = "supervised",
+    *,
+    interaction_mode: str = "execute",
+) -> Literal["plan", "default", "auto_edit", "yolo"]:
+    """Map Harness (interaction_mode, permission_mode) to Gemini CLI ``--approval-mode``."""
+    imode = str(interaction_mode or "execute").strip().lower()
+    pmode = str(permission_mode or "supervised").strip().lower()
+    if imode == "plan":
+        return "plan"
+    if pmode == "full_access":
+        return "yolo"
+    if pmode in {"auto_workspace_edits", "auto_safe"}:
+        return "auto_edit"
+    return "default"
+
+
+def map_opencode_mode(
+    permission_mode: str = "supervised",
+    *,
+    interaction_mode: str = "execute",
+) -> tuple[list[str], dict[str, str]]:
+    """Map Harness (interaction_mode, permission_mode) to OpenCode CLI flags + permission env."""
+    imode = str(interaction_mode or "execute").strip().lower()
+    pmode = str(permission_mode or "supervised").strip().lower()
+    if imode == "plan":
+        return (["--agent", "plan"], {"OPENCODE_PERMISSION": '{"*":"deny","read":"allow"}'})
+    if pmode == "full_access":
+        return (["--agent", "build"], {"OPENCODE_PERMISSION": '{"*":"allow"}'})
+    if pmode == "auto_safe":
+        return (
+            ["--agent", "build"],
+            {"OPENCODE_PERMISSION": '{"edit":"allow","bash":"allow","read":"allow"}'},
+        )
+    if pmode == "auto_workspace_edits":
+        return (
+            ["--agent", "build"],
+            {"OPENCODE_PERMISSION": '{"edit":"allow","bash":"ask","read":"allow"}'},
+        )
+    return (["--agent", "build"], {"OPENCODE_PERMISSION": '{"*":"ask","read":"allow"}'})
 
 
 def map_codex_sandbox_mode(
@@ -605,6 +680,13 @@ def map_codex_sandbox_mode(
     if pmode in {"auto_workspace_edits", "auto_safe", "full_access"}:
         return "workspace-write"
     return "read-only"
+
+
+def _needs_safe_prompt_transport(prompt_text: str) -> bool:
+    """Return True if *prompt_text* exceeds 2 KiB or contains shell-sensitive quotes / ``%``."""
+    if len(prompt_text.encode("utf-8", errors="replace")) > SAFE_ARGV_PROMPT_MAX_BYTES:
+        return True
+    return any(ch in prompt_text for ch in ('"', "'", "%"))
 
 
 def _extract_attachment_field(item: Any, key: str, default: Any = None) -> Any:
@@ -713,6 +795,9 @@ def build_adapter_command(
     ssh_host: str | None = None,
     remote_path: str | None = None,
     single_turn: bool = False,
+    effort: str | None = None,
+    prompt_via_stdin: bool = False,
+    prompt_file_path: str | Path | None = None,
 ) -> list[str]:
     """Build the logical argv list for an external headless CLI adapter."""
     if adapter not in EXTERNAL_CLI_ADAPTERS:
@@ -722,7 +807,12 @@ def build_adapter_command(
     safe_resume = _sanitize_session_id(resume_session_id)
 
     if adapter == "antigravity":
-        flags = build_antigravity_flags(permission_mode, interaction_mode, safe_resume)
+        flags = build_antigravity_flags(
+            permission_mode,
+            interaction_mode,
+            safe_resume,
+            effort=effort,
+        )
         if single_turn:
             return ["agy", "-p", effective_prompt, "--output-format", "stream-json", *flags]
         return ["agy", "--input-format", "stream-json", "--output-format", "stream-json", *flags]
@@ -733,7 +823,12 @@ def build_adapter_command(
             ssh_host=ssh_host,
             remote_path=remote_path,
         )
-        flags = build_antigravity_flags(permission_mode, interaction_mode, safe_resume)
+        flags = build_antigravity_flags(
+            permission_mode,
+            interaction_mode,
+            safe_resume,
+            effort=effort,
+        )
         if single_turn:
             agy_tokens = ["agy", "-p", effective_prompt, "--output-format", "stream-json", *flags]
         else:
@@ -762,21 +857,33 @@ def build_adapter_command(
             "BatchMode=yes",
             "-o",
             "ConnectTimeout=15",
+            "-o",
+            "ServerAliveInterval=15",
+            "-o",
+            "ServerAliveCountMax=3",
             "--",
             host,
             remote_cmd,
         ]
 
     if adapter == "claude_code":
-        cmd = [
-            "claude",
-            "-p",
-            effective_prompt,
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--include-partial-messages",
-        ]
+        claude_perm = map_claude_permission_mode(
+            permission_mode,
+            interaction_mode=interaction_mode,
+        )
+        cmd = ["claude", "-p"]
+        if not prompt_via_stdin:
+            cmd.append(effective_prompt)
+        cmd.extend(
+            [
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--include-partial-messages",
+                "--permission-mode",
+                claude_perm,
+            ]
+        )
         if safe_resume:
             cmd.extend(["--resume", safe_resume])
         return cmd
@@ -787,6 +894,12 @@ def build_adapter_command(
             interaction_mode=interaction_mode,
         )
         ws_str = str(workspace_dir) if workspace_dir is not None else str(Path.cwd())
+        imode = str(interaction_mode or "execute").strip().lower()
+        pmode = str(permission_mode or "supervised").strip().lower()
+        # Map full_access safely: preserve workspace-write sandbox + --full-auto
+        # (never emit --sandbox danger-full-access).
+        extra_codex_flags = ["--full-auto"] if (pmode == "full_access" and imode != "plan") else []
+        prompt_arg = "-" if prompt_via_stdin else effective_prompt
         if safe_resume:
             return [
                 "codex",
@@ -794,9 +907,12 @@ def build_adapter_command(
                 "resume",
                 safe_resume,
                 "--json",
+                "-C",
+                ws_str,
                 "--sandbox",
                 sandbox_mode,
-                effective_prompt,
+                *extra_codex_flags,
+                prompt_arg,
             ]
         return [
             "codex",
@@ -806,21 +922,42 @@ def build_adapter_command(
             ws_str,
             "--sandbox",
             sandbox_mode,
-            effective_prompt,
+            *extra_codex_flags,
+            prompt_arg,
         ]
 
     if adapter == "gemini_cli":
+        approval_mode = map_gemini_approval_mode(
+            permission_mode,
+            interaction_mode=interaction_mode,
+        )
         cmd = ["gemini"]
         if safe_resume:
             cmd.extend(["--resume", safe_resume])
-        cmd.extend(["-p", effective_prompt, "--output-format", "stream-json"])
+        cmd.extend(["--approval-mode", approval_mode])
+        if not prompt_via_stdin:
+            cmd.extend(["-p", effective_prompt])
+        cmd.extend(["--output-format", "stream-json"])
         return cmd
 
     if adapter == "opencode":
-        cmd = ["opencode", "run", "--format", "json"]
+        oc_flags, _oc_env = map_opencode_mode(
+            permission_mode,
+            interaction_mode=interaction_mode,
+        )
+        cmd = ["opencode", "run", "--format", "json", *oc_flags]
         if safe_resume:
             cmd.extend(["--session", safe_resume])
-        cmd.append(effective_prompt)
+        if prompt_file_path is not None:
+            cmd.extend(
+                [
+                    "--file",
+                    str(prompt_file_path),
+                    "Follow the instructions in the attached prompt file.",
+                ]
+            )
+        else:
+            cmd.append(effective_prompt)
         return cmd
 
     raise ValueError(f"Unsupported external CLI adapter: {adapter!r}")
@@ -872,6 +1009,7 @@ def _sanitize_cmd_batch_arg(arg: str) -> str:
         .replace("\r\n", " ")
         .replace("\r", " ")
         .replace("\n", " ")
+        .replace("%", "%%")
         .replace('"', "'")
     )
     # When list2cmdline leaves an argument unquoted (no whitespace), cmd.exe parses
@@ -947,16 +1085,22 @@ async def iter_stream_lines(
     chunk_size: int = DEFAULT_STREAM_CHUNK_BYTES,
     max_line_bytes: int = DEFAULT_MAX_LINE_BYTES,
 ) -> AsyncIterator[str]:
-    """Yield decoded lines from *stream* without ``asyncio.LimitOverrunError`` on huge lines."""
+    """Yield decoded lines from *stream* with bounded overflow diagnostics on >8 MiB lines."""
     buf = bytearray()
     discarding_overflow = False
+    overflow_bytes = 0
     read_size = max(1024, int(chunk_size))
     line_cap = max(4096, int(max_line_bytes))
 
     while True:
         chunk = await stream.read(read_size)
         if not chunk:
-            if buf and not discarding_overflow:
+            if discarding_overflow:
+                yield (
+                    f"{NDJSON_LINE_OVERFLOW_SENTINEL}"
+                    f"dropped_bytes={overflow_bytes}:limit={line_cap}"
+                )
+            elif buf:
                 raw_tail = bytes(buf).rstrip(b"\r")
                 yield raw_tail.decode("utf-8", errors="replace")
             break
@@ -966,33 +1110,31 @@ async def iter_stream_lines(
             nl_idx = chunk.find(b"\n", start)
             if nl_idx == -1:
                 piece = chunk[start:]
-                if not discarding_overflow:
-                    if len(buf) + len(piece) > line_cap:
-                        allowed = max(0, line_cap - len(buf))
-                        if allowed:
-                            buf.extend(piece[:allowed])
-                        raw_line = bytes(buf).rstrip(b"\r")
-                        buf.clear()
-                        discarding_overflow = True
-                        yield raw_line.decode("utf-8", errors="replace")
-                    else:
-                        buf.extend(piece)
+                if discarding_overflow:
+                    overflow_bytes += len(piece)
+                elif len(buf) + len(piece) > line_cap:
+                    overflow_bytes = len(buf) + len(piece)
+                    buf.clear()
+                    discarding_overflow = True
+                else:
+                    buf.extend(piece)
                 break
 
             piece = chunk[start:nl_idx]
             start = nl_idx + 1
             if discarding_overflow:
+                overflow_bytes += len(piece)
+                dropped = overflow_bytes
                 discarding_overflow = False
+                overflow_bytes = 0
                 buf.clear()
+                yield f"{NDJSON_LINE_OVERFLOW_SENTINEL}dropped_bytes={dropped}:limit={line_cap}"
                 continue
 
             if len(buf) + len(piece) > line_cap:
-                allowed = max(0, line_cap - len(buf))
-                if allowed:
-                    buf.extend(piece[:allowed])
-                raw_line = bytes(buf).rstrip(b"\r")
+                dropped = len(buf) + len(piece)
                 buf.clear()
-                yield raw_line.decode("utf-8", errors="replace")
+                yield f"{NDJSON_LINE_OVERFLOW_SENTINEL}dropped_bytes={dropped}:limit={line_cap}"
             else:
                 if buf:
                     buf.extend(piece)
@@ -1009,9 +1151,56 @@ async def terminate_process_tree(
     grace_seconds: float = DEFAULT_TERMINATE_GRACE_S,
     platform: str | None = None,
     spawn_process: SpawnProcessFn | None = None,
+    job_object: WindowsJobObject | None = None,
 ) -> None:
-    """Terminate *proc* cleanly and kill its entire Windows process tree if needed."""
+    """Terminate *proc* cleanly and kill its entire Windows process tree without leaking children.
+
+    On Windows, closes *job_object* (if any) and invokes ``taskkill /PID <pid> /T /F``
+    BEFORE ``proc.terminate()`` so descendant processes and inherited stdout/stderr pipes
+    are torn down while the parent PID is still alive in the process tree.
+    """
+    if job_object is not None:
+        job_object.close()
+
     if proc.returncode is not None:
+        return
+
+    plat = platform if platform is not None else sys.platform
+    pid = getattr(proc, "pid", None)
+
+    if plat == "win32":
+        if isinstance(pid, int) and pid > 0:
+            spawner = spawn_process if spawn_process is not None else create_subprocess_hidden
+            try:
+                killer = await spawner(
+                    "taskkill",
+                    "/PID",
+                    str(pid),
+                    "/T",
+                    "/F",
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                    stdin=asyncio.subprocess.DEVNULL,
+                )
+                with contextlib.suppress(TimeoutError, Exception):
+                    await asyncio.wait_for(killer.wait(), timeout=3.0)
+            except Exception as exc:
+                logger.debug("taskkill failed for PID %s: %s", pid, exc)
+
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=max(0.01, float(grace_seconds)))
+                return
+            except (TimeoutError, Exception):
+                pass
+
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                proc.kill()
+            with contextlib.suppress(TimeoutError, Exception):
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
         return
 
     with contextlib.suppress(ProcessLookupError, OSError):
@@ -1024,26 +1213,6 @@ async def terminate_process_tree(
         pass
     except Exception:
         pass
-
-    plat = platform if platform is not None else sys.platform
-    pid = getattr(proc, "pid", None)
-    if plat == "win32" and isinstance(pid, int) and pid > 0:
-        spawner = spawn_process if spawn_process is not None else create_subprocess_hidden
-        try:
-            killer = await spawner(
-                "taskkill",
-                "/PID",
-                str(pid),
-                "/T",
-                "/F",
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-                stdin=asyncio.subprocess.DEVNULL,
-            )
-            with contextlib.suppress(TimeoutError, Exception):
-                await asyncio.wait_for(killer.wait(), timeout=3.0)
-        except Exception as exc:
-            logger.debug("taskkill failed for PID %s: %s", pid, exc)
 
     if proc.returncode is None:
         with contextlib.suppress(ProcessLookupError, OSError):
@@ -1119,6 +1288,7 @@ class CliStreamParser:
         self.error: str | None = None
         self.tool_events_count: int = 0
         self.turns_completed: int = 0
+        self.overflow_lines_dropped: int = 0
         self.usage = CliUsage()
 
         self._text_parts: list[str] = []
@@ -1211,6 +1381,20 @@ class CliStreamParser:
         if not stripped:
             return
 
+        if stripped.startswith(NDJSON_LINE_OVERFLOW_SENTINEL):
+            detail = stripped[len(NDJSON_LINE_OVERFLOW_SENTINEL) :].strip()
+            self.overflow_lines_dropped += 1
+            logger.warning(
+                "CLI adapter '%s' emitted oversized NDJSON line (%s); dropped cleanly.",
+                self.adapter,
+                detail,
+            )
+            await self._emit_command_output(
+                "stderr",
+                f"[warning] Dropped oversized CLI stream line ({detail}).\n",
+            )
+            return
+
         try:
             parsed = json.loads(stripped)
         except json.JSONDecodeError:
@@ -1275,11 +1459,12 @@ class CliStreamParser:
             tool_name_raw = tool_info.get("name") or su.get("tool_name") or ""
             if step_type == "tool" or tool_info or tool_name_raw:
                 step_index = su.get("step_index")
+                turn_num = self.turns_completed + 1
                 if step_index is not None:
-                    call_id: str | None = f"step-{step_index}"
+                    call_id: str | None = f"t{turn_num}-step-{step_index}"
                 else:
                     raw_cid = str(su.get("call_id") or tool_info.get("id") or "").strip()
-                    call_id = raw_cid or None
+                    call_id = f"t{turn_num}-{raw_cid}" if raw_cid else None
                 tool_name = str(tool_name_raw or "tool")
                 params = (
                     tool_info.get("parameters")
@@ -1378,10 +1563,16 @@ class CliStreamParser:
                 )
 
             self.turns_completed += 1
+            effective_status = status or ("ERROR" if has_err else "SUCCESS")
+            await self._invoke(
+                self._cb.on_turn_complete,
+                self.turns_completed,
+                effective_status,
+            )
             await self._invoke(
                 self._on_turn_result,
                 self.turns_completed,
-                status or ("ERROR" if has_err else "SUCCESS"),
+                effective_status,
             )
             return
 
@@ -1976,6 +2167,8 @@ async def run_cli_adapter(
     terminate_grace_s: float = DEFAULT_TERMINATE_GRACE_S,
     ssh_host: str | None = None,
     remote_path: str | None = None,
+    effort: str | None = None,
+    inactivity_timeout_s: float | None = DEFAULT_CLI_INACTIVITY_TIMEOUT_S,
     follow_up_prompts: Sequence[str] | None = None,
     next_turn_provider: Callable[
         [],
@@ -2003,26 +2196,64 @@ async def run_cli_adapter(
             remote_path=remote_path,
         )
 
-    argv = build_adapter_command(
-        adapter,
-        prompt,
-        workspace_dir=workspace_dir,
-        permission_mode=permission_mode,
-        interaction_mode=interaction_mode,
-        resume_session_id=resume_session_id,
-        attachments=attachments,
-        ssh_host=ssh_host,
-        remote_path=remote_path,
-    )
-    env_override = _get_adapter_env_override(adapter)
-    if env_override is not None:
-        resolved_override = _resolve_adapter_executable(
-            adapter, argv[0], which=which, platform=platform
+    effective_prompt = format_prompt_with_attachments(prompt, attachments)
+    use_stdin_prompt = False
+    prompt_temp_file: Path | None = None
+    if not is_agy_streaming and _needs_safe_prompt_transport(effective_prompt):
+        if adapter in {"claude_code", "codex", "gemini_cli"}:
+            use_stdin_prompt = True
+        elif adapter == "opencode":
+            fd, raw_tmp = tempfile.mkstemp(prefix="clea_prompt_", suffix=".txt")
+            prompt_temp_file = Path(raw_tmp)
+            try:
+                if os.name != "nt":
+                    with contextlib.suppress(OSError):
+                        os.chmod(prompt_temp_file, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(effective_prompt)
+            except Exception:
+                with contextlib.suppress(OSError):
+                    prompt_temp_file.unlink(missing_ok=True)
+                prompt_temp_file = None
+                raise
+
+    try:
+        argv = build_adapter_command(
+            adapter,
+            prompt,
+            workspace_dir=workspace_dir,
+            permission_mode=permission_mode,
+            interaction_mode=interaction_mode,
+            resume_session_id=resume_session_id,
+            attachments=attachments,
+            ssh_host=ssh_host,
+            remote_path=remote_path,
+            effort=effort,
+            prompt_via_stdin=use_stdin_prompt,
+            prompt_file_path=prompt_temp_file,
         )
-        if resolved_override is None:
-            err = _sanitize_audit_string(
-                f"adapter_unavailable: Configured executable '{env_override}' was not found."
+        env_override = _get_adapter_env_override(adapter)
+        if env_override is not None:
+            resolved_override = _resolve_adapter_executable(
+                adapter, argv[0], which=which, platform=platform
             )
+            if resolved_override is None:
+                err = _sanitize_audit_string(
+                    f"adapter_unavailable: Configured executable '{env_override}' was not found."
+                )
+                return CliRunResult(
+                    ok=False,
+                    adapter=adapter,
+                    exit_code=-1,
+                    session_id=_sanitize_session_id(resume_session_id),
+                    error=err,
+                )
+            argv = [resolved_override, *argv[1:]]
+
+        try:
+            program, args = resolve_spawn_command(argv, which=which, platform=platform)
+        except FileNotFoundError as exc:
+            err = _sanitize_audit_string(f"adapter_unavailable: {exc}")
             return CliRunResult(
                 ok=False,
                 adapter=adapter,
@@ -2030,173 +2261,271 @@ async def run_cli_adapter(
                 session_id=_sanitize_session_id(resume_session_id),
                 error=err,
             )
-        argv = [resolved_override, *argv[1:]]
 
-    try:
-        program, args = resolve_spawn_command(argv, which=which, platform=platform)
-    except FileNotFoundError as exc:
-        err = _sanitize_audit_string(f"adapter_unavailable: {exc}")
-        return CliRunResult(
-            ok=False,
-            adapter=adapter,
-            exit_code=-1,
-            session_id=_sanitize_session_id(resume_session_id),
-            error=err,
+        spawner = spawn_process if spawn_process is not None else create_subprocess_hidden
+        if adapter == "antigravity_ssh":
+            cwd_str: str | None = None
+        else:
+            cwd_path = (
+                Path(workspace_dir).expanduser().resolve() if workspace_dir is not None else None
+            )
+            cwd_str = str(cwd_path) if (cwd_path is not None and cwd_path.is_dir()) else None
+
+        merged_env: dict[str, str] | None = dict(env) if env is not None else None
+        if adapter == "opencode":
+            _, oc_env = map_opencode_mode(permission_mode, interaction_mode=interaction_mode)
+            if oc_env:
+                if merged_env is None:
+                    merged_env = dict(os.environ)
+                for ek, ev in oc_env.items():
+                    merged_env.setdefault(ek, ev)
+
+        needs_stdin_pipe = is_agy_streaming or use_stdin_prompt
+        proc = await spawner(
+            program,
+            *args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            stdin=asyncio.subprocess.PIPE if needs_stdin_pipe else asyncio.subprocess.DEVNULL,
+            cwd=cwd_str,
+            env=merged_env,
         )
 
-    spawner = spawn_process if spawn_process is not None else create_subprocess_hidden
-    if adapter == "antigravity_ssh":
-        cwd_str: str | None = None
-    else:
-        cwd_path = Path(workspace_dir).expanduser().resolve() if workspace_dir is not None else None
-        cwd_str = str(cwd_path) if (cwd_path is not None and cwd_path.is_dir()) else None
+        # Attach real Windows processes to a Job Object for guaranteed descendant cleanup.
+        job_object: WindowsJobObject | None = None
+        if (
+            spawn_process is None
+            and (platform is None or platform == "win32")
+            and sys.platform == "win32"
+            and isinstance(getattr(proc, "pid", None), int)
+            and int(proc.pid) > 0
+        ):
+            job_object = WindowsJobObject()
+            if job_object.active:
+                job_object.attach_pid(int(proc.pid))
 
-    proc = await spawner(
-        program,
-        *args,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        stdin=asyncio.subprocess.PIPE if is_agy_streaming else asyncio.subprocess.DEVNULL,
-        cwd=cwd_str,
-        env=dict(env) if env is not None else None,
-    )
+        turn_result_event = asyncio.Event()
 
-    turn_result_event = asyncio.Event()
+        def _handle_turn_result(_turn_idx: int, _status: str) -> None:
+            turn_result_event.set()
 
-    def _handle_turn_result(_turn_idx: int, _status: str) -> None:
-        turn_result_event.set()
+        parser = CliStreamParser(
+            adapter,
+            callbacks=callbacks,
+            on_turn_result=_handle_turn_result if is_agy_streaming else None,
+        )
+        if resume_session_id:
+            parser.session_id = _sanitize_session_id(resume_session_id)
 
-    parser = CliStreamParser(
-        adapter,
-        callbacks=callbacks,
-        on_turn_result=_handle_turn_result if is_agy_streaming else None,
-    )
-    if resume_session_id:
-        parser.session_id = _sanitize_session_id(resume_session_id)
+        stderr_chunks: list[str] = []
+        stderr_len = 0
+        cb = callbacks or CliRunCallbacks()
+        last_activity = time.monotonic()
+        inactivity_timed_out = False
+        aborted_followups = 0
 
-    stderr_chunks: list[str] = []
-    stderr_len = 0
-    cb = callbacks or CliRunCallbacks()
+        def _touch_activity() -> None:
+            nonlocal last_activity
+            last_activity = time.monotonic()
 
-    async def _read_stdout() -> None:
-        if proc.stdout is None:
-            return
-        async for line in iter_stream_lines(proc.stdout):
-            await parser.feed_line(line)
-
-    async def _read_stderr() -> None:
-        nonlocal stderr_len
-        if proc.stderr is None:
-            return
-        async for line in iter_stream_lines(proc.stderr):
-            safe_line = _sanitize_audit_string(line)
-            chunk = f"{safe_line}\n"
-            if cb.on_command_output is not None:
-                res = cb.on_command_output("stderr", chunk)
-                if inspect.isawaitable(res):
-                    await res
-            stderr_chunks.append(chunk)
-            stderr_len += len(chunk)
-            while stderr_len > DEFAULT_STDERR_TAIL_CHARS and len(stderr_chunks) > 1:
-                removed = stderr_chunks.pop(0)
-                stderr_len -= len(removed)
-
-    stdout_task = asyncio.create_task(_read_stdout(), name=f"cli-stdout-{adapter}")
-    stderr_task = asyncio.create_task(_read_stderr(), name=f"cli-stderr-{adapter}")
-    stdin_task: asyncio.Task[None] | None = None
-
-    if is_agy_streaming:
-        queued_prompts = [str(p) for p in (follow_up_prompts or ()) if p is not None]
-        first_prompt = format_prompt_with_attachments(prompt, attachments)
-
-        async def _stream_agy_turns() -> None:
-            stdin = getattr(proc, "stdin", None)
-            if stdin is None:
+        async def _read_stdout() -> None:
+            if proc.stdout is None:
                 return
-            current_prompt = first_prompt
-            try:
-                while True:
-                    if cancel_event is not None and cancel_event.is_set():
-                        break
-                    if proc.returncode is not None:
-                        break
-                    turn_result_event.clear()
-                    frame = (
-                        json.dumps(
-                            {"event": "user", "message": {"content": current_prompt}},
-                            ensure_ascii=False,
-                        )
-                        + "\n"
-                    )
-                    try:
-                        stdin.write(frame.encode("utf-8"))
-                        drain = getattr(stdin, "drain", None)
-                        if callable(drain):
-                            await drain()
-                    except (BrokenPipeError, ConnectionResetError, OSError):
-                        break
+            async for line in iter_stream_lines(proc.stdout):
+                _touch_activity()
+                await parser.feed_line(line)
 
-                    # Wait strictly until this turn's `result` event arrives (or EOF/exit/cancel)
-                    # before inspecting follow-up prompts or writing the next turn frame.
-                    wait_result = asyncio.create_task(turn_result_event.wait())
-                    wait_exit = asyncio.create_task(proc.wait())
-                    waiters: set[asyncio.Task[Any]] = {wait_result, wait_exit, stdout_task}
-                    wait_cancel: asyncio.Task[Any] | None = None
-                    if cancel_event is not None:
-                        wait_cancel = asyncio.create_task(cancel_event.wait())
-                        waiters.add(wait_cancel)
-                    try:
-                        done, _ = await asyncio.wait(
-                            waiters,
-                            return_when=asyncio.FIRST_COMPLETED,
-                        )
-                    finally:
-                        for w in (wait_result, wait_exit, wait_cancel):
-                            if w is not None and not w.done():
-                                w.cancel()
-                                with contextlib.suppress(asyncio.CancelledError, Exception):
-                                    await w
+        async def _read_stderr() -> None:
+            nonlocal stderr_len
+            if proc.stderr is None:
+                return
+            async for line in iter_stream_lines(proc.stderr):
+                _touch_activity()
+                safe_line = _sanitize_audit_string(line)
+                chunk = f"{safe_line}\n"
+                if cb.on_command_output is not None:
+                    res = cb.on_command_output("stderr", chunk)
+                    if inspect.isawaitable(res):
+                        await res
+                stderr_chunks.append(chunk)
+                stderr_len += len(chunk)
+                while stderr_len > DEFAULT_STDERR_TAIL_CHARS and len(stderr_chunks) > 1:
+                    removed = stderr_chunks.pop(0)
+                    stderr_len -= len(removed)
 
-                    if cancel_event is not None and cancel_event.is_set():
-                        break
-                    if not turn_result_event.is_set():
-                        break
-                    if parser.error:
-                        break
-                    if stdout_task.done() or proc.returncode is not None:
-                        break
+        stdout_task = asyncio.create_task(_read_stdout(), name=f"cli-stdout-{adapter}")
+        stderr_task = asyncio.create_task(_read_stderr(), name=f"cli-stderr-{adapter}")
+        stdin_task: asyncio.Task[None] | None = None
 
-                    if queued_prompts:
-                        current_prompt = queued_prompts.pop(0)
-                    elif next_turn_provider is not None:
-                        nxt = next_turn_provider()
-                        if inspect.isawaitable(nxt):
-                            nxt = await nxt
-                        if nxt is None:
-                            break
-                        nxt_prompt, nxt_attachments = nxt
-                        current_prompt = format_prompt_with_attachments(nxt_prompt, nxt_attachments)
-                    else:
-                        break
-            finally:
-                _close_proc_stdin(proc)
+        if use_stdin_prompt and not is_agy_streaming:
 
-        stdin_task = asyncio.create_task(_stream_agy_turns(), name=f"cli-stdin-{adapter}")
+            async def _write_single_stdin_prompt() -> None:
+                stdin = getattr(proc, "stdin", None)
+                if stdin is None:
+                    return
+                try:
+                    _touch_activity()
+                    stdin.write(effective_prompt.encode("utf-8"))
+                    drain = getattr(stdin, "drain", None)
+                    if callable(drain):
+                        await drain()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                finally:
+                    _close_proc_stdin(proc)
 
-    cancel_watch_task: asyncio.Task[bool] | None = None
-    cancelled = False
-
-    try:
-        if cancel_event is not None:
-            cancel_watch_task = asyncio.create_task(
-                cancel_event.wait(), name=f"cli-cancel-{adapter}"
+            stdin_task = asyncio.create_task(
+                _write_single_stdin_prompt(), name=f"cli-stdin-prompt-{adapter}"
             )
+        elif is_agy_streaming:
+            queued_prompts = [str(p) for p in (follow_up_prompts or ()) if p is not None]
+            first_prompt = effective_prompt
+
+            async def _drain_aborted_followups() -> None:
+                nonlocal aborted_followups
+                if queued_prompts:
+                    aborted_followups += len(queued_prompts)
+                    queued_prompts.clear()
+                if next_turn_provider is not None:
+                    while True:
+                        nxt_drop = next_turn_provider()
+                        if inspect.isawaitable(nxt_drop):
+                            nxt_drop = await nxt_drop
+                        if nxt_drop is None:
+                            break
+                        aborted_followups += 1
+
+            async def _stream_agy_turns() -> None:
+                stdin = getattr(proc, "stdin", None)
+                if stdin is None:
+                    return
+                current_prompt = first_prompt
+                turn_number = 0
+                try:
+                    while True:
+                        if cancel_event is not None and cancel_event.is_set():
+                            break
+                        if proc.returncode is not None:
+                            await _drain_aborted_followups()
+                            break
+                        turn_number += 1
+                        if turn_number > 1 and cb.on_turn_start is not None:
+                            res_ts = cb.on_turn_start(turn_number)
+                            if inspect.isawaitable(res_ts):
+                                await res_ts
+                        turn_result_event.clear()
+                        frame = (
+                            json.dumps(
+                                {"event": "user", "message": {"content": current_prompt}},
+                                ensure_ascii=False,
+                            )
+                            + "\n"
+                        )
+                        try:
+                            _touch_activity()
+                            stdin.write(frame.encode("utf-8"))
+                            drain = getattr(stdin, "drain", None)
+                            if callable(drain):
+                                await drain()
+                        except (BrokenPipeError, ConnectionResetError, OSError):
+                            await _drain_aborted_followups()
+                            break
+
+                        # Wait until this turn's `result` event arrives (or EOF/exit/cancel)
+                        # before inspecting follow-up prompts or writing the next turn frame.
+                        wait_result = asyncio.create_task(turn_result_event.wait())
+                        wait_exit = asyncio.create_task(proc.wait())
+                        waiters: set[asyncio.Task[Any]] = {wait_result, wait_exit, stdout_task}
+                        wait_cancel: asyncio.Task[Any] | None = None
+                        if cancel_event is not None:
+                            wait_cancel = asyncio.create_task(cancel_event.wait())
+                            waiters.add(wait_cancel)
+                        try:
+                            await asyncio.wait(
+                                waiters,
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                        finally:
+                            for w in (wait_result, wait_exit, wait_cancel):
+                                if w is not None and not w.done():
+                                    w.cancel()
+                                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                                        await w
+
+                        if cancel_event is not None and cancel_event.is_set():
+                            break
+                        if not turn_result_event.is_set():
+                            await _drain_aborted_followups()
+                            break
+                        if parser.error:
+                            await _drain_aborted_followups()
+                            break
+                        if stdout_task.done() or proc.returncode is not None:
+                            await _drain_aborted_followups()
+                            break
+
+                        if queued_prompts:
+                            current_prompt = queued_prompts.pop(0)
+                        elif next_turn_provider is not None:
+                            nxt = next_turn_provider()
+                            if inspect.isawaitable(nxt):
+                                nxt = await nxt
+                            if nxt is None:
+                                break
+                            nxt_prompt, nxt_attachments = nxt
+                            current_prompt = format_prompt_with_attachments(
+                                nxt_prompt, nxt_attachments
+                            )
+                        else:
+                            break
+                finally:
+                    _close_proc_stdin(proc)
+
+            stdin_task = asyncio.create_task(_stream_agy_turns(), name=f"cli-stdin-{adapter}")
+
+        cancel_watch_task: asyncio.Task[bool] | None = None
+        inactivity_watch_task: asyncio.Task[None] | None = None
+        cancelled = False
+
+        effective_inactivity_s: float | None = None
+        if inactivity_timeout_s is not None and float(inactivity_timeout_s) > 0:
+            effective_inactivity_s = float(inactivity_timeout_s)
+
+        async def _watch_inactivity() -> None:
+            nonlocal inactivity_timed_out
+            assert effective_inactivity_s is not None
+            poll_s = min(0.5, max(0.01, effective_inactivity_s / 4.0))
+            while proc.returncode is None:
+                remaining = effective_inactivity_s - (time.monotonic() - last_activity)
+                if remaining <= 0:
+                    inactivity_timed_out = True
+                    return
+                await asyncio.sleep(min(poll_s, remaining))
+
+        try:
             wait_proc_task = asyncio.create_task(proc.wait(), name=f"cli-wait-{adapter}")
+            watch_tasks: set[asyncio.Task[Any]] = {wait_proc_task}
+            if cancel_event is not None:
+                cancel_watch_task = asyncio.create_task(
+                    cancel_event.wait(), name=f"cli-cancel-{adapter}"
+                )
+                watch_tasks.add(cancel_watch_task)
+            if effective_inactivity_s is not None:
+                inactivity_watch_task = asyncio.create_task(
+                    _watch_inactivity(), name=f"cli-inactivity-{adapter}"
+                )
+                watch_tasks.add(inactivity_watch_task)
+
             done, _ = await asyncio.wait(
-                {wait_proc_task, cancel_watch_task},
+                watch_tasks,
                 return_when=asyncio.FIRST_COMPLETED,
             )
-            if cancel_watch_task in done and cancel_event.is_set():
+            if (
+                cancel_watch_task is not None
+                and cancel_watch_task in done
+                and cancel_event is not None
+                and cancel_event.is_set()
+            ):
                 cancelled = True
                 wait_proc_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -2207,114 +2536,184 @@ async def run_cli_adapter(
                     grace_seconds=terminate_grace_s,
                     platform=platform,
                     spawn_process=spawn_process,
+                    job_object=job_object,
+                )
+            elif (
+                inactivity_watch_task is not None
+                and inactivity_watch_task in done
+                and inactivity_timed_out
+            ):
+                wait_proc_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await wait_proc_task
+                _close_proc_stdin(proc)
+                await terminate_process_tree(
+                    proc,
+                    grace_seconds=terminate_grace_s,
+                    platform=platform,
+                    spawn_process=spawn_process,
+                    job_object=job_object,
                 )
             else:
-                cancel_watch_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await cancel_watch_task
+                for wt in (cancel_watch_task, inactivity_watch_task):
+                    if wt is not None and not wt.done():
+                        wt.cancel()
+                        with contextlib.suppress(asyncio.CancelledError, Exception):
+                            await wt
                 await wait_proc_task
-        else:
-            await proc.wait()
 
-        if cancelled:
-            for reader in (stdin_task, stdout_task, stderr_task):
-                if reader is not None and not reader.done():
-                    reader.cancel()
-            await asyncio.gather(
-                *(t for t in (stdin_task, stdout_task, stderr_task) if t is not None),
-                return_exceptions=True,
-            )
-        else:
-            await asyncio.gather(
-                *(t for t in (stdin_task, stdout_task, stderr_task) if t is not None)
-            )
-    except asyncio.CancelledError:
-        cancelled = True
-        _close_proc_stdin(proc)
-        await terminate_process_tree(
-            proc,
-            grace_seconds=terminate_grace_s,
-            platform=platform,
-            spawn_process=spawn_process,
-        )
-        for task in (cancel_watch_task, stdin_task, stdout_task, stderr_task):
-            if task is not None and not task.done():
-                task.cancel()
-        await asyncio.gather(
-            *(
-                t
-                for t in (cancel_watch_task, stdin_task, stdout_task, stderr_task)
-                if t is not None
-            ),
-            return_exceptions=True,
-        )
-        raise
-    finally:
-        if cancel_watch_task is not None and not cancel_watch_task.done():
-            cancel_watch_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await cancel_watch_task
-        for reader in (stdin_task, stdout_task, stderr_task):
-            if reader is not None and not reader.done():
-                reader.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await reader
-        if proc.returncode is None:
+            if cancelled or inactivity_timed_out:
+                for reader in (stdin_task, stdout_task, stderr_task):
+                    if reader is not None and not reader.done():
+                        reader.cancel()
+                await asyncio.gather(
+                    *(t for t in (stdin_task, stdout_task, stderr_task) if t is not None),
+                    return_exceptions=True,
+                )
+            else:
+                await asyncio.gather(
+                    *(t for t in (stdin_task, stdout_task, stderr_task) if t is not None)
+                )
+        except asyncio.CancelledError:
+            cancelled = True
             _close_proc_stdin(proc)
             await terminate_process_tree(
                 proc,
                 grace_seconds=terminate_grace_s,
                 platform=platform,
                 spawn_process=spawn_process,
+                job_object=job_object,
+            )
+            for task in (
+                cancel_watch_task,
+                inactivity_watch_task,
+                stdin_task,
+                stdout_task,
+                stderr_task,
+            ):
+                if task is not None and not task.done():
+                    task.cancel()
+            await asyncio.gather(
+                *(
+                    t
+                    for t in (
+                        cancel_watch_task,
+                        inactivity_watch_task,
+                        stdin_task,
+                        stdout_task,
+                        stderr_task,
+                    )
+                    if t is not None
+                ),
+                return_exceptions=True,
+            )
+            raise
+        finally:
+            for wt in (cancel_watch_task, inactivity_watch_task):
+                if wt is not None and not wt.done():
+                    wt.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await wt
+            for reader in (stdin_task, stdout_task, stderr_task):
+                if reader is not None and not reader.done():
+                    reader.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await reader
+            if proc.returncode is None:
+                _close_proc_stdin(proc)
+                await terminate_process_tree(
+                    proc,
+                    grace_seconds=terminate_grace_s,
+                    platform=platform,
+                    spawn_process=spawn_process,
+                    job_object=job_object,
+                )
+            elif job_object is not None:
+                job_object.close()
+
+        await parser.finalize()
+        exit_code = int(proc.returncode) if proc.returncode is not None else -1
+        stderr_tail = _sanitize_audit_string(
+            "".join(stderr_chunks)[-DEFAULT_STDERR_TAIL_CHARS:]
+        ).strip()
+
+        if cancelled:
+            return CliRunResult(
+                ok=False,
+                adapter=adapter,
+                exit_code=exit_code,
+                session_id=parser.session_id,
+                final_text=parser.final_text,
+                error="Cancelled by user.",
+                cancelled=True,
+                usage=parser.usage,
+                tool_events_count=parser.tool_events_count,
+                stderr_tail=stderr_tail,
+                aborted_followups=aborted_followups,
+                overflow_lines_dropped=parser.overflow_lines_dropped,
             )
 
-    await parser.finalize()
-    exit_code = int(proc.returncode) if proc.returncode is not None else -1
-    stderr_tail = _sanitize_audit_string(
-        "".join(stderr_chunks)[-DEFAULT_STDERR_TAIL_CHARS:]
-    ).strip()
+        if inactivity_timed_out:
+            timeout_msg = (
+                f"CLI adapter '{adapter}' timed out after {effective_inactivity_s:g}s "
+                "of inactivity."
+            )
+            return CliRunResult(
+                ok=False,
+                adapter=adapter,
+                exit_code=exit_code,
+                session_id=parser.session_id,
+                final_text=parser.final_text,
+                error=timeout_msg,
+                cancelled=False,
+                usage=parser.usage,
+                tool_events_count=parser.tool_events_count,
+                stderr_tail=stderr_tail,
+                aborted_followups=aborted_followups,
+                overflow_lines_dropped=parser.overflow_lines_dropped,
+            )
 
-    if cancelled:
+        err_msg = _format_adapter_error(
+            adapter,
+            parser.error,
+            exit_code=exit_code,
+            stderr_tail=stderr_tail,
+            ssh_host=resolved_ssh_host,
+            had_parsed_result=parser.turns_completed > 0,
+        )
+        if err_msg and aborted_followups > 0:
+            err_msg = (
+                f"{err_msg} ({aborted_followups} queued follow-up prompt(s) aborted "
+                "due to prior turn failure.)"
+            )
+
+        ok = exit_code == 0 and err_msg is None
         return CliRunResult(
-            ok=False,
+            ok=ok,
             adapter=adapter,
             exit_code=exit_code,
             session_id=parser.session_id,
             final_text=parser.final_text,
-            error="Cancelled by user.",
-            cancelled=True,
+            error=err_msg,
+            cancelled=False,
             usage=parser.usage,
             tool_events_count=parser.tool_events_count,
             stderr_tail=stderr_tail,
+            aborted_followups=aborted_followups,
+            overflow_lines_dropped=parser.overflow_lines_dropped,
         )
-
-    err_msg = _format_adapter_error(
-        adapter,
-        parser.error,
-        exit_code=exit_code,
-        stderr_tail=stderr_tail,
-        ssh_host=resolved_ssh_host,
-        had_parsed_result=parser.turns_completed > 0,
-    )
-
-    ok = exit_code == 0 and err_msg is None
-    return CliRunResult(
-        ok=ok,
-        adapter=adapter,
-        exit_code=exit_code,
-        session_id=parser.session_id,
-        final_text=parser.final_text,
-        error=err_msg,
-        cancelled=False,
-        usage=parser.usage,
-        tool_events_count=parser.tool_events_count,
-        stderr_tail=stderr_tail,
-    )
+    finally:
+        if prompt_temp_file is not None:
+            with contextlib.suppress(OSError):
+                prompt_temp_file.unlink(missing_ok=True)
 
 
 __all__ = [
     "ADAPTER_DESCRIPTORS",
     "ANTIGRAVITY_CLI_ADAPTERS",
+    "DEFAULT_CLI_INACTIVITY_TIMEOUT_S",
+    "NDJSON_LINE_OVERFLOW_SENTINEL",
+    "SAFE_ARGV_PROMPT_MAX_BYTES",
     "CliAdapterDescriptor",
     "CliAdapterId",
     "CliRunCallbacks",
@@ -2333,7 +2732,10 @@ __all__ = [
     "is_external_cli_adapter",
     "is_ssh_workspace_uri",
     "iter_stream_lines",
+    "map_claude_permission_mode",
     "map_codex_sandbox_mode",
+    "map_gemini_approval_mode",
+    "map_opencode_mode",
     "parse_ssh_config_hosts",
     "parse_ssh_workspace_uri",
     "resolve_cli_executable",
