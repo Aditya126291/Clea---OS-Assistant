@@ -393,19 +393,23 @@ def test_build_adapter_command_antigravity_local_and_ssh() -> None:
         workspace_dir="ssh://devbox/home/dev/my project",
         permission_mode="auto_workspace_edits",
     )
-    assert ssh_abs[:8] == [
+    assert ssh_abs[:12] == [
         "ssh",
         "-T",
         "-o",
         "BatchMode=yes",
         "-o",
         "ConnectTimeout=15",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
         "--",
         "devbox",
     ]
-    assert ssh_abs[8].startswith("cd '/home/dev/my project' && agy --input-format stream-json")
-    assert "--mode accept-edits --sandbox" in ssh_abs[8]
-    assert "--dangerously-skip-permissions" not in ssh_abs[8]
+    assert ssh_abs[12].startswith("cd '/home/dev/my project' && agy --input-format stream-json")
+    assert "--mode accept-edits --sandbox" in ssh_abs[12]
+    assert "--dangerously-skip-permissions" not in ssh_abs[12]
 
     ssh_tilde = build_adapter_command(
         "antigravity_ssh",
@@ -414,8 +418,8 @@ def test_build_adapter_command_antigravity_local_and_ssh() -> None:
         remote_path="~/work/repo",
         permission_mode="supervised",
     )
-    assert ssh_tilde[7] == "remote-1"
-    assert ssh_tilde[8].startswith('cd "$HOME"/work/repo && agy ')
+    assert ssh_tilde[11] == "remote-1"
+    assert ssh_tilde[12].startswith('cd "$HOME"/work/repo && agy ')
 
     with pytest.raises(ValueError, match="ssh_host"):
         build_adapter_command("antigravity_ssh", "hi", workspace_dir=r"C:\local\repo")
@@ -553,7 +557,7 @@ def test_parse_antigravity_ndjson_deltas_tools_and_cumulative_usage() -> None:
     assert "".join(deltas) == "Hello world! Turn 2 reply."
     assert parser.final_text == "Hello world! Turn 2 reply."
     assert [t.phase for t in tools] == ["started", "completed"]
-    assert tools[0].call_id == "step-2"
+    assert tools[0].call_id == "t1-step-2"
     assert tools[1].output == "12 passed"
     assert turns == [(1, "SUCCESS"), (2, "SUCCESS")]
     # Cumulative deltas: turn 1 (100, 40, 20), turn 2 (150, 50, 30)

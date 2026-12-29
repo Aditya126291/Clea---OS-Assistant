@@ -416,15 +416,20 @@ describe("VoiceCommanderPanel", () => {
     const [prompt, image, options] = sendMessageSpy.mock.calls[0] as [
       string,
       unknown,
-      { preserveView?: boolean } | undefined,
+      { preserveView?: boolean; source?: string; activeWorkspacePath?: string | null } | undefined,
     ];
     expect(prompt).toContain("Review this helper");
     expect(prompt).toContain("[Attached files]");
     expect(prompt).toContain("math.ts");
     expect(prompt).toContain("export const answer = 42;");
-    expect(prompt).toContain("[Active Harness workspace: /workspace/demo-app]");
+    // Workspace path travels as structured metadata (never polluting user_text)
+    expect(prompt).not.toContain("[Active Harness workspace:");
     expect(image).toBeUndefined();
-    expect(options).toEqual({ preserveView: true, source: "harness_commander" });
+    expect(options).toEqual({
+      preserveView: true,
+      source: "harness_commander",
+      activeWorkspacePath: "/workspace/demo-app",
+    });
 
     // Chips cleared after send
     expect(screen.queryByTestId("commander-attachment-chip")).toBeNull();
@@ -467,7 +472,11 @@ describe("VoiceCommanderPanel", () => {
     expect(imageArg).toBeDefined();
     expect(imageArg.mime_type).toBe("image/png");
     expect(imageArg.data_base64.length).toBeGreaterThan(0);
-    expect(imgOpts).toEqual({ preserveView: true, source: "harness_commander" });
+    expect(imgOpts).toEqual({
+      preserveView: true,
+      source: "harness_commander",
+      activeWorkspacePath: "/workspace/app",
+    });
 
     // Now test Electron window.cleaDesktop.pickFiles + direct spawn callback
     const pickFilesSpy = vi.fn().mockResolvedValue([
@@ -687,5 +696,82 @@ describe("VoiceCommanderPanel", () => {
       useCleaStore.setState({ sessionId: null, messages: [], voiceTranscripts: [] });
     });
     expect(screen.getByTestId("commander-clear-chat")).toBeDisabled();
+  });
+
+  it("renders inline ApprovalCard for msg.approvals, shows pending header badge, and wires respondApproval", async () => {
+    const respondApprovalSpy = vi.fn().mockResolvedValue(undefined);
+    useCleaStore.setState({
+      respondApproval: respondApprovalSpy,
+      messages: [
+        {
+          id: "m-approval-1",
+          role: "assistant",
+          content: "",
+          streaming: true,
+          toolCalls: [
+            {
+              callId: "tc-kill-port",
+              name: "system_diagnostics",
+              arguments: { kill_port_process: true, port: 8080 },
+              riskLevel: "destructive",
+              status: "running",
+            },
+          ],
+          approvals: [
+            {
+              approvalId: "appr-123",
+              callId: "tc-kill-port",
+              tool: "system_diagnostics",
+              arguments: { kill_port_process: true, port: 8080 },
+              riskLevel: "destructive",
+              timeoutSeconds: 120,
+              status: "pending",
+            },
+          ],
+        },
+      ],
+    });
+
+    render(
+      <VoiceCommanderPanel
+        width={380}
+        activeWorkspacePath="/workspace/clea"
+        onFocusAgent={vi.fn()}
+      />,
+    );
+
+    // Header displays pending approval badge
+    const badge = screen.getByTestId("commander-pending-approvals-badge");
+    expect(badge).toHaveTextContent("1 pending");
+
+    // Inline ApprovalCard renders inside CommanderFeed
+    const container = screen.getByTestId("commander-inline-approvals");
+    expect(container).toBeInTheDocument();
+    expect(screen.getByText(/Approval required:/i)).toBeInTheDocument();
+    expect(
+      screen.getByRole("region", { name: /Approval request for system_diagnostics/i }),
+    ).toBeInTheDocument();
+
+    // Destructive requires two-click confirmation before calling respondApproval
+    fireEvent.click(screen.getByRole("button", { name: /^Allow$/i }));
+    expect(respondApprovalSpy).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: /Confirm Destructive Action/i }));
+    expect(respondApprovalSpy).toHaveBeenCalledWith("appr-123", "allow");
+
+    // Once approval resolves, pending badge disappears
+    act(() => {
+      useCleaStore.setState((prev) => ({
+        messages: prev.messages.map((m) => ({
+          ...m,
+          approvals: m.approvals.map((a) => ({
+            ...a,
+            status: "resolved" as const,
+            decision: "allow" as const,
+            reason: "user" as const,
+          })),
+        })),
+      }));
+    });
+    expect(screen.queryByTestId("commander-pending-approvals-badge")).toBeNull();
   });
 });

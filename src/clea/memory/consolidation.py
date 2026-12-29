@@ -22,6 +22,7 @@ from uuid import uuid4
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 from clea.config import resolve_consolidation_provider
+from clea.core.router import is_local_only_route
 from clea.memory.database import is_synthetic_episodic_session, normalize_fact_category
 from clea.memory.store import (
     FIXED_SECTIONS,
@@ -33,11 +34,28 @@ from clea.memory.store import (
 )
 from clea.memory.three_tier import build_extractive_session_summary
 from clea.providers.base import LLMProvider, Message
+from clea.providers.ollama_health import (
+    OllamaHealthCache,
+    get_ollama_health_cache,
+    is_ollama_localhost_url,
+)
 
 logger = logging.getLogger(__name__)
 
 MAX_CONSOLIDATION_RETRIES = 3
+DEFAULT_CONSOLIDATION_MAX_WORKERS = 2
 BACKOFF_DELAYS = [60, 300, 900]  # Backoff in seconds: 1m, 5m, 15m
+DEFERRED_OLLAMA_OFFLINE_STATUS = "deferred_ollama_offline"
+_OLLAMA_OFFLINE_ERR_MARKERS: tuple[str, ...] = (
+    "endpoint unreachable",
+    "connection refused",
+    "actively refused",
+    "cooldown_offline",
+    "ensure ollama is running",
+    "connecterror",
+    "connecttimeout",
+    "timed out",
+)
 DEFAULT_MIN_USER_TURNS = 2
 DEFAULT_CONSOLIDATION_TIMEOUT_SECONDS = 60.0
 VOICE_COMPANION_MIN_NEW_MESSAGES = 2
@@ -308,6 +326,8 @@ class ConsolidationManager:
         llm_timeout_seconds: float | None = None,
         planner_provider: LLMProvider | None = None,
         use_env_provider: bool = False,
+        max_workers: int = DEFAULT_CONSOLIDATION_MAX_WORKERS,
+        health_cache: OllamaHealthCache | None = None,
     ) -> None:
         self.memory = memory
         self.provider = (
@@ -319,6 +339,11 @@ class ConsolidationManager:
             else provider
         )
         self.idle_seconds = idle_seconds
+        self.max_workers = max(1, int(max_workers))
+        self._health_cache = health_cache
+        self._state_lock = threading.RLock()
+        self._concurrency_sem_loop: asyncio.AbstractEventLoop | None = None
+        self._concurrency_sem: asyncio.Semaphore | None = None
         if llm_timeout_seconds is not None:
             resolved_timeout = float(llm_timeout_seconds)
         else:
@@ -689,8 +714,59 @@ class ConsolidationManager:
                 parts.append(chunk.text)
         return "".join(parts)
 
+    def _get_concurrency_sem(self) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        if self._concurrency_sem is None or self._concurrency_sem_loop is not loop:
+            self._concurrency_sem = asyncio.Semaphore(self.max_workers)
+            self._concurrency_sem_loop = loop
+        return self._concurrency_sem
+
+    def _ollama_base_url(self) -> str | None:
+        """Return localhost Ollama base URL if the active provider targets local Ollama."""
+        base_url = getattr(self.provider, "base_url", None)
+        if isinstance(base_url, str) and is_ollama_localhost_url(base_url):
+            return base_url
+        return None
+
+    def _effective_ollama_health_cache(self) -> OllamaHealthCache | None:
+        base_url = self._ollama_base_url()
+        if base_url is None:
+            return None
+        if self._health_cache is not None:
+            return self._health_cache
+        provider_cache_fn = getattr(self.provider, "_effective_health_cache", None)
+        if callable(provider_cache_fn):
+            cache = provider_cache_fn()
+            if isinstance(cache, OllamaHealthCache):
+                return cache
+        return get_ollama_health_cache()
+
+    def _is_provider_ollama_offline(self) -> bool:
+        base_url = self._ollama_base_url()
+        if base_url is None:
+            return False
+        cache = self._effective_ollama_health_cache()
+        return cache is not None and cache.is_offline(base_url)
+
+    @staticmethod
+    def _is_ollama_offline_error(error_msg: str) -> bool:
+        low = (error_msg or "").lower()
+        return any(marker in low for marker in _OLLAMA_OFFLINE_ERR_MARKERS)
+
     async def _call_model_for_json(self, prompt: str) -> tuple[ConsolidationOutput | None, str]:
         """Query LLM for consolidation JSON with timeout and one retry on validation error."""
+        if is_local_only_route() and getattr(self.provider, "provider_name", "") == "gemini":
+            return None, "Cloud consolidation blocked by local_only mode."
+
+        ollama_url = self._ollama_base_url()
+        health_cache = self._effective_ollama_health_cache()
+        if (
+            ollama_url is not None
+            and health_cache is not None
+            and health_cache.is_offline(ollama_url)
+        ):
+            return None, DEFERRED_OLLAMA_OFFLINE_STATUS
+
         messages = [Message(role="user", content=prompt)]
         call_kwargs = self._get_response_format_kwargs()
 
@@ -701,13 +777,22 @@ class ConsolidationManager:
                 timeout=self.llm_timeout_seconds,
             )
         except TimeoutError:
+            if ollama_url is not None and health_cache is not None:
+                health_cache.mark_offline(ollama_url, error="consolidation_timeout")
             return (
                 None,
                 f"Consolidation LLM call timed out after {self.llm_timeout_seconds:g}s "
                 "on attempt 1",
             )
         except Exception as exc:
-            return None, f"Provider error on attempt 1: {exc}"
+            err_s = f"Provider error on attempt 1: {exc}"
+            if (
+                ollama_url is not None
+                and health_cache is not None
+                and self._is_ollama_offline_error(err_s)
+            ):
+                health_cache.mark_offline(ollama_url, error=str(exc))
+            return None, err_s
 
         json_candidate = _extract_json_block(raw_output)
 
@@ -832,31 +917,35 @@ class ConsolidationManager:
                 running_emitted = True
                 await effective_status_cb("running", None)
 
-            running_state = self.load_state()
-            sessions_map = running_state.setdefault("sessions", {})
-            prev_sess_info = sessions_map.get(session_id) or sessions_map.get(resolved_sid) or {}
-            running_data = {
-                **prev_sess_info,
-                "status": "running",
-                "started_at": datetime.now().astimezone().isoformat(),
-            }
-            sessions_map[session_id] = running_data
-            if resolved_sid and resolved_sid != session_id:
-                sessions_map[resolved_sid] = running_data
-            self.save_state(running_state)
+            with self._state_lock:
+                running_state = self.load_state()
+                sessions_map = running_state.setdefault("sessions", {})
+                prev_sess_info = (
+                    sessions_map.get(session_id) or sessions_map.get(resolved_sid) or {}
+                )
+                running_data = {
+                    **prev_sess_info,
+                    "status": "running",
+                    "started_at": datetime.now().astimezone().isoformat(),
+                }
+                sessions_map[session_id] = running_data
+                if resolved_sid and resolved_sid != session_id:
+                    sessions_map[resolved_sid] = running_data
+                self.save_state(running_state)
 
             transcript = self.memory.get_transcript(session_id)
             if not transcript or not transcript.get("messages"):
                 # Empty session: mark completed without calling model
-                state = self.load_state()
-                now_iso = datetime.now().astimezone().isoformat()
-                sess_data = self._build_completed_session_data(0, now_iso, trivial=True)
-                state.setdefault("sessions", {})[session_id] = sess_data
-                if resolved_sid and resolved_sid != session_id:
-                    state["sessions"][resolved_sid] = sess_data
-                self._sync_voice_companion_state(state, transcript, now_iso)
-                state["last_consolidated_at"] = now_iso
-                self.save_state(state)
+                with self._state_lock:
+                    st_empty = self.load_state()
+                    now_iso_empty = datetime.now().astimezone().isoformat()
+                    sess_data = self._build_completed_session_data(0, now_iso_empty, trivial=True)
+                    st_empty.setdefault("sessions", {})[session_id] = sess_data
+                    if resolved_sid and resolved_sid != session_id:
+                        st_empty["sessions"][resolved_sid] = sess_data
+                    self._sync_voice_companion_state(st_empty, transcript, now_iso_empty)
+                    st_empty["last_consolidated_at"] = now_iso_empty
+                    self.save_state(st_empty)
                 terminal_emitted = True
                 if effective_status_cb is not None:
                     await effective_status_cb("succeeded", None)
@@ -882,15 +971,16 @@ class ConsolidationManager:
                 )
                 turn_str = f"{user_turns} turn{'s' if user_turns != 1 else ''}"
                 summary = f"Short session, {turn_str}"
+
                 self.memory.append_episode(
                     session_id=session_id,
                     summary=summary,
                     trivial=True,
                 )
                 res_sid = self.memory.resolve_session_id(session_id)
-                with self.memory._prune_lock:
-                    state = self.load_state()
-                    now_iso = datetime.now().astimezone().isoformat()
+                with self.memory._prune_lock, self._state_lock:
+                    st_triv = self.load_state()
+                    now_iso_triv = datetime.now().astimezone().isoformat()
                     if is_vc:
                         current_vc = self.memory.get_transcript(VOICE_COMPANION_SESSION_ID)
                         current_len = len(current_vc.get("messages", [])) if current_vc else 0
@@ -898,14 +988,14 @@ class ConsolidationManager:
                     else:
                         effective_turn_count = turn_count
                     sess_data = self._build_completed_session_data(
-                        effective_turn_count, now_iso, trivial=True
+                        effective_turn_count, now_iso_triv, trivial=True
                     )
-                    state.setdefault("sessions", {})[session_id] = sess_data
+                    st_triv.setdefault("sessions", {})[session_id] = sess_data
                     if res_sid and res_sid != session_id:
-                        state["sessions"][res_sid] = sess_data
-                    self._sync_voice_companion_state(state, transcript, now_iso)
-                    state["last_consolidated_at"] = now_iso
-                    self.save_state(state)
+                        st_triv["sessions"][res_sid] = sess_data
+                    self._sync_voice_companion_state(st_triv, transcript, now_iso_triv)
+                    st_triv["last_consolidated_at"] = now_iso_triv
+                    self.save_state(st_triv)
                 terminal_emitted = True
                 if effective_status_cb is not None:
                     await effective_status_cb("succeeded", None)
@@ -948,81 +1038,160 @@ class ConsolidationManager:
                     t_lines.append(f"[Tool Calls]: {json.dumps(tool_calls)}")
 
             prompt = "\n".join(t_lines)
-            parsed_output, error_msg = await self._call_model_for_json(prompt)
+            if self._is_provider_ollama_offline():
+                parsed_output, error_msg = None, DEFERRED_OLLAMA_OFFLINE_STATUS
+            else:
+                async with self._get_concurrency_sem():
+                    parsed_output, error_msg = await self._call_model_for_json(prompt)
 
-            state = await self._run_io(self.load_state)
             now = datetime.now().astimezone()
             now_iso = now.isoformat()
-            sess_info = state.setdefault("sessions", {}).get(session_id, {})
 
             if parsed_output is None:
-                current_retries = int(sess_info.get("retry_count", 0)) + 1
+                ollama_url = self._ollama_base_url()
+                is_ollama_deferred = ollama_url is not None and (
+                    error_msg == DEFERRED_OLLAMA_OFFLINE_STATUS
+                    or self._is_provider_ollama_offline()
+                    or self._is_ollama_offline_error(error_msg)
+                )
+                if is_ollama_deferred:
+                    detail_msg = (
+                        DEFERRED_OLLAMA_OFFLINE_STATUS
+                        if error_msg == DEFERRED_OLLAMA_OFFLINE_STATUS
+                        else f"{DEFERRED_OLLAMA_OFFLINE_STATUS}: {sanitize_error(error_msg)}"
+                    )
+
+                    def _record_deferred() -> str:
+                        with self._state_lock:
+                            st_def = self.load_state()
+                            cur_info = st_def.setdefault("sessions", {}).get(session_id, {})
+                            defer_count = int(cur_info.get("defer_count", 0)) + 1
+                            delay_sec = BACKOFF_DELAYS[
+                                min(defer_count - 1, len(BACKOFF_DELAYS) - 1)
+                            ]
+                            next_retry_iso_local = (now + timedelta(seconds=delay_sec)).isoformat()
+
+                            pending_state = self.load_pending()
+                            pending_state.setdefault("sessions", {})[session_id] = {
+                                "status": DEFERRED_OLLAMA_OFFLINE_STATUS,
+                                "retry_count": int(cur_info.get("retry_count", 0)),
+                                "defer_count": defer_count,
+                                "last_error": detail_msg,
+                                "last_attempt_at": now_iso,
+                                "next_retry_at": next_retry_iso_local,
+                            }
+                            self.save_pending(pending_state)
+
+                            preserved = {
+                                k: cur_info[k]
+                                for k in (
+                                    "last_consolidated_turn",
+                                    "last_consolidated_turn_count",
+                                    "last_consolidated_message_idx",
+                                    "last_consolidated_at",
+                                    "consolidated_at",
+                                )
+                                if k in cur_info
+                            }
+                            defer_data = {
+                                **preserved,
+                                "status": DEFERRED_OLLAMA_OFFLINE_STATUS,
+                                "pending": True,
+                                "retry_count": int(cur_info.get("retry_count", 0)),
+                                "defer_count": defer_count,
+                                "error": detail_msg,
+                                "last_error": detail_msg,
+                                "last_attempt_at": now_iso,
+                                "next_retry_at": next_retry_iso_local,
+                            }
+                            st_def["sessions"][session_id] = defer_data
+                            if resolved_sid and resolved_sid != session_id:
+                                st_def["sessions"][resolved_sid] = defer_data
+                            self.save_state(st_def)
+                            return next_retry_iso_local
+
+                    next_retry_iso = await self._run_io(_record_deferred)
+                    logger.info(
+                        "Deferred consolidation for session %s (%s); next retry at %s",
+                        session_id,
+                        DEFERRED_OLLAMA_OFFLINE_STATUS,
+                        next_retry_iso,
+                    )
+                    terminal_emitted = True
+                    if effective_status_cb is not None:
+                        await effective_status_cb("failed", DEFERRED_OLLAMA_OFFLINE_STATUS)
+                    return False
+
                 sanitized_err = sanitize_error(error_msg)
 
                 def _record_failure() -> None:
-                    pending_state = self.load_pending()
-                    is_pending = current_retries < MAX_CONSOLIDATION_RETRIES
+                    with self._state_lock:
+                        st_fail = self.load_state()
+                        cur_info = st_fail.setdefault("sessions", {}).get(session_id, {})
+                        current_retries = int(cur_info.get("retry_count", 0)) + 1
+                        pending_state = self.load_pending()
+                        is_pending = current_retries < MAX_CONSOLIDATION_RETRIES
 
-                    if is_pending:
-                        delay_sec = BACKOFF_DELAYS[
-                            min(current_retries - 1, len(BACKOFF_DELAYS) - 1)
-                        ]
-                        next_retry = now + timedelta(seconds=delay_sec)
-                        next_retry_iso = next_retry.isoformat()
-                        logger.warning(
-                            "Session %s consolidation attempt %d/%d failed: %s. "
-                            "Pending, next retry: %s",
-                            session_id,
-                            current_retries,
-                            MAX_CONSOLIDATION_RETRIES,
-                            sanitized_err,
-                            next_retry_iso,
-                        )
-                        pending_state.setdefault("sessions", {})[session_id] = {
-                            "status": "pending",
+                        if is_pending:
+                            delay_sec = BACKOFF_DELAYS[
+                                min(current_retries - 1, len(BACKOFF_DELAYS) - 1)
+                            ]
+                            next_retry = now + timedelta(seconds=delay_sec)
+                            next_retry_iso_fail: str | None = next_retry.isoformat()
+                            logger.warning(
+                                "Session %s consolidation attempt %d/%d failed: %s. "
+                                "Pending, next retry: %s",
+                                session_id,
+                                current_retries,
+                                MAX_CONSOLIDATION_RETRIES,
+                                sanitized_err,
+                                next_retry_iso_fail,
+                            )
+                            pending_state.setdefault("sessions", {})[session_id] = {
+                                "status": "pending",
+                                "retry_count": current_retries,
+                                "last_error": sanitized_err,
+                                "last_attempt_at": now_iso,
+                                "next_retry_at": next_retry_iso_fail,
+                            }
+                        else:
+                            next_retry_iso_fail = None
+                            logger.error(
+                                "Session %s consolidation failed after %d attempts "
+                                "(retry cap reached): %s",
+                                session_id,
+                                current_retries,
+                                sanitized_err,
+                            )
+                            pending_state.setdefault("sessions", {}).pop(session_id, None)
+
+                        self.save_pending(pending_state)
+
+                        preserved = {
+                            k: cur_info[k]
+                            for k in (
+                                "last_consolidated_turn",
+                                "last_consolidated_turn_count",
+                                "last_consolidated_message_idx",
+                                "last_consolidated_at",
+                                "consolidated_at",
+                            )
+                            if k in cur_info
+                        }
+                        fail_data = {
+                            **preserved,
+                            "status": "failed",
+                            "pending": is_pending,
                             "retry_count": current_retries,
+                            "error": sanitized_err,
                             "last_error": sanitized_err,
                             "last_attempt_at": now_iso,
-                            "next_retry_at": next_retry_iso,
+                            "next_retry_at": next_retry_iso_fail,
                         }
-                    else:
-                        next_retry_iso = None
-                        logger.error(
-                            "Session %s consolidation failed after %d attempts "
-                            "(retry cap reached): %s",
-                            session_id,
-                            current_retries,
-                            sanitized_err,
-                        )
-                        pending_state.setdefault("sessions", {}).pop(session_id, None)
-
-                    self.save_pending(pending_state)
-
-                    preserved = {
-                        k: sess_info[k]
-                        for k in (
-                            "last_consolidated_turn",
-                            "last_consolidated_turn_count",
-                            "last_consolidated_message_idx",
-                            "last_consolidated_at",
-                            "consolidated_at",
-                        )
-                        if k in sess_info
-                    }
-                    fail_data = {
-                        **preserved,
-                        "status": "failed",
-                        "pending": is_pending,
-                        "retry_count": current_retries,
-                        "error": sanitized_err,
-                        "last_error": sanitized_err,
-                        "last_attempt_at": now_iso,
-                        "next_retry_at": next_retry_iso,
-                    }
-                    state.setdefault("sessions", {})[session_id] = fail_data
-                    if resolved_sid and resolved_sid != session_id:
-                        state["sessions"][resolved_sid] = fail_data
-                    self.save_state(state)
+                        st_fail["sessions"][session_id] = fail_data
+                        if resolved_sid and resolved_sid != session_id:
+                            st_fail["sessions"][resolved_sid] = fail_data
+                        self.save_state(st_fail)
 
                 await self._run_io(_record_failure)
                 terminal_emitted = True
@@ -1032,12 +1201,13 @@ class ConsolidationManager:
 
             def _apply_consolidation_sync() -> None:
                 # Clear from pending on successful consolidation
-                pending_state = self.load_pending()
-                if session_id in pending_state.get("sessions", {}):
-                    pending_state["sessions"].pop(session_id, None)
-                if resolved_sid and resolved_sid in pending_state.get("sessions", {}):
-                    pending_state["sessions"].pop(resolved_sid, None)
-                self.save_pending(pending_state)
+                with self._state_lock:
+                    pending_state = self.load_pending()
+                    if session_id in pending_state.get("sessions", {}):
+                        pending_state["sessions"].pop(session_id, None)
+                    if resolved_sid and resolved_sid in pending_state.get("sessions", {}):
+                        pending_state["sessions"].pop(resolved_sid, None)
+                    self.save_pending(pending_state)
 
                 # 1. Append episode summary
                 self.memory.append_episode(
@@ -1147,11 +1317,12 @@ class ConsolidationManager:
             except Exception as emb_err:
                 logger.debug("Embedding backfill skipped after consolidation: %s", emb_err)
 
-            # 3. Mark completed under prune lock to prevent concurrent checkpoint drift
+            # 3. Mark completed under prune & state locks to prevent concurrent checkpoint drift
             def _mark_completed_sync() -> None:
                 res_sid = self.memory.resolve_session_id(session_id)
-                with self.memory._prune_lock:
+                with self.memory._prune_lock, self._state_lock:
                     st = self.load_state()
+                    cur_info = st.get("sessions", {}).get(session_id, {})
                     if is_vc:
                         current_vc = self.memory.get_transcript(VOICE_COMPANION_SESSION_ID)
                         current_len = len(current_vc.get("messages", [])) if current_vc else 0
@@ -1161,7 +1332,7 @@ class ConsolidationManager:
                     sess_data = self._build_completed_session_data(
                         effective_turn_count,
                         now_iso,
-                        retry_count=sess_info.get("retry_count", 0),
+                        retry_count=int(cur_info.get("retry_count", 0)),
                     )
                     st.setdefault("sessions", {})[session_id] = sess_data
                     if res_sid and res_sid != session_id:
@@ -1182,20 +1353,21 @@ class ConsolidationManager:
                 try:
 
                     def _save_cancelled() -> None:
-                        now_iso_c = datetime.now().astimezone().isoformat()
-                        st = self.load_state()
-                        prev = st.get("sessions", {}).get(session_id, {})
-                        fail_data = {
-                            **prev,
-                            "status": "failed",
-                            "error": "Cancelled",
-                            "last_error": "Cancelled",
-                            "last_attempt_at": now_iso_c,
-                        }
-                        st.setdefault("sessions", {})[session_id] = fail_data
-                        if resolved_sid and resolved_sid != session_id:
-                            st["sessions"][resolved_sid] = fail_data
-                        self.save_state(st)
+                        with self._state_lock:
+                            now_iso_c = datetime.now().astimezone().isoformat()
+                            st = self.load_state()
+                            prev = st.get("sessions", {}).get(session_id, {})
+                            fail_data = {
+                                **prev,
+                                "status": "failed",
+                                "error": "Cancelled",
+                                "last_error": "Cancelled",
+                                "last_attempt_at": now_iso_c,
+                            }
+                            st.setdefault("sessions", {})[session_id] = fail_data
+                            if resolved_sid and resolved_sid != session_id:
+                                st["sessions"][resolved_sid] = fail_data
+                            self.save_state(st)
 
                     await self._run_io(_save_cancelled)
                 except Exception:
@@ -1213,20 +1385,21 @@ class ConsolidationManager:
             try:
 
                 def _save_unexpected_err() -> None:
-                    now_iso_e = datetime.now().astimezone().isoformat()
-                    st = self.load_state()
-                    prev = st.get("sessions", {}).get(session_id, {})
-                    fail_data = {
-                        **prev,
-                        "status": "failed",
-                        "error": sanitized_err,
-                        "last_error": sanitized_err,
-                        "last_attempt_at": now_iso_e,
-                    }
-                    st.setdefault("sessions", {})[session_id] = fail_data
-                    if resolved_sid and resolved_sid != session_id:
-                        st["sessions"][resolved_sid] = fail_data
-                    self.save_state(st)
+                    with self._state_lock:
+                        now_iso_e = datetime.now().astimezone().isoformat()
+                        st = self.load_state()
+                        prev = st.get("sessions", {}).get(session_id, {})
+                        fail_data = {
+                            **prev,
+                            "status": "failed",
+                            "error": sanitized_err,
+                            "last_error": sanitized_err,
+                            "last_attempt_at": now_iso_e,
+                        }
+                        st.setdefault("sessions", {})[session_id] = fail_data
+                        if resolved_sid and resolved_sid != session_id:
+                            st["sessions"][resolved_sid] = fail_data
+                        self.save_state(st)
 
                 await self._run_io(_save_unexpected_err)
             except Exception:
@@ -1366,6 +1539,8 @@ class ConsolidationManager:
 
             return _status_cb
 
+        eligible_sids: list[str] = []
+
         for t in transcripts:
             sid = t["session_id"]
             if sid == VOICE_COMPANION_SESSION_ID:
@@ -1383,6 +1558,8 @@ class ConsolidationManager:
                         seen_calls.append(cid)
                 if seen_calls:
                     for cid in seen_calls:
+                        if self._is_provider_ollama_offline():
+                            break
                         c_state = state.get("sessions", {}).get(cid)
                         p_info = pending_data.get(cid)
                         need_call = False
@@ -1392,7 +1569,21 @@ class ConsolidationManager:
                             p_info is not None
                             and int(p_info.get("retry_count", 0)) < MAX_CONSOLIDATION_RETRIES
                         ):
-                            need_call = True
+                            if (
+                                ignore_backoff
+                                and p_info.get("status") != DEFERRED_OLLAMA_OFFLINE_STATUS
+                            ):
+                                need_call = True
+                            else:
+                                next_retry_str = p_info.get("next_retry_at")
+                                if not next_retry_str:
+                                    need_call = True
+                                else:
+                                    try:
+                                        if now >= datetime.fromisoformat(next_retry_str):
+                                            need_call = True
+                                    except Exception:
+                                        need_call = True
                         elif c_state.get("status") == "completed":
                             last_turn = c_state.get("last_consolidated_turn")
                             call_msg_count = sum(
@@ -1426,7 +1617,7 @@ class ConsolidationManager:
             elif is_in_pending and p_info is not None:
                 retries = int(p_info.get("retry_count", 0))
                 if retries < MAX_CONSOLIDATION_RETRIES:
-                    if ignore_backoff:
+                    if ignore_backoff and p_info.get("status") != DEFERRED_OLLAMA_OFFLINE_STATUS:
                         should_process = True
                     else:
                         next_retry_str = p_info.get("next_retry_at")
@@ -1460,12 +1651,30 @@ class ConsolidationManager:
                     if is_in_pending
                     else (session_state.get("status") if session_state else "unprocessed"),
                 )
+                eligible_sids.append(sid)
 
-                ok = await self.consolidate_session(
-                    sid, force=True, on_task_status=_make_status_cb(sid)
+        if eligible_sids:
+            # Process up to max_workers concurrently; abort remaining LLM backlog immediately
+            # if Ollama transitions to COOLDOWN_OFFLINE so startup never storms an offline host.
+            async def _run_one(target_sid: str) -> bool:
+                return await self.consolidate_session(
+                    target_sid,
+                    force=True,
+                    on_task_status=_make_status_cb(target_sid),
                 )
-                if ok:
-                    consolidated_count += 1
+
+            batch_size = max(1, self.max_workers)
+            for idx in range(0, len(eligible_sids), batch_size):
+                if idx > 0 and self._is_provider_ollama_offline():
+                    logger.info(
+                        "Stopping remaining crash-recovery consolidation batch (%d session(s)) "
+                        "because Ollama is in COOLDOWN_OFFLINE.",
+                        len(eligible_sids) - idx,
+                    )
+                    break
+                batch = eligible_sids[idx : idx + batch_size]
+                results = await asyncio.gather(*(_run_one(s) for s in batch))
+                consolidated_count += sum(1 for ok in results if ok)
 
         return consolidated_count
 
@@ -1475,7 +1684,7 @@ class ConsolidationManager:
         last_at = state.get("last_consolidated_at")
         unresolved = []
         for sid, info in state.get("sessions", {}).items():
-            if info.get("status") in {"failed", "pending"}:
+            if info.get("status") in {"failed", "pending", DEFERRED_OLLAMA_OFFLINE_STATUS}:
                 err = info.get("last_error") or info.get("error", "Consolidation warning")
                 unresolved.append(f"Session {sid[:8]}: {err}")
         failed_notice = "; ".join(unresolved[-3:]) if unresolved else None
@@ -1491,7 +1700,7 @@ class ConsolidationManager:
             pending.append(
                 {
                     "session_id": sid,
-                    "status": "pending",
+                    "status": str(info.get("status") or "pending"),
                     "retry_count": int(info.get("retry_count", 1)),
                     "error": info.get("last_error") or info.get("error"),
                     "last_attempt_at": info.get("last_attempt_at"),

@@ -715,11 +715,11 @@ describe("HarnessAppShell full-window 3-panel shell", () => {
       await Promise.resolve();
     });
 
-    expect(sendMessageSpy).toHaveBeenCalledWith(
-      expect.stringContaining("Launch an audit agent"),
-      undefined,
-      { preserveView: true, source: "harness_commander" },
-    );
+    expect(sendMessageSpy).toHaveBeenCalledWith("Launch an audit agent", undefined, {
+      preserveView: true,
+      source: "harness_commander",
+      activeWorkspacePath: "/workspace/clea",
+    });
   });
 
   it("keeps paused clea_local runs steerable with Paused (step limit) label and prompt", () => {

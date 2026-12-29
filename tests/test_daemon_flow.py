@@ -180,8 +180,10 @@ async def test_daemon_streams_reply_runs_tool_and_writes_daily_log(tmp_path: Pat
             assert final_resp.result["text"] == "Hello from Clea!"
             assert [e.event for e in events] == [
                 "task_status",
+                "usage",
                 "tool_call_started",
                 "tool_call_finished",
+                "usage",
                 "assistant_token",
                 "assistant_token",
                 "task_status",
@@ -189,14 +191,14 @@ async def test_daemon_streams_reply_runs_tool_and_writes_daily_log(tmp_path: Pat
             assert isinstance(events[0], TaskStatusEvent)
             assert events[0].data.status == "running"
             assert events[0].data.kind == "chat_turn"
-            assert isinstance(events[1], ToolCallStartedEvent)
-            assert events[1].data.risk_level == "read_only"
-            assert isinstance(events[2], ToolCallFinishedEvent)
-            assert events[2].data.is_error is False
-            assert isinstance(events[3], AssistantTokenEvent)
-            assert isinstance(events[5], TaskStatusEvent)
-            assert events[5].data.status == "succeeded"
-            assert events[5].data.kind == "chat_turn"
+            assert isinstance(events[2], ToolCallStartedEvent)
+            assert events[2].data.risk_level == "read_only"
+            assert isinstance(events[3], ToolCallFinishedEvent)
+            assert events[3].data.is_error is False
+            assert isinstance(events[5], AssistantTokenEvent)
+            assert isinstance(events[7], TaskStatusEvent)
+            assert events[7].data.status == "succeeded"
+            assert events[7].data.kind == "chat_turn"
 
             daily_content = memory.read_daily()
             assert "**User:** What time is it?" in daily_content

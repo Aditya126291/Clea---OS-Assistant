@@ -1477,7 +1477,7 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
             source_chat_session_id: prevRun?.source_chat_session_id ?? null,
             goal: prevRun?.goal ?? "",
             steps_taken: d.steps_taken ?? prevRun?.steps_taken ?? 0,
-            max_steps: d.max_steps ?? prevRun?.max_steps ?? 12,
+            max_steps: d.max_steps ?? prevRun?.max_steps ?? 35,
             goal_verified:
               d.goal_verified !== undefined ? d.goal_verified : (prevRun?.goal_verified ?? null),
             verification_scope:

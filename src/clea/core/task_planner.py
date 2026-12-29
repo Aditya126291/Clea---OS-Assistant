@@ -14,11 +14,13 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
 import inspect
 import json
 import logging
 import re
 import time
+from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1400,8 +1402,9 @@ class TaskPlanner:
         consecutive_unchanged_cycles = 0
         noop_target_counts: dict[tuple[str, str], int] = {}
         readonly_failure_counts: dict[tuple[str, str], int] = {}
-        last_failed_tool_name: str | None = None
-        consecutive_same_tool_failures = 0
+        identical_transport_failures: dict[tuple[str, str], int] = {}
+        rolling_transport_failures: deque[bool] = deque(maxlen=6)
+        unavailable_adapter_attempts: dict[str, int] = {}
         last_snapshot_progress_sig: tuple[Any, ...] | None = None
         consecutive_identical_snapshots = 0
         soft_blocked_snapshot_warned = False
@@ -2098,53 +2101,91 @@ class TaskPlanner:
                     consecutive_identical_snapshots = 0
                     soft_blocked_snapshot_warned = False
 
-                tool_failed = (
+                transport_failed = bool(
                     is_error
                     or result_dict.get("ok") is False
-                    or (call.name == "locate_visual_target" and result_dict.get("found") is False)
+                    or result_dict.get("success") is False
+                )
+                tool_failed = transport_failed or (
+                    call.name == "locate_visual_target" and result_dict.get("found") is False
                 )
 
-                # Smart stall detection: immediate abort on adapter_unavailable
+                # Recoverable adapter_unavailable handling: only abort if the exact same
+                # unavailable adapter is retried twice or zero alternatives exist.
                 unavail_reason = _detect_adapter_unavailable_dict(result_dict)
                 if unavail_reason is not None:
-                    abort_summary = (
-                        f"Stopped immediately because adapter is unavailable during {call.name}: "
-                        f"{unavail_reason}"
+                    adapter_name = str(
+                        result_dict.get("adapter") or call_args.get("adapter") or "unknown"
+                    ).strip()
+                    adapter_key = adapter_name.lower()
+                    raw_avail = result_dict.get("available_adapters")
+                    available_adapters = (
+                        [
+                            str(a).strip()
+                            for a in raw_avail
+                            if str(a).strip() and str(a).strip().lower() != adapter_key
+                        ]
+                        if isinstance(raw_avail, list)
+                        else []
                     )
-                    res = TaskRunResult(
-                        ok=False,
-                        task_id=tid,
-                        status="failed",
-                        goal_verified=False,
-                        verification_scope=last_verification_scope,
-                        summary=abort_summary,
-                        steps_taken=running.steps_taken,
-                        used_tiers=list(running.used_tiers),
-                        abort_reason="adapter_unavailable",
-                        error=unavail_reason,
+                    has_alternatives = bool(available_adapters)
+                    result_dict = dict(result_dict)
+                    result_dict["ok"] = False
+                    result_dict["recoverable"] = has_alternatives
+                    result_dict["error"] = "adapter_unavailable"
+                    result_dict["available_adapters"] = available_adapters
+                    unavailable_adapter_attempts[adapter_key] = (
+                        unavailable_adapter_attempts.get(adapter_key, 0) + 1
                     )
-                    await self._emit_progress(
-                        TaskProgressData(
+                    if unavailable_adapter_attempts[adapter_key] >= 2 or not has_alternatives:
+                        abort_summary = (
+                            f"Stopped because adapter '{adapter_name}' is unavailable during "
+                            f"{call.name}: {unavail_reason}"
+                        )
+                        res = TaskRunResult(
+                            ok=False,
                             task_id=tid,
                             status="failed",
-                            step=running.steps_taken,
-                            max_steps=step_budget,
-                            tier=tier,
-                            tool=call.name,
-                            summary=abort_summary,
                             goal_verified=False,
+                            verification_scope=last_verification_scope,
+                            summary=abort_summary,
+                            steps_taken=running.steps_taken,
+                            used_tiers=list(running.used_tiers),
+                            abort_reason="adapter_unavailable",
+                            error=unavail_reason,
                         )
-                    )
-                    return res
+                        await self._emit_progress(
+                            TaskProgressData(
+                                task_id=tid,
+                                status="failed",
+                                step=running.steps_taken,
+                                max_steps=step_budget,
+                                tier=tier,
+                                tool=call.name,
+                                summary=abort_summary,
+                                goal_verified=False,
+                            )
+                        )
+                        return res
 
-                # Smart 3-strike same-tool consecutive failure guard (independent of arg tweaks)
-                if tool_failed:
-                    if call.name == last_failed_tool_name:
-                        consecutive_same_tool_failures += 1
-                    else:
-                        last_failed_tool_name = call.name
-                        consecutive_same_tool_failures = 1
-                    if consecutive_same_tool_failures >= 3:
+                # Transport-level stall detection keyed by (tool_name, normalized_args_hash)
+                # plus a rolling failure window (>=5 transport failures in last 6 calls across
+                # ANY tools), allowing valid argument pivots while catching A->B->A->B loops.
+                args_hash = hashlib.sha256(
+                    json.dumps(
+                        call_args, sort_keys=True, separators=(",", ":"), default=str
+                    ).encode("utf-8")
+                ).hexdigest()[:16]
+                call_ident_key = (call.name.strip().lower(), args_hash)
+                rolling_transport_failures.append(transport_failed)
+                if transport_failed:
+                    ident_count = identical_transport_failures.get(call_ident_key, 0) + 1
+                    identical_transport_failures[call_ident_key] = ident_count
+                    rolling_tripped = (
+                        len(rolling_transport_failures) >= 5
+                        and sum(rolling_transport_failures) >= 5
+                    )
+                    if ident_count >= 3 or rolling_tripped:
                         last_err = str(
                             result_dict.get("error")
                             or result_dict.get("message")
@@ -2152,8 +2193,9 @@ class TaskPlanner:
                             or "tool error"
                         ).strip()
                         abort_summary = (
-                            f"Stopped after tool '{call.name}' failed "
-                            f"{consecutive_same_tool_failures} times in a row. "
+                            f"Stopped after tool failures tripped the circuit breaker on "
+                            f"'{call.name}' ({sum(rolling_transport_failures)}/"
+                            f"{len(rolling_transport_failures)} recent calls failed). "
                             f"Last error: {last_err}"
                         )
                         res = TaskRunResult(
@@ -2182,8 +2224,7 @@ class TaskPlanner:
                         )
                         return res
                 else:
-                    last_failed_tool_name = None
-                    consecutive_same_tool_failures = 0
+                    identical_transport_failures.pop(call_ident_key, None)
                 is_repeated_unchanged_action = (
                     last_snapshot_state_sig is not None
                     and unchanged_action_cycle_counts.get(
@@ -2509,6 +2550,9 @@ class TaskPlanner:
                 tool_name,
                 arguments,
                 confirm=_confirm_with_policy,
+                permission_mode=self.permission_mode,
+                interaction_mode=self.interaction_mode,
+                workspace_root=self.workspace_root,
             )
             cleaned = _sanitize_result_for_planner(raw)
             is_err = cleaned.get("ok") is False

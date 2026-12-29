@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import os
 import re
 import stat
@@ -9,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from clea.core.policy import (
     ToolPolicyMetadata,
@@ -18,7 +20,14 @@ from clea.core.policy import (
     resolve_user_desktop_dir,
 )
 from clea.tools.registry import RiskLevel, ToolRegistry, _sanitize_audit_string
-from clea.tools.subprocess_utils import run_hidden, run_powershell_hidden
+from clea.tools.subprocess_utils import (
+    build_scrubbed_shell_env,
+    run_hidden,
+    run_powershell_hidden,
+)
+
+ShellKind = Literal["powershell", "cmd", "python"]
+_VALID_SHELLS: frozenset[str] = frozenset({"powershell", "cmd", "python"})
 
 _MAX_SHELL_OUTPUT_CHARS = 16_000
 _MIN_SHELL_TIMEOUT_S = 1.0
@@ -94,6 +103,14 @@ WRITE_FILE_SCHEMA: dict[str, Any] = {
             "default": True,
             "description": "Create missing parent directories before writing.",
         },
+        "override_readonly": {
+            "type": "boolean",
+            "default": False,
+            "description": (
+                "If true, clear the read-only attribute on an existing non-protected file "
+                "before overwriting."
+            ),
+        },
     },
     "required": ["path", "content"],
     "additionalProperties": False,
@@ -139,6 +156,14 @@ EDIT_FILE_SCHEMA: dict[str, Any] = {
             "default": False,
             "description": "Replace all occurrences instead of requiring a unique match.",
         },
+        "override_readonly": {
+            "type": "boolean",
+            "default": False,
+            "description": (
+                "If true, clear the read-only attribute on an existing non-protected file "
+                "before editing."
+            ),
+        },
     },
     "required": ["path", "old_text", "new_text"],
     "additionalProperties": False,
@@ -183,6 +208,14 @@ RUN_SHELL_COMMAND_SCHEMA: dict[str, Any] = {
             "minimum": _MIN_SHELL_TIMEOUT_S,
             "maximum": _MAX_SHELL_TIMEOUT_S,
             "description": "Command timeout in seconds (clamped to 1..120).",
+        },
+        "shell": {
+            "type": "string",
+            "enum": ["powershell", "cmd", "python"],
+            "default": "powershell",
+            "description": (
+                "Interpreter to run: 'powershell' (EncodedCommand, default), 'cmd', or 'python'."
+            ),
         },
     },
     "required": ["command"],
@@ -263,7 +296,84 @@ def _is_hidden_entry(entry: os.DirEntry[str]) -> bool:
     return False
 
 
-def write_file(path: str, content: str, create_dirs: bool = True) -> dict[str, Any]:
+def _is_file_readonly(target: Path) -> bool:
+    """Return True if *target* exists and has the read-only attribute / lacks write bit."""
+    try:
+        st = target.stat()
+    except OSError:
+        return False
+    if sys.platform == "win32":
+        attrs = getattr(st, "st_file_attributes", 0)
+        ro_flag = getattr(stat, "FILE_ATTRIBUTE_READONLY", 0x1)
+        if attrs & ro_flag:
+            return True
+        return not bool(st.st_mode & stat.S_IWRITE)
+    return not bool(st.st_mode & stat.S_IWUSR)
+
+
+def _clear_readonly_attribute(target: Path) -> None:
+    """Clear the read-only file attribute on *target* safely."""
+    st = target.stat()
+    os.chmod(target, st.st_mode | stat.S_IWRITE | stat.S_IWUSR)
+    if sys.platform == "win32":
+        attrs = getattr(st, "st_file_attributes", 0)
+        ro_flag = getattr(stat, "FILE_ATTRIBUTE_READONLY", 0x1)
+        if attrs & ro_flag:
+            try:
+                k32 = ctypes.windll.kernel32
+                k32.SetFileAttributesW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32]
+                k32.SetFileAttributesW.restype = ctypes.c_int
+                k32.SetFileAttributesW(str(target), int(attrs & ~ro_flag))
+            except Exception:
+                pass
+
+
+def _classify_write_os_error(target: Path, exc: OSError) -> tuple[str, str]:
+    """Classify a write/edit ``OSError`` into structured ``(error_code, hint)``."""
+    winerr = getattr(exc, "winerror", None)
+    err_no = getattr(exc, "errno", None)
+
+    if winerr in (32, 33) or err_no in (errno.EAGAIN, errno.EBUSY, getattr(errno, "ETXTBSY", -1)):
+        return (
+            "file_locked",
+            f"Target file '{target}' is locked or open exclusively by another process.",
+        )
+
+    if isinstance(exc, PermissionError) or winerr == 5 or err_no in (errno.EACCES, errno.EPERM):
+        if target.exists():
+            if _is_file_readonly(target):
+                return (
+                    "read_only_attribute",
+                    (
+                        f"Target file '{target}' has the read-only attribute set. "
+                        "Retry with override_readonly=True to clear read-only and overwrite."
+                    ),
+                )
+            # Probe whether the file is exclusively locked by another process (WinError 32/33)
+            try:
+                with target.open("r+b"):
+                    pass
+            except OSError as probe_exc:
+                probe_winerr = getattr(probe_exc, "winerror", None)
+                if probe_winerr in (32, 33):
+                    return (
+                        "file_locked",
+                        f"Target file '{target}' is locked by another process.",
+                    )
+        return (
+            "acl_denied",
+            f"Access to '{target}' was denied by filesystem permissions/ACL.",
+        )
+
+    return ("os_error", str(exc))
+
+
+def write_file(
+    path: str,
+    content: str,
+    create_dirs: bool = True,
+    override_readonly: bool = False,
+) -> dict[str, Any]:
     """Create or overwrite a UTF-8 text file silently and atomically."""
     if not isinstance(path, str) or not path.strip():
         return {
@@ -300,12 +410,30 @@ def write_file(path: str, content: str, create_dirs: bool = True) -> dict[str, A
                 "message": f"Parent directory '{resolved.parent}' does not exist.",
                 "goal_verified": False,
             }
+        if resolved.exists() and _is_file_readonly(resolved):
+            if override_readonly:
+                _clear_readonly_attribute(resolved)
+            else:
+                return {
+                    "ok": False,
+                    "error": "write_failed",
+                    "error_code": "read_only_attribute",
+                    "message": f"Permission denied: '{resolved}' has the read-only attribute set.",
+                    "hint": (
+                        "Target file has the read-only attribute set. Retry with "
+                        "override_readonly=True to clear read-only and overwrite."
+                    ),
+                    "goal_verified": False,
+                }
         bytes_written = _atomic_write_text(resolved, content)
     except OSError as exc:
+        error_code, hint = _classify_write_os_error(resolved, exc)
         return {
             "ok": False,
             "error": "write_failed",
+            "error_code": error_code,
             "message": str(exc),
+            "hint": hint,
             "goal_verified": False,
         }
 
@@ -391,6 +519,7 @@ def edit_file(
     old_text: str,
     new_text: str,
     replace_all: bool = False,
+    override_readonly: bool = False,
 ) -> dict[str, Any]:
     """Replace exact text inside a UTF-8 file silently and atomically."""
     if not isinstance(path, str) or not path.strip():
@@ -428,10 +557,13 @@ def edit_file(
     try:
         original = resolved.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
+        error_code, hint = _classify_write_os_error(resolved, exc)
         return {
             "ok": False,
             "error": "read_failed",
+            "error_code": error_code,
             "message": str(exc),
+            "hint": hint,
             "goal_verified": False,
         }
 
@@ -463,12 +595,30 @@ def edit_file(
         replacements = 1
 
     try:
+        if _is_file_readonly(resolved):
+            if override_readonly:
+                _clear_readonly_attribute(resolved)
+            else:
+                return {
+                    "ok": False,
+                    "error": "write_failed",
+                    "error_code": "read_only_attribute",
+                    "message": f"Permission denied: '{resolved}' has the read-only attribute set.",
+                    "hint": (
+                        "Target file has the read-only attribute set. Retry with "
+                        "override_readonly=True to clear read-only and overwrite."
+                    ),
+                    "goal_verified": False,
+                }
         _atomic_write_text(resolved, updated)
     except OSError as exc:
+        error_code, hint = _classify_write_os_error(resolved, exc)
         return {
             "ok": False,
             "error": "write_failed",
+            "error_code": error_code,
             "message": str(exc),
+            "hint": hint,
             "goal_verified": False,
         }
 
@@ -554,13 +704,25 @@ def run_shell_command(
     command: str,
     cwd: str | None = None,
     timeout_seconds: float = 30.0,
+    shell: ShellKind = "powershell",
 ) -> dict[str, Any]:
-    """Run a silent background shell command with hidden console flags."""
+    """Run a silent background shell command with hidden console flags and tree cleanup."""
     if not isinstance(command, str) or not command.strip():
         return {
             "ok": False,
             "error": "invalid_command",
             "message": "A non-empty command is required.",
+            "goal_verified": False,
+        }
+
+    norm_shell = str(shell or "powershell").strip().lower()
+    if norm_shell not in _VALID_SHELLS:
+        return {
+            "ok": False,
+            "error": "invalid_shell",
+            "message": (
+                f"Unsupported shell '{shell}'. Choose one of: 'powershell', 'cmd', 'python'."
+            ),
             "goal_verified": False,
         }
 
@@ -593,19 +755,43 @@ def run_shell_command(
 
     effective_cwd = resolved_cwd if resolved_cwd is not None else Path.cwd()
     clamped_timeout = max(_MIN_SHELL_TIMEOUT_S, min(_MAX_SHELL_TIMEOUT_S, float(timeout_seconds)))
+    scrubbed_env = build_scrubbed_shell_env()
 
     try:
-        if sys.platform == "win32":
-            completed = run_powershell_hidden(
-                command,
+        if norm_shell == "python":
+            completed = run_hidden(
+                [sys.executable, "-c", command],
                 timeout=clamped_timeout,
                 cwd=resolved_cwd,
+                env=scrubbed_env,
+                stdin=subprocess.DEVNULL,
             )
+        elif sys.platform == "win32":
+            if norm_shell == "cmd":
+                comspec = os.environ.get("COMSPEC") or "cmd.exe"
+                completed = run_hidden(
+                    [comspec, "/d", "/s", "/c", command],
+                    timeout=clamped_timeout,
+                    cwd=resolved_cwd,
+                    env=scrubbed_env,
+                    stdin=subprocess.DEVNULL,
+                )
+            else:
+                completed = run_powershell_hidden(
+                    command,
+                    encoded=True,
+                    timeout=clamped_timeout,
+                    cwd=resolved_cwd,
+                    env=scrubbed_env,
+                    stdin=subprocess.DEVNULL,
+                )
         else:
             completed = run_hidden(
                 ["/bin/sh", "-c", command],
                 timeout=clamped_timeout,
                 cwd=resolved_cwd,
+                env=scrubbed_env,
+                stdin=subprocess.DEVNULL,
             )
     except subprocess.TimeoutExpired as exc:
         out_raw = (
@@ -625,6 +811,7 @@ def run_shell_command(
             "stdout": _bound_and_sanitize_output(out_raw),
             "stderr": _bound_and_sanitize_output(err_raw),
             "cwd": str(effective_cwd),
+            "shell": norm_shell,
             "goal_verified": False,
         }
     except OSError as exc:
@@ -635,6 +822,7 @@ def run_shell_command(
             "stdout": "",
             "stderr": _bound_and_sanitize_output(str(exc)),
             "cwd": str(effective_cwd),
+            "shell": norm_shell,
             "goal_verified": False,
         }
 
@@ -645,6 +833,7 @@ def run_shell_command(
         "stdout": _bound_and_sanitize_output(completed.stdout),
         "stderr": _bound_and_sanitize_output(completed.stderr),
         "cwd": str(effective_cwd),
+        "shell": norm_shell,
         "goal_verified": rc == 0,
     }
 

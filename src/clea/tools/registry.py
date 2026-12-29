@@ -17,7 +17,15 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from clea.core.policy import ToolPolicyMetadata, derive_default_policy
+from clea.core.policy import (
+    InteractionMode,
+    RuntimePermissionMode,
+    RuntimePolicyEngine,
+    ToolEffect,
+    ToolPolicyMetadata,
+    derive_default_policy,
+    is_path_within_workspace,
+)
 from clea.paths import default_data_dir
 
 
@@ -252,13 +260,28 @@ async def _maybe_await(value: Any) -> Any:
     return value
 
 
+def _effect_to_risk_level(effect: ToolEffect) -> RiskLevel:
+    if effect == "destructive":
+        return RiskLevel.DESTRUCTIVE
+    if effect == "read_only":
+        return RiskLevel.READ_ONLY
+    return RiskLevel.REVERSIBLE
+
+
 class ToolRegistry:
     """Central registry that validates, authorizes, audits, and executes tools."""
 
-    def __init__(self, audit_logger: AuditLogger | None = None) -> None:
+    def __init__(
+        self,
+        audit_logger: AuditLogger | None = None,
+        policy_engine: RuntimePolicyEngine | None = None,
+    ) -> None:
         self._tools: dict[str, RegisteredTool] = {}
         self._has_explicit_audit_logger = audit_logger is not None
         self._audit = audit_logger or AuditLogger()
+        self._policy_engine = policy_engine or RuntimePolicyEngine(
+            default_permission_mode=RuntimePermissionMode.SUPERVISED,
+        )
 
     def bind_default_audit_log_path(self, log_path: Path) -> bool:
         """Bind default audit.jsonl path when no explicit AuditLogger was provided."""
@@ -315,26 +338,120 @@ class ToolRegistry:
         arguments: dict[str, Any] | None = None,
         *,
         confirm: ConfirmationCallback | None = None,
+        permission_mode: RuntimePermissionMode | str | None = None,
+        interaction_mode: InteractionMode | str | None = None,
+        workspace_root: Path | None = None,
+        destructive_confirmed: bool = False,
     ) -> Any:
-        """Execute a registered tool after enforcing risk-level permission checks."""
+        """Execute a registered tool after enforcing RuntimePolicyEngine checks."""
         if name not in self._tools:
             raise ToolNotFoundError(f"Unknown tool: {name}")
 
         tool = self._tools[name]
         args = arguments or {}
 
-        needs_confirm = requires_approval(tool.definition.risk_level) and not (
-            tool.definition.auto_approve and tool.definition.risk_level is not RiskLevel.DESTRUCTIVE
+        decision = self._policy_engine.evaluate(
+            tool.definition,
+            args,
+            interaction_mode=interaction_mode,
+            permission_mode=permission_mode,
+            workspace_root=workspace_root,
+            destructive_confirmed=destructive_confirmed,
         )
+        effective_effect = decision.effective_effect
+        effective_risk = _effect_to_risk_level(effective_effect)
+        effective_pmode = (
+            RuntimePermissionMode(permission_mode)
+            if permission_mode is not None
+            else self._policy_engine.default_permission_mode
+        )
+
+        if not decision.allowed:
+            msg = decision.reason or f"Policy denied execution of tool '{name}'."
+            self._audit.record(
+                tool_name=name,
+                risk_level=effective_risk,
+                arguments=args,
+                allowed=False,
+                outcome="denied",
+                error=msg,
+            )
+            raise PermissionDeniedError(msg)
+
+        is_window_close = (
+            effective_effect == "os_mutate"
+            and tool.definition.name == "manage_window"
+            and str(args.get("action") or "").strip().lower() == "close"
+        )
+        static_requires_confirm = (
+            requires_approval(tool.definition.risk_level) and not tool.definition.auto_approve
+        )
+
+        if effective_effect == "destructive":
+            needs_confirm = decision.requires_approval
+        elif effective_effect == "read_only":
+            needs_confirm = False
+        elif is_window_close and effective_pmode is not RuntimePermissionMode.FULL_ACCESS:
+            needs_confirm = True
+        elif permission_mode is None:
+            if workspace_root is not None and effective_effect == "workspace_write":
+                needs_confirm = decision.inside_workspace is not True
+            elif workspace_root is not None and effective_effect == "command_exec":
+                raw_cwd = args.get("cwd")
+                cwd_contained = (
+                    isinstance(raw_cwd, str)
+                    and bool(raw_cwd.strip())
+                    and is_path_within_workspace(raw_cwd, workspace_root)
+                )
+                needs_confirm = not cwd_contained
+            else:
+                needs_confirm = static_requires_confirm
+        else:
+            needs_confirm = decision.requires_approval
+            if effective_pmode is RuntimePermissionMode.AUTO_SAFE:
+                if (
+                    workspace_root is not None
+                    and effective_effect == "workspace_write"
+                    and decision.inside_workspace is True
+                ):
+                    # Active workspace edits are auto-allowed inside the bound workspace.
+                    needs_confirm = False
+                elif (
+                    workspace_root is not None
+                    and effective_effect == "workspace_write"
+                    and decision.inside_workspace is False
+                ):
+                    needs_confirm = True
+                elif workspace_root is not None and effective_effect == "command_exec":
+                    raw_cwd = args.get("cwd")
+                    cwd_contained = (
+                        isinstance(raw_cwd, str)
+                        and bool(raw_cwd.strip())
+                        and is_path_within_workspace(raw_cwd, workspace_root)
+                    )
+                    if not cwd_contained:
+                        needs_confirm = True
+                elif static_requires_confirm:
+                    # Honor explicit auto_approve=False on reversible/mutating tools.
+                    needs_confirm = True
+
         if needs_confirm:
             approved = False
+            confirm_def = (
+                tool.definition
+                if tool.definition.risk_level is effective_risk
+                else tool.definition.model_copy(update={"risk_level": effective_risk})
+            )
             if confirm is not None:
-                approved = bool(await _maybe_await(confirm(tool.definition, args)))
+                approved = bool(await _maybe_await(confirm(confirm_def, args)))
             if not approved:
-                msg = f"Permission denied for {tool.definition.risk_level.value} tool '{name}'."
+                msg = (
+                    f"Permission denied for {effective_risk.value} tool '{name}' "
+                    f"(effect={effective_effect})."
+                )
                 self._audit.record(
                     tool_name=name,
-                    risk_level=tool.definition.risk_level,
+                    risk_level=effective_risk,
                     arguments=args,
                     allowed=False,
                     outcome="denied",
@@ -351,7 +468,7 @@ class ToolRegistry:
         except Exception as exc:
             self._audit.record(
                 tool_name=name,
-                risk_level=tool.definition.risk_level,
+                risk_level=effective_risk,
                 arguments=args,
                 allowed=True,
                 outcome="error",
@@ -361,7 +478,7 @@ class ToolRegistry:
 
         self._audit.record(
             tool_name=name,
-            risk_level=tool.definition.risk_level,
+            risk_level=effective_risk,
             arguments=args,
             allowed=True,
             outcome="ok",

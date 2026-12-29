@@ -389,23 +389,37 @@ def register_harness_commander_tools(
                     adapter_infos = list(list_adapters_fn() or [])
                 except Exception:
                     adapter_infos = []
+                available_adapters = [
+                    str(_extract_attr(a, "adapter", "") or "").strip()
+                    for a in adapter_infos
+                    if bool(_extract_attr(a, "available", False))
+                    and str(_extract_attr(a, "adapter", "") or "").strip()
+                ]
                 for info in adapter_infos:
                     info_id = str(_extract_attr(info, "adapter", "") or "").strip()
                     if info_id == clean_adapter and not bool(
                         _extract_attr(info, "available", True)
                     ):
+                        alt_str = (
+                            f" Available healthy adapters: {', '.join(available_adapters)}."
+                            if available_adapters
+                            else " No alternative adapters are currently available."
+                        )
                         return {
                             "ok": False,
+                            "recoverable": bool(available_adapters),
                             "run_id": "",
                             "title": clean_title or "",
                             "adapter": clean_adapter,
+                            "available_adapters": available_adapters,
                             "status": "adapter_unavailable",
                             "error": "adapter_unavailable",
                             "reason": "adapter_unavailable",
                             "summary": "",
                             "message": (
-                                f"Adapter '{clean_adapter}' is unavailable on this machine. "
-                                "Install/configure it or choose another healthy adapter."
+                                f"Adapter '{clean_adapter}' is unavailable on this machine."
+                                f"{alt_str} Pivot to a healthy adapter or a direct tool instead "
+                                "of retrying the same unavailable adapter."
                             ),
                         }
 

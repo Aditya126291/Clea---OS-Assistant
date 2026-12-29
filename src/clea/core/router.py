@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
+import json
 import os
 import re
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Sequence
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel
 
@@ -33,6 +36,49 @@ EscalationTrigger = Literal[
 ]
 
 _VALID_ROUTING_MODES: frozenset[str] = frozenset({"local_first", "local_only", "cloud"})
+
+_ACTIVE_MODEL_ROUTE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "clea_active_model_route",
+    default=None,
+)
+
+
+def get_active_model_route() -> str | None:
+    """Return the active task-scoped model route override, if any."""
+    return _ACTIVE_MODEL_ROUTE.get()
+
+
+def set_active_model_route(route: str | None) -> contextvars.Token[str | None]:
+    """Bind *route* for the current asyncio task / thread context."""
+    cleaned = route.strip().lower() if isinstance(route, str) and route.strip() else None
+    return _ACTIVE_MODEL_ROUTE.set(cleaned)
+
+
+def reset_active_model_route(token: contextvars.Token[str | None]) -> None:
+    """Restore the previous task-scoped model route."""
+    _ACTIVE_MODEL_ROUTE.reset(token)
+
+
+@contextlib.contextmanager
+def scoped_model_route(route: str | None) -> Iterator[None]:
+    """Context manager scoping ``model_route`` across downstream tools/embeddings."""
+    token = set_active_model_route(route)
+    try:
+        yield
+    finally:
+        reset_active_model_route(token)
+
+
+def is_local_only_route(explicit_route: str | None = None) -> bool:
+    """Return True if fail-closed ``local_only`` routing is active for this execution."""
+    if isinstance(explicit_route, str) and explicit_route.strip().lower() == "local_only":
+        return True
+    active = _ACTIVE_MODEL_ROUTE.get()
+    if active == "local_only":
+        return True
+    env_mode = os.environ.get("CLEA_ROUTING_MODE", "").strip().lower()
+    return env_mode == "local_only"
+
 
 # Concise action-oriented verb/noun patterns identifying desktop operator goals
 # eligible for local-first TaskPlanner dispatch from Chat.
@@ -431,3 +477,83 @@ class ModelRouter:
             input_tokens=input_tokens,
             output_tokens=output_tokens,
         )
+
+
+def _estimate_chars_tokens(text: str) -> int:
+    if not text:
+        return 0
+    return (len(text) + 3) // 4
+
+
+def estimate_wire_tools_tokens(
+    tools: Sequence[Any],
+    *,
+    provider: Any | None = None,
+) -> int:
+    """Estimate tokens for *tools* using the provider's actual wire schema.
+
+    Matches ``_to_gemini_tools`` for Gemini providers and ``_to_openai_tools`` for
+    OpenAI-compatible / Ollama providers instead of ``ToolDefinition.model_dump()``
+    (which inflates estimates with internal ``policy``, ``risk_level``, and
+    ``auto_approve`` fields that are never transmitted over the wire).
+    """
+    if not tools:
+        return 0
+    tool_list = list(tools)
+    provider_name = str(getattr(provider, "provider_name", "") or "").strip().lower()
+    compact = bool(getattr(provider, "compact_tool_schemas", False))
+
+    if provider_name == "openai_compat" or (provider_name != "gemini" and compact):
+        from clea.providers.openai_compat import _to_openai_tools
+
+        wire_payload: Any = _to_openai_tools(tool_list, compact=compact)
+    else:
+        # Exact wire representation of clea.providers.gemini._to_gemini_tools without
+        # triggering a cold google.genai SDK import on the hot path.
+        import sys
+
+        gemini_mod = sys.modules.get("clea.providers.gemini")
+        to_gemini = getattr(gemini_mod, "_to_gemini_tools", None) if gemini_mod else None
+        if callable(to_gemini):
+            wire_payload = to_gemini(tool_list)
+        else:
+            wire_payload = [
+                {
+                    "type": "function",
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.input_schema,
+                }
+                for tool in tool_list
+            ]
+
+    return _estimate_chars_tokens(json.dumps(wire_payload, separators=(",", ":"), default=str))
+
+
+def estimate_wire_request_tokens(
+    *,
+    system_prompt: str,
+    messages: Sequence[Any],
+    tools: Sequence[Any],
+    provider: Any | None = None,
+) -> int:
+    """Estimate total input tokens for a provider hop using actual wire tool schemas."""
+    total = _estimate_chars_tokens(system_prompt)
+    total += estimate_wire_tools_tokens(tools, provider=provider)
+    for msg in messages:
+        content = getattr(msg, "content", "") or ""
+        total += _estimate_chars_tokens(str(content))
+        tcalls = getattr(msg, "tool_calls", None) or []
+        if tcalls:
+            wire_calls = [
+                {
+                    "id": getattr(c, "id", ""),
+                    "name": getattr(c, "name", ""),
+                    "arguments": getattr(c, "arguments", {}),
+                }
+                for c in tcalls
+            ]
+            total += _estimate_chars_tokens(
+                json.dumps(wire_calls, separators=(",", ":"), default=str)
+            )
+    return total

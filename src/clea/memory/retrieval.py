@@ -17,14 +17,20 @@ import logging
 import os
 import re
 import threading
+import urllib.error
 import urllib.request
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import NonCallableMock
 from uuid import uuid4
 
 import numpy as np
+
+from clea.core.router import is_local_only_route
+
+if TYPE_CHECKING:
+    from clea.providers.ollama_health import OllamaHealthCache
 
 logger = logging.getLogger(__name__)
 
@@ -469,6 +475,7 @@ class EmbeddingProvider:
         ollama_url: str | None = None,
         ollama_model: str | None = None,
         timeout: float = 5.0,
+        health_cache: OllamaHealthCache | None = None,
     ) -> None:
         self.embed_fn = embed_fn
         self.api_key = api_key
@@ -477,6 +484,7 @@ class EmbeddingProvider:
         self.ollama_url = ollama_url
         self.ollama_model = ollama_model
         self.timeout = timeout
+        self.health_cache = health_cache
         self._gemini_client: Any = None
 
     def _can_call_network_in_env(self, *, mocked: bool = False) -> bool:
@@ -490,6 +498,8 @@ class EmbeddingProvider:
         return True
 
     def _embed_via_gemini(self, text: str) -> list[float] | None:
+        if is_local_only_route():
+            return None
         try:
             from google import genai
             from google.genai import types
@@ -539,6 +549,19 @@ class EmbeddingProvider:
         if not base_url.startswith(("http://", "https://")):
             base_url = f"http://{base_url}"
 
+        from clea.providers.ollama_health import (
+            get_ollama_health_cache,
+            is_ollama_localhost_url,
+        )
+
+        cache = self.health_cache or (
+            get_ollama_health_cache()
+            if (not mocked and is_ollama_localhost_url(base_url))
+            else None
+        )
+        if cache is not None and cache.is_offline(base_url):
+            return None
+
         candidate_models = (
             [configured_model] if configured_model else list(DEFAULT_OLLAMA_EMBED_MODELS)
         )
@@ -565,7 +588,27 @@ class EmbeddingProvider:
                         vec = vec[0]
                     parsed = _to_compact_float32_list(vec)
                     if parsed is not None:
+                        if cache is not None:
+                            cache.mark_healthy(base_url)
                         return parsed
+                except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+                    if isinstance(exc, urllib.error.HTTPError):
+                        logger.debug(
+                            "Ollama embedding HTTP error (%s %s): %s",
+                            model_name,
+                            endpoint,
+                            exc,
+                        )
+                        continue
+                    if cache is not None:
+                        cache.mark_offline(base_url, error=str(exc))
+                    logger.debug(
+                        "Ollama embedding endpoint offline (%s %s): %s",
+                        model_name,
+                        endpoint,
+                        exc,
+                    )
+                    return None
                 except Exception as exc:
                     logger.debug(
                         "Ollama embedding attempt (%s %s) unavailable: %s",

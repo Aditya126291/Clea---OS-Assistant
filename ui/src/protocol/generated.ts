@@ -115,6 +115,7 @@ export type Name = string | null;
 export type Width = number | null;
 export type Height = number | null;
 export type Source = "chat" | "harness_commander";
+export type ActiveWorkspacePath = string | null;
 export type FrameType3 = "request";
 export type Id3 = string;
 export type SessionId3 = string | null;
@@ -1318,7 +1319,9 @@ export type RiskLevel4 = "read_only" | "reversible" | "destructive";
 export type Tools = ToolInfo[];
 export type Tier2 = "read_only" | "reversible" | "destructive";
 export type Policy = "auto_allow" | "ask" | "ask_confirm";
+export type Description2 = string;
 export type PermissionTiers = PermissionTierInfo[];
+export type PermissionMode3 = ("supervised" | "auto_workspace_edits" | "auto_safe" | "full_access") | null;
 export type CallId11 = string;
 export type CallState2 = "idle" | "connecting" | "active" | "ending";
 export type VoiceState = "idle" | "listening" | "thinking" | "speaking" | "reconnecting" | "error";
@@ -2045,7 +2048,7 @@ export type Adapter2 =
 export type CliSessionId1 = string | null;
 export type Attachments2 = HarnessAttachment[];
 export type InteractionMode3 = "plan" | "execute";
-export type PermissionMode3 = "supervised" | "auto_workspace_edits" | "auto_safe" | "full_access";
+export type PermissionMode4 = "supervised" | "auto_workspace_edits" | "auto_safe" | "full_access";
 export type ModelRoute3 = "auto" | "local_only" | "cloud";
 export type ProviderRoute1 = string;
 export type WorkspacePath1 = string | null;
@@ -2086,7 +2089,7 @@ export type Label3 = string;
 export type Command = string;
 export type Available = boolean;
 export type Version = string | null;
-export type Description2 = string;
+export type Description3 = string;
 export type Alias = string;
 export type Hostname = string | null;
 export type User1 = string | null;
@@ -2430,6 +2433,7 @@ export interface ChatSendParams {
   text?: Text;
   image?: ChatImageAttachment | null;
   source?: Source;
+  active_workspace_path?: ActiveWorkspacePath;
 }
 export interface ChatImageAttachment {
   data_base64: DataBase64;
@@ -4211,6 +4215,7 @@ export interface SettingsGetResult {
   approval_timeout_seconds: ApprovalTimeoutSeconds;
   tools: Tools;
   permission_tiers: PermissionTiers;
+  permission_mode?: PermissionMode3;
 }
 export interface ToolInfo {
   name: Name7;
@@ -4220,6 +4225,7 @@ export interface ToolInfo {
 export interface PermissionTierInfo {
   tier: Tier2;
   policy: Policy;
+  description?: Description2;
 }
 export interface VoiceStartCallResult {
   call_id: CallId11;
@@ -4954,7 +4960,7 @@ export interface HarnessRunSummary {
   cli_session_id?: CliSessionId1;
   attachments?: Attachments2;
   interaction_mode?: InteractionMode3;
-  permission_mode?: PermissionMode3;
+  permission_mode?: PermissionMode4;
   model_route?: ModelRoute3;
   provider_route?: ProviderRoute1;
   workspace_path?: WorkspacePath1;
@@ -4988,7 +4994,7 @@ export interface HarnessAdapterInfo {
   command: Command;
   available: Available;
   version?: Version;
-  description?: Description2;
+  description?: Description3;
   ssh_hosts?: SshHosts;
 }
 export interface HarnessSshHost {

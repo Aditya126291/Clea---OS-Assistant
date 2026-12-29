@@ -1,8 +1,9 @@
-import { ArrowUp, Folder, Mic, MicOff, Paperclip, Radio, Trash2 } from "lucide-react";
+import { ArrowUp, Folder, Mic, MicOff, Paperclip, Radio, ShieldAlert, Trash2 } from "lucide-react";
 import {
   memo,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ClipboardEvent,
@@ -12,7 +13,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { useCleaStore } from "@/protocol/store";
-import type { ChatImageAttachment, HarnessAttachment } from "@/protocol/types";
+import type { ApprovalDecision, ChatImageAttachment, HarnessAttachment } from "@/protocol/types";
 import {
   AttachmentDropzone,
   type AttachmentDropzoneHandle,
@@ -56,7 +57,6 @@ function workspaceBasename(workspacePath: string): string {
 function buildCommanderPayload(
   rawText: string,
   attachments: CommanderAttachment[],
-  activeWorkspacePath: string | null,
 ): { prompt: string; image?: ChatImageAttachment } {
   const trimmed = rawText.trim();
   const sections: string[] = [];
@@ -105,10 +105,6 @@ function buildCommanderPayload(
     sections.push(`[Attached image: ${firstImage.name ?? "image.png"}${dims}]`);
   }
 
-  if (activeWorkspacePath && activeWorkspacePath.trim()) {
-    sections.push(`[Active Harness workspace: ${activeWorkspacePath.trim()}]`);
-  }
-
   return {
     prompt: sections.join("\n\n"),
     image: firstImage,
@@ -126,8 +122,25 @@ export const VoiceCommanderPanel = memo(function VoiceCommanderPanel({
   const messages = useCleaStore((s) => s.messages);
   const sending = useCleaStore((s) => s.sending);
   const sendMessage = useCleaStore((s) => s.sendMessage);
+  const respondApproval = useCleaStore((s) => s.respondApproval);
   const sessionId = useCleaStore((s) => s.sessionId);
   const newSession = useCleaStore((s) => s.newSession);
+
+  const pendingApprovalCount = useMemo(
+    () =>
+      messages.reduce(
+        (count, msg) => count + msg.approvals.filter((a) => a.status === "pending").length,
+        0,
+      ),
+    [messages],
+  );
+
+  const handleRespondApproval = useCallback(
+    (approvalId: string, decision: ApprovalDecision) => {
+      void respondApproval(approvalId, decision);
+    },
+    [respondApproval],
+  );
 
   const {
     mode,
@@ -169,12 +182,16 @@ export const VoiceCommanderPanel = memo(function VoiceCommanderPanel({
     const trimmed = draft.trim();
     if (!trimmed && attachments.length === 0) return;
 
-    const { prompt, image } = buildCommanderPayload(trimmed, attachments, activeWorkspacePath);
+    const { prompt, image } = buildCommanderPayload(trimmed, attachments);
     if (!prompt && !image) return;
 
     setDraft("");
     setAttachments([]);
-    void sendMessage(prompt, image, { preserveView: true, source: "harness_commander" });
+    void sendMessage(prompt, image, {
+      preserveView: true,
+      source: "harness_commander",
+      activeWorkspacePath,
+    });
   }, [sending, draft, attachments, activeWorkspacePath, sendMessage]);
 
   const handleSpawnWithAttachments = useCallback(() => {
@@ -273,6 +290,18 @@ export const VoiceCommanderPanel = memo(function VoiceCommanderPanel({
             />
             <span>{displayState}</span>
           </span>
+          {pendingApprovalCount > 0 && (
+            <span
+              data-testid="commander-pending-approvals-badge"
+              role="status"
+              aria-live="polite"
+              title={`${pendingApprovalCount} pending approval request${pendingApprovalCount === 1 ? "" : "s"}`}
+              className="inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-[var(--warning)]"
+            >
+              <ShieldAlert className="h-3 w-3" aria-hidden="true" />
+              <span>{pendingApprovalCount} pending</span>
+            </span>
+          )}
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
@@ -412,6 +441,7 @@ export const VoiceCommanderPanel = memo(function VoiceCommanderPanel({
         messages={messages}
         voiceTranscripts={voiceTranscripts}
         onFocusAgent={onFocusAgent}
+        onRespondApproval={handleRespondApproval}
       />
 
       {/* Compact Attachment Dropzone */}

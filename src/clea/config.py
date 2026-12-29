@@ -509,4 +509,12 @@ def resolve_consolidation_provider(
                 return default_provider
             return GeminiProvider(model=cfg.model)
 
+    if (
+        load_routing_config().routing_mode == "local_only"
+        and planner_provider is not None
+        and isinstance(planner_provider, OpenAICompatProvider)
+        and is_localhost_url(planner_provider.base_url)
+    ):
+        return planner_provider
+
     return default_provider

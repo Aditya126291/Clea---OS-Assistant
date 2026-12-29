@@ -418,7 +418,8 @@ async def test_agent_loop_three_strike_same_tool_stall_and_adapter_unavailable(
     )
 
     try:
-        # 3 consecutive failures with VARYING arguments must abort immediately on strike 3.
+        # Rolling 5-of-6 failure window aborts after 5 transport failures across varying args
+        # (allowing valid argument pivots on failures 1-4 while stopping chronic failure loops).
         llm_stall = _ScriptedLLM(
             [
                 [
@@ -446,13 +447,13 @@ async def test_agent_loop_three_strike_same_tool_stall_and_adapter_unavailable(
             user_text="run command",
             source="harness_commander",
         )
-        assert len(attempts) == 3
-        assert llm_stall.calls == 3
+        assert len(attempts) == 5
+        assert llm_stall.calls == 5
         assert "run_shell_command" in reply
-        assert "3 times in a row" in reply
-        assert "boom for echo try-2" in reply
+        assert "circuit breaker" in reply.lower()
+        assert "boom for echo try-4" in reply
 
-        # adapter_unavailable must abort immediately on strike 1!
+        # adapter_unavailable with zero alternative adapters still aborts on strike 1!
         llm_unavail = _ScriptedLLM(
             [
                 [
@@ -510,7 +511,7 @@ async def test_task_planner_three_strike_same_tool_stall_and_adapter_unavailable
         risk_level=RiskLevel.READ_ONLY,
         handler=_fail_cmd,
     )
-    # 3 consecutive failures with varying args -> consecutive_tool_failure_stall.
+    # Rolling 5-of-6 transport failure window aborts after 5 failures across varying args.
     planner = TaskPlanner(
         registry=registry,
         provider=_ScriptedLLM(
@@ -526,16 +527,16 @@ async def test_task_planner_three_strike_same_tool_stall_and_adapter_unavailable
                     ),
                     StreamChunk(type="done"),
                 ]
-                for i in range(6)
+                for i in range(8)
             ]
         ),
         max_steps=10,
-        max_consecutive_noops=5,  # Isolate the 3-strike same-tool stall guard.
+        max_consecutive_noops=8,  # Isolate the rolling transport failure breaker.
     )
     res = await planner.run_task("run failing command")
     assert res.ok is False
     assert res.abort_reason == "consecutive_tool_failure_stall"
-    assert res.steps_taken == 3
+    assert res.steps_taken == 5
     assert "run_shell_command" in res.summary
 
     # adapter_unavailable -> immediate abort on step 1.

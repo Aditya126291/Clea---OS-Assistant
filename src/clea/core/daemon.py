@@ -36,6 +36,7 @@ from clea.config import (
 )
 from clea.core import auth
 from clea.core.agent import AgentLoop
+from clea.core.policy import RuntimePermissionMode
 from clea.core.protocol import (
     METHOD_RESULTS,
     ApprovalDecision,
@@ -90,6 +91,8 @@ from clea.core.protocol import (
     UiNavigateData,
     UiNavigateEvent,
     UiSnapshotElement,
+    UsageData,
+    UsageEvent,
     VoiceConversationListItem,
     VoiceConversationTurnItem,
     VoiceHistoryMessageItem,
@@ -99,6 +102,7 @@ from clea.core.protocol import (
     new_id,
     parse_frame,
 )
+from clea.core.router import ModelRouter
 from clea.core.sessions import Session, SessionManager
 from clea.core.task_planner import TaskPlanner
 from clea.harness import (
@@ -117,7 +121,7 @@ from clea.memory.store import FIXED_SECTIONS, VOICE_COMPANION_SESSION_ID, Memory
 from clea.memory.three_tier import build_extractive_session_summary
 from clea.memory.working import WorkingMemoryManager
 from clea.paths import default_data_dir
-from clea.providers.base import LLMProvider, Message, ToolCall
+from clea.providers.base import LLMProvider, Message, TokenUsage, ToolCall
 from clea.providers.gemini import GeminiProvider
 from clea.providers.openai_compat import OpenAICompatProvider
 from clea.tools import (
@@ -143,7 +147,6 @@ from clea.tools import (
     register_timer_tools,
     register_vision_tools,
     register_windows_os_tools,
-    requires_approval,
     set_default_clipboard_service,
     set_default_screen_vision_service,
     set_default_timer_manager,
@@ -580,17 +583,26 @@ class CleaDaemon:
             )
             else None
         )
+        # Share ONE CloudBudgetTracker instance across AgentLoop and HarnessEngine so
+        # concurrent chat and Harness cloud usage enforce unified per-run/daily caps.
+        self.cloud_budget = self.agent.router.budget
         self.harness_engine: HarnessEngine = harness_engine or HarnessEngine(
             store=self.harness_store,
             registry=self.agent.registry,
             mcp_host=self.mcp_host,
             local_provider=harness_local_provider,
             cloud_provider=self.agent.provider,
+            model_router=ModelRouter.from_env(budget_tracker=self.cloud_budget),
             audit_logger=self.agent.registry._audit,
             on_event=self._emit_harness_event,
             on_cancel_inflight=self._cancel_inflight_from_planner,
             approval_timeout=self.approval_timeout,
         )
+        if (
+            harness_engine is not None
+            and harness_engine.model_router.budget is not self.cloud_budget
+        ):
+            harness_engine.model_router.budget = self.cloud_budget
         register_harness_commander_tools(self.agent.registry, self.harness_engine)
         self.agent._harness_engine = self.harness_engine
 
@@ -1130,6 +1142,10 @@ class CleaDaemon:
         task_id = f"cons-{canonical_sid}"
         title = self._format_session_consolidation_title(canonical_sid)
         now_iso = _now_iso()
+        valid_states = {"queued", "running", "succeeded", "failed", "cancelled"}
+        if status not in valid_states:
+            detail = detail or status
+            status = "failed"
         if status == "running":
             self._task_started_at[task_id] = now_iso
             self._consolidation_task_terminal[task_id] = False
@@ -2080,6 +2096,7 @@ class CleaDaemon:
                         f"[Attached image: {img_name} · {img_w}×{img_h}]"
                     )
             source = getattr(req.params, "source", "chat") or "chat"
+            active_workspace_path = getattr(req.params, "active_workspace_path", None)
             conn.spawn(
                 self._run_chat(
                     conn,
@@ -2088,6 +2105,7 @@ class CleaDaemon:
                     image_bytes=image_bytes,
                     image_mime_type=image_mime_type,
                     source=source,
+                    active_workspace_path=active_workspace_path,
                 )
             )
         elif method == "chat.focus":
@@ -5637,13 +5655,41 @@ class CleaDaemon:
         await self._respond(ws, req, METHOD_RESULTS["workspace.git_inspect"](**res))
 
     def _settings(self) -> SettingsGetResult:
-        policies = {
-            RiskLevel.READ_ONLY: "auto_allow",
-            RiskLevel.REVERSIBLE: "ask",
-            RiskLevel.DESTRUCTIVE: "ask_confirm",
+        mode = self.agent.policy_engine.default_permission_mode
+        reversible_auto = mode in {
+            RuntimePermissionMode.AUTO_WORKSPACE_EDITS,
+            RuntimePermissionMode.AUTO_SAFE,
+            RuntimePermissionMode.FULL_ACCESS,
         }
-        for level, policy in policies.items():  # keep the display in step with the registry
-            assert (policy != "auto_allow") == requires_approval(level)
+        permission_tiers = [
+            PermissionTierInfo(
+                tier=RiskLevel.READ_ONLY.value,
+                policy="auto_allow",
+                description="Read-only inspection and search tools run automatically.",
+            ),
+            PermissionTierInfo(
+                tier=RiskLevel.REVERSIBLE.value,
+                policy="auto_allow" if reversible_auto else "ask",
+                description=(
+                    "Auto-allowed for active workspace edits and safe reversible actions; "
+                    "prompts for uncontained shell commands, out-of-workspace writes, and "
+                    "closing windows."
+                    if reversible_auto
+                    else (
+                        "Prompts for confirmation before workspace edits, shell commands, "
+                        "or OS mutations."
+                    )
+                ),
+            ),
+            PermissionTierInfo(
+                tier=RiskLevel.DESTRUCTIVE.value,
+                policy="ask_confirm",
+                description=(
+                    "Always requires confirmation, including dynamic destructive actions "
+                    "(e.g. system_diagnostics with kill_port_process=True)."
+                ),
+            ),
+        ]
         return SettingsGetResult(
             provider=self.agent.provider.provider_name,
             model=self.agent.provider.model_name,
@@ -5654,10 +5700,8 @@ class CleaDaemon:
                 ToolInfo(name=t.name, description=t.description, risk_level=t.risk_level.value)
                 for t in self.agent.registry.list_definitions()
             ],
-            permission_tiers=[
-                PermissionTierInfo(tier=level.value, policy=policy)
-                for level, policy in policies.items()
-            ],
+            permission_tiers=permission_tiers,
+            permission_mode=mode.value,  # type: ignore[arg-type]
         )
 
     # ------------------------------------------------------------------ chat turns
@@ -5671,6 +5715,7 @@ class CleaDaemon:
         image_bytes: bytes | None = None,
         image_mime_type: str | None = None,
         source: str = "chat",
+        active_workspace_path: str | None = None,
     ) -> None:
         """Run one chat turn as its own task so the connection keeps reading (approvals)."""
         with contextlib.suppress(ConnectionClosed):
@@ -5681,6 +5726,7 @@ class CleaDaemon:
                 image_bytes=image_bytes,
                 image_mime_type=image_mime_type,
                 source=source,
+                active_workspace_path=active_workspace_path,
             )
 
     def _release_busy_session(self, session_id: str, token: str | None = None) -> None:
@@ -5726,6 +5772,7 @@ class CleaDaemon:
         image_bytes: bytes | None = None,
         image_mime_type: str | None = None,
         source: str = "chat",
+        active_workspace_path: str | None = None,
     ) -> None:
         ws = conn.ws
         session_id = req.session_id
@@ -5767,6 +5814,7 @@ class CleaDaemon:
             image_bytes=image_bytes,
             image_mime_type=image_mime_type,
             source=source,
+            active_workspace_path=active_workspace_path,
         )
 
     async def _execute_chat_turn(
@@ -5784,6 +5832,7 @@ class CleaDaemon:
         image_bytes: bytes | None = None,
         image_mime_type: str | None = None,
         source: str = "chat",
+        active_workspace_path: str | None = None,
     ) -> None:
         ws = conn.ws if conn is not None else None
         if not busy_already_acquired:
@@ -5799,183 +5848,195 @@ class CleaDaemon:
             self._busy_sessions.add(session.id)
             self._busy_turn_tokens[session.id] = request_id
 
-        state = _TurnState()
-        started_at = _now_iso()
-        current_task = asyncio.current_task()
-        if current_task is not None:
-            self._active_task_handles[request_id] = current_task
-            self._task_metadata[request_id] = {
-                "title": title,
-                "kind": "chat_turn",
-                "started_at": started_at,
-                "session_id": session.id,
-            }
+        try:
+            state = _TurnState()
+            started_at = _now_iso()
+            current_task = asyncio.current_task()
+            if current_task is not None:
+                self._active_task_handles[request_id] = current_task
+                self._task_metadata[request_id] = {
+                    "title": title,
+                    "kind": "chat_turn",
+                    "started_at": started_at,
+                    "session_id": session.id,
+                }
 
-        async def broadcast_session_event(event: Any) -> None:
-            for c in list(self._connections):
-                if (
-                    c.current_session_id == session.id
-                    or (ws is not None and c.ws == ws)
-                    or (broadcast_all_ui and not c.is_voice)
-                ):
-                    with contextlib.suppress(ConnectionClosed):
-                        await self._send(c.ws, event)
+            async def broadcast_session_event(event: Any) -> None:
+                for c in list(self._connections):
+                    if (
+                        c.current_session_id == session.id
+                        or (ws is not None and c.ws == ws)
+                        or (broadcast_all_ui and not c.is_voice)
+                    ):
+                        with contextlib.suppress(ConnectionClosed):
+                            await self._send(c.ws, event)
 
-        if notify_turn_start:
-            for c in list(self._connections):
-                if (ws is None or c.ws != ws) and c.current_session_id == session.id:
-                    with contextlib.suppress(ConnectionClosed):
-                        await self._send(
-                            c.ws,
-                            ConversationUpdatedEvent(
-                                session_id=session.id,
-                                data=ConversationUpdatedData(
+            if notify_turn_start:
+                for c in list(self._connections):
+                    if (ws is None or c.ws != ws) and c.current_session_id == session.id:
+                        with contextlib.suppress(ConnectionClosed):
+                            await self._send(
+                                c.ws,
+                                ConversationUpdatedEvent(
                                     session_id=session.id,
-                                    user_message=text,
-                                    request_id=request_id,
+                                    data=ConversationUpdatedData(
+                                        session_id=session.id,
+                                        user_message=text,
+                                        request_id=request_id,
+                                    ),
                                 ),
-                            ),
-                        )
+                            )
 
-        async def task_status(status: str, detail: str | None = None) -> None:
-            finished_at = None if status == "running" else _now_iso()
-            persist_task: asyncio.Task[Any] | None = None
-            if broadcast_all_ui:
-                persist_task = self._schedule_record_background_task(
-                    task_id=request_id,
-                    title=title,
-                    status=status,
-                    started_at=started_at,
-                    finished_at=finished_at,
-                    kind="chat_turn",
-                    detail=detail,
-                    session_id=session.id,
-                )
-            await broadcast_session_event(
-                TaskStatusEvent(
-                    request_id=request_id,
-                    session_id=session.id,
-                    data=TaskStatusData(
+            async def task_status(status: str, detail: str | None = None) -> None:
+                finished_at = None if status == "running" else _now_iso()
+                persist_task: asyncio.Task[Any] | None = None
+                if broadcast_all_ui:
+                    persist_task = self._schedule_record_background_task(
                         task_id=request_id,
                         title=title,
-                        status=status,  # type: ignore[arg-type]
+                        status=status,
                         started_at=started_at,
                         finished_at=finished_at,
                         kind="chat_turn",
                         detail=detail,
-                    ),
-                ),
-            )
-            if persist_task is not None and status in ("succeeded", "failed", "cancelled"):
-                with contextlib.suppress(Exception):
-                    await persist_task
-
-        async def on_text_delta(delta: str) -> None:
-            if not delta:
-                return
-            await broadcast_session_event(
-                AssistantTokenEvent(
-                    request_id=request_id,
-                    session_id=session.id,
-                    data=AssistantTokenData(text=delta),
-                ),
-            )
-
-        def risk_of(name: str, arguments: dict[str, Any] | None = None) -> str:
-            norm_name = (name or "").strip().lower()
-            if norm_name in {"locate_visual_target", "os.locate_visual_target"}:
-                action = str((arguments or {}).get("action") or "locate").strip().lower()
-                if action == "locate":
-                    return RiskLevel.READ_ONLY.value
-            try:
-                return self.agent.registry.get(name).risk_level.value
-            except KeyError:
-                return RiskLevel.REVERSIBLE.value
-
-        async def on_tool_start(call: ToolCall) -> None:
-            state.current_call_id = call.id
-            state.started[call.id] = time.monotonic()
-            state.approval_wait[call.id] = 0.0
-            await broadcast_session_event(
-                ToolCallStartedEvent(
-                    request_id=request_id,
-                    session_id=session.id,
-                    data=ToolCallStartedData(
-                        call_id=call.id,
-                        name=call.name,
-                        arguments=call.arguments,
-                        risk_level=risk_of(call.name, call.arguments),  # type: ignore[arg-type]
-                    ),
-                ),
-            )
-
-        async def on_tool_end(call: ToolCall, output: str, is_error: bool) -> None:
-            elapsed = time.monotonic() - state.started.pop(call.id, time.monotonic())
-            elapsed -= state.approval_wait.pop(call.id, 0.0)
-            await broadcast_session_event(
-                ToolCallFinishedEvent(
-                    request_id=request_id,
-                    session_id=session.id,
-                    data=ToolCallFinishedData(
-                        call_id=call.id,
-                        name=call.name,
-                        is_error=is_error,
-                        output=output,
-                        duration_ms=max(0, round(elapsed * 1000)),
-                    ),
-                ),
-            )
-
-        async def confirm(definition: ToolDefinition, arguments: dict[str, Any]) -> bool:
-            approval_id = new_id()
-            call_id = state.current_call_id
-            future: asyncio.Future[ApprovalDecision] = asyncio.get_running_loop().create_future()
-            if conn is not None:
-                conn.approvals[approval_id] = future
-            self._shared_approvals[approval_id] = future
-            await broadcast_session_event(
-                ApprovalRequestedEvent(
-                    request_id=request_id,
-                    session_id=session.id,
-                    data=ApprovalRequestedData(
-                        approval_id=approval_id,
-                        call_id=call_id,
-                        tool=definition.name,
-                        arguments=arguments,
-                        risk_level=definition.risk_level.value,
-                        timeout_seconds=self.approval_timeout,
-                    ),
-                ),
-            )
-            waited_from = time.monotonic()
-            decision: ApprovalDecision
-            try:
-                decision = await asyncio.wait_for(future, self.approval_timeout)
-                reason = "user"
-            except TimeoutError:
-                decision, reason = "deny", "timeout"
-            finally:
-                if conn is not None:
-                    conn.approvals.pop(approval_id, None)
-                self._shared_approvals.pop(approval_id, None)
-                if call_id is not None:
-                    state.approval_wait[call_id] = state.approval_wait.get(call_id, 0.0) + (
-                        time.monotonic() - waited_from
+                        session_id=session.id,
                     )
-            await broadcast_session_event(
-                ApprovalResolvedEvent(
-                    request_id=request_id,
-                    session_id=session.id,
-                    data=ApprovalResolvedData(
-                        approval_id=approval_id,
-                        decision=decision,
-                        reason=reason,  # type: ignore[arg-type]
+                await broadcast_session_event(
+                    TaskStatusEvent(
+                        request_id=request_id,
+                        session_id=session.id,
+                        data=TaskStatusData(
+                            task_id=request_id,
+                            title=title,
+                            status=status,  # type: ignore[arg-type]
+                            started_at=started_at,
+                            finished_at=finished_at,
+                            kind="chat_turn",
+                            detail=detail,
+                        ),
                     ),
-                ),
-            )
-            return decision == "allow"
+                )
+                if persist_task is not None and status in ("succeeded", "failed", "cancelled"):
+                    with contextlib.suppress(Exception):
+                        await persist_task
 
-        try:
+            async def on_text_delta(delta: str) -> None:
+                if not delta:
+                    return
+                await broadcast_session_event(
+                    AssistantTokenEvent(
+                        request_id=request_id,
+                        session_id=session.id,
+                        data=AssistantTokenData(text=delta),
+                    ),
+                )
+
+            async def on_usage(usage: TokenUsage) -> None:
+                in_tok = max(0, int(usage.input_tokens or 0))
+                out_tok = max(0, int(usage.output_tokens or 0))
+                total_tok = in_tok + out_tok
+                await broadcast_session_event(
+                    UsageEvent(
+                        request_id=request_id,
+                        session_id=session.id,
+                        data=UsageData(
+                            input_tokens=in_tok,
+                            output_tokens=out_tok,
+                            total_tokens=total_tok,
+                            cached_tokens=usage.cached_tokens,
+                            thought_tokens=usage.thought_tokens,
+                        ),
+                    ),
+                )
+
+            def risk_of(name: str, arguments: dict[str, Any] | None = None) -> str:
+                return self.agent._tool_risk_level(name, arguments)
+
+            async def on_tool_start(call: ToolCall) -> None:
+                state.current_call_id = call.id
+                state.started[call.id] = time.monotonic()
+                state.approval_wait[call.id] = 0.0
+                await broadcast_session_event(
+                    ToolCallStartedEvent(
+                        request_id=request_id,
+                        session_id=session.id,
+                        data=ToolCallStartedData(
+                            call_id=call.id,
+                            name=call.name,
+                            arguments=call.arguments,
+                            risk_level=risk_of(call.name, call.arguments),  # type: ignore[arg-type]
+                        ),
+                    ),
+                )
+
+            async def on_tool_end(call: ToolCall, output: str, is_error: bool) -> None:
+                elapsed = time.monotonic() - state.started.pop(call.id, time.monotonic())
+                elapsed -= state.approval_wait.pop(call.id, 0.0)
+                await broadcast_session_event(
+                    ToolCallFinishedEvent(
+                        request_id=request_id,
+                        session_id=session.id,
+                        data=ToolCallFinishedData(
+                            call_id=call.id,
+                            name=call.name,
+                            is_error=is_error,
+                            output=output,
+                            duration_ms=max(0, round(elapsed * 1000)),
+                        ),
+                    ),
+                )
+
+            async def confirm(definition: ToolDefinition, arguments: dict[str, Any]) -> bool:
+                approval_id = new_id()
+                call_id = state.current_call_id
+                future: asyncio.Future[ApprovalDecision] = (
+                    asyncio.get_running_loop().create_future()
+                )
+                if conn is not None:
+                    conn.approvals[approval_id] = future
+                self._shared_approvals[approval_id] = future
+                await broadcast_session_event(
+                    ApprovalRequestedEvent(
+                        request_id=request_id,
+                        session_id=session.id,
+                        data=ApprovalRequestedData(
+                            approval_id=approval_id,
+                            call_id=call_id,
+                            tool=definition.name,
+                            arguments=arguments,
+                            risk_level=definition.risk_level.value,
+                            timeout_seconds=self.approval_timeout,
+                        ),
+                    ),
+                )
+                waited_from = time.monotonic()
+                decision: ApprovalDecision
+                try:
+                    decision = await asyncio.wait_for(future, self.approval_timeout)
+                    reason = "user"
+                except TimeoutError:
+                    decision, reason = "deny", "timeout"
+                finally:
+                    if conn is not None:
+                        conn.approvals.pop(approval_id, None)
+                    self._shared_approvals.pop(approval_id, None)
+                    if call_id is not None:
+                        state.approval_wait[call_id] = state.approval_wait.get(call_id, 0.0) + (
+                            time.monotonic() - waited_from
+                        )
+                await broadcast_session_event(
+                    ApprovalResolvedEvent(
+                        request_id=request_id,
+                        session_id=session.id,
+                        data=ApprovalResolvedData(
+                            approval_id=approval_id,
+                            decision=decision,
+                            reason=reason,  # type: ignore[arg-type]
+                        ),
+                    ),
+                )
+                return decision == "allow"
+
             await task_status("running")
             try:
                 reply = await self.agent.run_turn(
@@ -5986,8 +6047,10 @@ class CleaDaemon:
                     on_text_delta=on_text_delta,
                     on_tool_start=on_tool_start,
                     on_tool_end=on_tool_end,
+                    on_usage=on_usage,
                     confirm=confirm,
                     source=source,
+                    active_workspace_path=active_workspace_path,
                 )
             except asyncio.CancelledError:
                 if request_id not in self._cancelled_task_ids:
@@ -6082,153 +6145,166 @@ class CleaDaemon:
         self._busy_sessions.add(session.id)
         self._busy_turn_tokens[session.id] = req.id
 
-        state = _TurnState()
-        started_at = _now_iso()
-        title = " ".join(description.split())[:80]
-        task_started = False
-        task_finished = False
-        pending_approval_id: str | None = None
-        current_task = asyncio.current_task()
-        if current_task is not None:
-            self._active_task_handles[req.id] = current_task
-            self._task_metadata[req.id] = {
-                "title": title,
-                "kind": "agent_run",
-                "started_at": started_at,
-                "session_id": session.id,
-            }
-
-        async def task_status(status: str, detail: str | None = None) -> None:
-            finished_at = None if status == "running" else _now_iso()
-            persist_task = self._schedule_record_background_task(
-                task_id=req.id,
-                title=title,
-                status=status,
-                started_at=started_at,
-                finished_at=finished_at,
-                kind="agent_run",
-                detail=detail,
-                session_id=session.id,
-            )
-            await self._broadcast(
-                TaskStatusEvent(
-                    request_id=req.id,
-                    session_id=session.id,
-                    data=TaskStatusData(
-                        task_id=req.id,
-                        title=title,
-                        status=status,  # type: ignore[arg-type]
-                        started_at=started_at,
-                        finished_at=finished_at,
-                        kind="agent_run",
-                        detail=detail,
-                    ),
-                )
-            )
-            if status in ("succeeded", "failed", "cancelled"):
-                with contextlib.suppress(Exception):
-                    await persist_task
-
-        def risk_of(name: str, arguments: dict[str, Any] | None = None) -> str:
-            norm_name = (name or "").strip().lower()
-            if norm_name in {"locate_visual_target", "os.locate_visual_target"}:
-                action = str((arguments or {}).get("action") or "locate").strip().lower()
-                if action == "locate":
-                    return RiskLevel.READ_ONLY.value
-            try:
-                return self.agent.registry.get(name).risk_level.value
-            except KeyError:
-                return RiskLevel.REVERSIBLE.value
-
-        async def on_tool_start(call: ToolCall) -> None:
-            state.current_call_id = call.id
-            state.started[call.id] = time.monotonic()
-            state.approval_wait[call.id] = 0.0
-            with contextlib.suppress(ConnectionClosed):
-                await self._send(
-                    ws,
-                    ToolCallStartedEvent(
-                        request_id=req.id,
-                        session_id=session.id,
-                        data=ToolCallStartedData(
-                            call_id=call.id,
-                            name=call.name,
-                            arguments=call.arguments,
-                            risk_level=risk_of(call.name, call.arguments),  # type: ignore[arg-type]
-                        ),
-                    ),
-                )
-
-        async def on_tool_end(call: ToolCall, output: str, is_error: bool) -> None:
-            elapsed = time.monotonic() - state.started.pop(call.id, time.monotonic())
-            elapsed -= state.approval_wait.pop(call.id, 0.0)
-            with contextlib.suppress(ConnectionClosed):
-                await self._send(
-                    ws,
-                    ToolCallFinishedEvent(
-                        request_id=req.id,
-                        session_id=session.id,
-                        data=ToolCallFinishedData(
-                            call_id=call.id,
-                            name=call.name,
-                            is_error=is_error,
-                            output=output,
-                            duration_ms=max(0, round(elapsed * 1000)),
-                        ),
-                    ),
-                )
-
-        async def confirm(definition: ToolDefinition, arguments: dict[str, Any]) -> bool:
-            nonlocal pending_approval_id
-            approval_id = new_id()
-            call_id = state.current_call_id
-            future: asyncio.Future[ApprovalDecision] = asyncio.get_running_loop().create_future()
-            conn.approvals[approval_id] = future
-            self._shared_approvals[approval_id] = future
-            pending_approval_id = approval_id
-            await self._broadcast(
-                ApprovalRequestedEvent(
-                    request_id=req.id,
-                    session_id=session.id,
-                    data=ApprovalRequestedData(
-                        approval_id=approval_id,
-                        call_id=call_id,
-                        tool=definition.name,
-                        arguments=arguments,
-                        risk_level=definition.risk_level.value,
-                        timeout_seconds=self.approval_timeout,
-                    ),
-                )
-            )
-            waited_from = time.monotonic()
-            decision: ApprovalDecision
-            try:
-                decision = await asyncio.wait_for(future, self.approval_timeout)
-                reason = "user"
-            except TimeoutError:
-                decision, reason = "deny", "timeout"
-            finally:
-                conn.approvals.pop(approval_id, None)
-                self._shared_approvals.pop(approval_id, None)
-                if call_id is not None:
-                    state.approval_wait[call_id] = state.approval_wait.get(call_id, 0.0) + (
-                        time.monotonic() - waited_from
-                    )
-            await self._broadcast(
-                ApprovalResolvedEvent(
-                    request_id=req.id,
-                    session_id=session.id,
-                    data=ApprovalResolvedData(
-                        approval_id=approval_id,
-                        decision=decision,
-                        reason=reason,  # type: ignore[arg-type]
-                    ),
-                ),
-            )
-            pending_approval_id = None
-            return decision == "allow"
-
         try:
+            state = _TurnState()
+            started_at = _now_iso()
+            title = " ".join(description.split())[:80]
+            task_started = False
+            task_finished = False
+            pending_approval_id: str | None = None
+            current_task = asyncio.current_task()
+            if current_task is not None:
+                self._active_task_handles[req.id] = current_task
+                self._task_metadata[req.id] = {
+                    "title": title,
+                    "kind": "agent_run",
+                    "started_at": started_at,
+                    "session_id": session.id,
+                }
+
+            async def task_status(status: str, detail: str | None = None) -> None:
+                finished_at = None if status == "running" else _now_iso()
+                persist_task = self._schedule_record_background_task(
+                    task_id=req.id,
+                    title=title,
+                    status=status,
+                    started_at=started_at,
+                    finished_at=finished_at,
+                    kind="agent_run",
+                    detail=detail,
+                    session_id=session.id,
+                )
+                await self._broadcast(
+                    TaskStatusEvent(
+                        request_id=req.id,
+                        session_id=session.id,
+                        data=TaskStatusData(
+                            task_id=req.id,
+                            title=title,
+                            status=status,  # type: ignore[arg-type]
+                            started_at=started_at,
+                            finished_at=finished_at,
+                            kind="agent_run",
+                            detail=detail,
+                        ),
+                    )
+                )
+                if status in ("succeeded", "failed", "cancelled"):
+                    with contextlib.suppress(Exception):
+                        await persist_task
+
+            def risk_of(name: str, arguments: dict[str, Any] | None = None) -> str:
+                return self.agent._tool_risk_level(name, arguments)
+
+            async def on_tool_start(call: ToolCall) -> None:
+                state.current_call_id = call.id
+                state.started[call.id] = time.monotonic()
+                state.approval_wait[call.id] = 0.0
+                with contextlib.suppress(ConnectionClosed):
+                    await self._send(
+                        ws,
+                        ToolCallStartedEvent(
+                            request_id=req.id,
+                            session_id=session.id,
+                            data=ToolCallStartedData(
+                                call_id=call.id,
+                                name=call.name,
+                                arguments=call.arguments,
+                                risk_level=risk_of(call.name, call.arguments),  # type: ignore[arg-type]
+                            ),
+                        ),
+                    )
+
+            async def on_tool_end(call: ToolCall, output: str, is_error: bool) -> None:
+                elapsed = time.monotonic() - state.started.pop(call.id, time.monotonic())
+                elapsed -= state.approval_wait.pop(call.id, 0.0)
+                with contextlib.suppress(ConnectionClosed):
+                    await self._send(
+                        ws,
+                        ToolCallFinishedEvent(
+                            request_id=req.id,
+                            session_id=session.id,
+                            data=ToolCallFinishedData(
+                                call_id=call.id,
+                                name=call.name,
+                                is_error=is_error,
+                                output=output,
+                                duration_ms=max(0, round(elapsed * 1000)),
+                            ),
+                        ),
+                    )
+
+            async def on_usage(usage: TokenUsage) -> None:
+                in_tok = max(0, int(usage.input_tokens or 0))
+                out_tok = max(0, int(usage.output_tokens or 0))
+                with contextlib.suppress(ConnectionClosed):
+                    await self._send(
+                        ws,
+                        UsageEvent(
+                            request_id=req.id,
+                            session_id=session.id,
+                            data=UsageData(
+                                input_tokens=in_tok,
+                                output_tokens=out_tok,
+                                total_tokens=in_tok + out_tok,
+                                cached_tokens=usage.cached_tokens,
+                                thought_tokens=usage.thought_tokens,
+                            ),
+                        ),
+                    )
+
+            async def confirm(definition: ToolDefinition, arguments: dict[str, Any]) -> bool:
+                nonlocal pending_approval_id
+                approval_id = new_id()
+                call_id = state.current_call_id
+                future: asyncio.Future[ApprovalDecision] = (
+                    asyncio.get_running_loop().create_future()
+                )
+                conn.approvals[approval_id] = future
+                self._shared_approvals[approval_id] = future
+                pending_approval_id = approval_id
+                await self._broadcast(
+                    ApprovalRequestedEvent(
+                        request_id=req.id,
+                        session_id=session.id,
+                        data=ApprovalRequestedData(
+                            approval_id=approval_id,
+                            call_id=call_id,
+                            tool=definition.name,
+                            arguments=arguments,
+                            risk_level=definition.risk_level.value,
+                            timeout_seconds=self.approval_timeout,
+                        ),
+                    )
+                )
+                waited_from = time.monotonic()
+                decision: ApprovalDecision
+                try:
+                    decision = await asyncio.wait_for(future, self.approval_timeout)
+                    reason = "user"
+                except TimeoutError:
+                    decision, reason = "deny", "timeout"
+                finally:
+                    conn.approvals.pop(approval_id, None)
+                    self._shared_approvals.pop(approval_id, None)
+                    if call_id is not None:
+                        state.approval_wait[call_id] = state.approval_wait.get(call_id, 0.0) + (
+                            time.monotonic() - waited_from
+                        )
+                await self._broadcast(
+                    ApprovalResolvedEvent(
+                        request_id=req.id,
+                        session_id=session.id,
+                        data=ApprovalResolvedData(
+                            approval_id=approval_id,
+                            decision=decision,
+                            reason=reason,  # type: ignore[arg-type]
+                        ),
+                    ),
+                )
+                pending_approval_id = None
+                return decision == "allow"
+
             await task_status("running")
             task_started = True
             try:
@@ -6237,6 +6313,7 @@ class CleaDaemon:
                     user_text=description,
                     on_tool_start=on_tool_start,
                     on_tool_end=on_tool_end,
+                    on_usage=on_usage,
                     confirm=confirm,
                 )
             except (ConnectionClosed, asyncio.CancelledError):
