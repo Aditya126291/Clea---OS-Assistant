@@ -55,6 +55,7 @@ class StreamChunk(BaseModel):
     tool_call: ToolCall | None = None
     usage: TokenUsage | None = None
     thought_signature: str | None = None
+    finish_reason: str | None = None
 
 
 class LLMProvider(ABC):
@@ -76,6 +77,9 @@ class LLMProvider(ABC):
         tools: list[ToolDefinition],
         system_prompt: str,
         response_format: dict[str, Any] | None = None,
+        thinking_level: str | None = None,
+        reasoning_effort: str | None = None,
+        max_output_tokens: int | None = None,
     ) -> AsyncIterator[StreamChunk]:
         """Stream text deltas and any requested tool calls for the current turn."""
         raise NotImplementedError

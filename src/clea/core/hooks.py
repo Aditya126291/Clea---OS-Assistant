@@ -1043,11 +1043,11 @@ def classify_attempt_intent(
         return "ui_interact"
     if norm in _APP_LAUNCH_TOOLS:
         return "app_launch"
-    if norm == "harness_spawn_agent":
+    if norm in {"harness_spawn_agent", "harness_spawn_batch"}:
         return "agent_spawn"
     if norm in {"harness_message_agent", "harness_stop_agent"}:
         return "agent_control"
-    if norm == "harness_read_agent":
+    if norm in {"harness_read_agent", "harness_wait_agents"}:
         return "agent_read"
     if norm in {"run_shell_command", "run_command", "execute_command", "shell", "powershell"}:
         cmd = str(args.get("command") or "")
@@ -1116,12 +1116,19 @@ def extract_attempt_target_key(
                 return val.strip().lower()
         return "screen" if norm in _VISUAL_VERIFY_TOOLS else "ui"
 
-    if norm == "harness_spawn_agent":
+    if norm in {"harness_spawn_agent", "harness_spawn_batch"}:
         ws = str(args.get("workspace_path") or args.get("remote_path") or "").strip()
         return _normalize_path_token(ws) if ws else "agent_spawn"
 
-    if norm in {"harness_read_agent", "harness_stop_agent", "harness_message_agent"}:
+    if norm in {
+        "harness_read_agent",
+        "harness_wait_agents",
+        "harness_stop_agent",
+        "harness_message_agent",
+    }:
         rid = str(args.get("run_id") or "").strip()
+        if not rid and isinstance(args.get("run_ids"), list) and args["run_ids"]:
+            rid = ",".join(str(r).strip() for r in args["run_ids"] if str(r).strip())[:120]
         return rid or norm
 
     for key in ("target", "name", "path", "url", "action", "query"):
@@ -1340,6 +1347,58 @@ class TurnOutcomeLedger:
                     prov.output_chars = max(prov.output_chars, chars)
                 if isinstance(data.get("summary"), str) and data["summary"].strip():
                     prov.summary = data["summary"].strip()
+        elif norm == "harness_spawn_batch" and outcome == "succeeded":
+            batch_agents = data.get("agents")
+            if isinstance(batch_agents, list):
+                for entry in batch_agents:
+                    if not isinstance(entry, dict) or not entry.get("ok"):
+                        continue
+                    rid = str(entry.get("run_id") or "").strip()
+                    if not rid:
+                        continue
+                    st = str(entry.get("status") or "running").strip().lower() or "running"
+                    prov = SpawnedRunProvenance(
+                        run_id=rid,
+                        adapter=str(entry.get("adapter") or "antigravity"),
+                        goal=str(entry.get("goal") or entry.get("title") or ""),
+                        status=st,
+                        summary=str(entry.get("summary") or entry.get("final_text") or ""),
+                    )
+                    if data.get("waited"):
+                        prov.last_read_status = st
+                        observed, chars = _has_substantive_agent_output(entry)
+                        if observed:
+                            prov.output_observed = True
+                            prov.output_chars = max(prov.output_chars, chars)
+                    self.spawned_runs[rid] = prov
+        elif norm == "harness_wait_agents" and outcome == "succeeded" and data.get("ok") is True:
+            wait_results = data.get("results")
+            if isinstance(wait_results, list):
+                for entry in wait_results:
+                    if not isinstance(entry, dict):
+                        continue
+                    rid = str(entry.get("run_id") or "").strip()
+                    if not rid:
+                        continue
+                    prov = self.spawned_runs.get(rid)
+                    if prov is None:
+                        prov = SpawnedRunProvenance(
+                            run_id=rid,
+                            adapter=str(entry.get("adapter") or "unknown"),
+                        )
+                        self.spawned_runs[rid] = prov
+                    st = str(entry.get("status") or "").strip().lower()
+                    if st:
+                        prov.last_read_status = st
+                        if not prov.stopped_by_commander or st == "succeeded":
+                            prov.status = st
+                    observed, chars = _has_substantive_agent_output(entry)
+                    if observed:
+                        prov.output_observed = True
+                        prov.output_chars = max(prov.output_chars, chars)
+                    text_val = entry.get("final_text") or entry.get("summary")
+                    if isinstance(text_val, str) and text_val.strip():
+                        prov.summary = text_val.strip()
         elif norm == "harness_stop_agent" and outcome == "succeeded":
             rid = str(data.get("run_id") or args.get("run_id") or "").strip()
             if rid:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import hashlib
 import inspect
 import json
@@ -18,7 +19,12 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from clea.config import load_commander_max_steps, load_routing_config
+from clea.config import (
+    load_commander_max_steps,
+    load_max_output_tokens,
+    load_routing_config,
+    select_thinking_level_for_turn,
+)
 from clea.core.circuit_breaker import (
     snapshot_progress_signature,
 )
@@ -66,6 +72,19 @@ from clea.tools.guards import FocusPreconditionBackend, MediaVerificationBackend
 from clea.tools.registry import ConfirmationCallback, RiskLevel, ToolDefinition, ToolRegistry
 
 logger = logging.getLogger(__name__)
+
+# Per-task active tool call ID isolated across concurrent asyncio.gather() tool dispatches.
+CURRENT_TOOL_CALL_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "clea_current_tool_call_id",
+    default=None,
+)
+
+_NORMAL_FINISH_REASONS: frozenset[str] = frozenset(
+    {"", "STOP", "END_TURN", "COMPLETED", "TOOL_CALLS"}
+)
+_TRUNCATED_FINISH_REASONS: frozenset[str] = frozenset(
+    {"MAX_TOKENS", "LENGTH", "INCOMPLETE", "BUDGET_EXCEEDED", "REQUIRES_CONTINUATION"}
+)
 
 
 def _estimate_tokens(text: str) -> int:
@@ -173,11 +192,19 @@ _HARNESS_COMMANDER_SYSTEM_PROMPT = (
     "agent is needed): use silent background tools (`write_file`, `edit_file`, `read_file`, "
     "`list_directory`, `run_shell_command`) OR spawn a headless agent. **NEVER** open Notepad, "
     "click GUI buttons, or automate a visible window to create, edit, or save files.\n"
-    "3. **Coding, multi-file, research, or project tasks:** delegate immediately to a headless "
-    "CLI agent in Panel 2 via `harness_spawn_agent` using the best healthy adapter "
-    "(`antigravity`, `antigravity_ssh`, `claude_code`, `codex`, `gemini_cli`, `opencode`, or "
-    "`clea_local`). Use `harness_message_agent`, `harness_read_agent`, and "
-    "`harness_stop_agent` to steer, inspect, or stop agents.\n\n"
+    "3. **Coding, multi-file, research, or parallel multi-agent tasks:**\n"
+    "   - For **2+ parallel subagents**, ALWAYS call `harness_spawn_batch(agents=[...], "
+    "wait=True)` in **one single tool call** (defaulting lightweight fan-outs to `effort='low'`, "
+    "and local `antigravity` when healthy). It spawns all agents concurrently and waits via an "
+    "event-driven barrier.\n"
+    "   - For a single coding agent, call `harness_spawn_agent` (defaults to local `antigravity` "
+    "when healthy, falling back to `clea_local`; use `antigravity_ssh` only when targeting an "
+    "explicit SSH host).\n"
+    "   - To wait on already-running agents, ALWAYS call `harness_wait_agents(run_ids=[...], "
+    "mode='all'|'any')`. **NEVER** use `run_shell_command` with `Start-Sleep`, `sleep`, "
+    "`timeout`, or Python busy-wait loops to poll or wait for agents.\n"
+    "   - Use `harness_message_agent`, `harness_read_agent`, and `harness_stop_agent` to steer, "
+    "inspect, or stop agents.\n\n"
     "## Verification & Honesty\n"
     "- Never fabricate outputs or claim a file/command/agent succeeded before receiving the "
     "tool result.\n"
@@ -218,6 +245,8 @@ _SILENT_WORKSPACE_TOOLS: frozenset[str] = frozenset(
 _HARNESS_COMMANDER_TOOLS: frozenset[str] = frozenset(
     {
         "harness_spawn_agent",
+        "harness_spawn_batch",
+        "harness_wait_agents",
         "harness_message_agent",
         "harness_read_agent",
         "harness_stop_agent",
@@ -808,6 +837,7 @@ def _is_mutating_tool(call_name: str, arguments: dict[str, Any] | None) -> bool:
         "list_timers_and_reminders",
         "recall",
         "harness_read_agent",
+        "harness_wait_agents",
     }:
         return False
     if name == "manage_window":
@@ -942,10 +972,10 @@ def _detect_tool_failure(
     if data is None:
         return None
 
-    # Healthy read-only status queries (e.g., harness_read_agent returning ok=True with
-    # a subagent's domain status="failed") are NOT tool failures.
+    # Healthy read-only status queries (e.g., harness_read_agent / harness_wait_agents
+    # returning ok=True with a subagent's domain status="failed") are NOT tool failures.
     norm_call = (call.name or "").strip().lower()
-    if data.get("ok") is True and norm_call in {"harness_read_agent"}:
+    if data.get("ok") is True and norm_call in {"harness_read_agent", "harness_wait_agents"}:
         return None
 
     status = str(data.get("status") or "").strip().lower()
@@ -1223,6 +1253,61 @@ class AgentLoop:
         self._tools_schema_tokens_cache: (
             tuple[tuple[tuple[str, str, int], ...], tuple[ToolDefinition, ...], int] | None
         ) = None
+        self._provider_stream_params_cache: tuple[int, bool, frozenset[str]] | None = None
+
+    def _provider_stream_kwargs(
+        self,
+        *,
+        thinking_level: str | None = None,
+        max_output_tokens: int | None = None,
+    ) -> dict[str, Any]:
+        """Return optional stream_turn kwargs supported by the active ``self.provider``."""
+        fn = self.provider.stream_turn
+        fn_id = id(fn)
+        cached = self._provider_stream_params_cache
+        if cached is not None and cached[0] == fn_id:
+            accepts_var_kw, param_names = cached[1], cached[2]
+        else:
+            accepts_var_kw = False
+            param_names_set: set[str] = set()
+            with contextlib.suppress(TypeError, ValueError):
+                sig = inspect.signature(fn)
+                for p in sig.parameters.values():
+                    if p.kind is inspect.Parameter.VAR_KEYWORD:
+                        accepts_var_kw = True
+                    elif p.kind in (
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                        inspect.Parameter.KEYWORD_ONLY,
+                    ):
+                        param_names_set.add(p.name)
+            param_names = frozenset(param_names_set)
+            self._provider_stream_params_cache = (fn_id, accepts_var_kw, param_names)
+
+        extra: dict[str, Any] = {}
+        if thinking_level is not None and (accepts_var_kw or "thinking_level" in param_names):
+            extra["thinking_level"] = thinking_level
+        if max_output_tokens is not None and (accepts_var_kw or "max_output_tokens" in param_names):
+            extra["max_output_tokens"] = max_output_tokens
+        return extra
+
+    async def prewarm(self) -> bool:
+        """Warm static prompt/schema caches and the LLM provider HTTP connection pool."""
+        all_tools = self.registry.list_definitions()
+        if all_tools:
+            self._estimate_tools_schema_tokens(all_tools)
+        with contextlib.suppress(Exception):
+            await self._run_memory_io(lambda: self._build_system_prompt(source="chat"))
+        prewarm_fn = getattr(self.provider, "prewarm", None)
+        if callable(prewarm_fn):
+            try:
+                res = prewarm_fn(tools=all_tools)
+                if inspect.isawaitable(res):
+                    res = await res
+                return bool(res)
+            except Exception as exc:
+                logger.debug("Provider prewarm failed cleanly: %s", exc)
+                return False
+        return True
 
     def _is_dynamic_tools_enabled(self) -> bool:
         if self._dynamic_tools_override is not None:
@@ -1366,6 +1451,24 @@ class AgentLoop:
         if _is_mutating_tool(call.name, call.arguments):
             return False
         return self._tool_risk_level(call.name, call.arguments) == "read_only"
+
+    @staticmethod
+    def _parallel_harness_batch_target(call: ToolCall) -> tuple[str, str] | None:
+        """Return ``(kind, target_id)`` if *call* is eligible for parallel harness dispatch.
+
+        Allows independent ``harness_spawn_agent`` calls (distinct new agents) and
+        independent ``harness_stop_agent`` calls (targeting distinct ``run_id`` values)
+        to execute concurrently using per-call confirmation closures.
+        """
+        norm = (call.name or "").strip().lower()
+        args = call.arguments or {}
+        if norm == "harness_spawn_agent":
+            return ("spawn", f"spawn:{call.id}")
+        if norm == "harness_stop_agent":
+            rid = str(args.get("run_id") or "").strip()
+            if rid:
+                return ("stop", f"stop:{rid}")
+        return None
 
     @staticmethod
     def _is_media_key_spec(args: dict[str, Any]) -> bool:
@@ -2063,10 +2166,11 @@ class AgentLoop:
             thought_signature: str | None = None,
             stream_deltas: list[str] | None = None,
             raw_reply_for_stream: str | None = None,
+            already_streamed: bool = False,
             record_tool_calls: bool = True,
         ) -> str:
             nonlocal memory_ms, status
-            if on_text_delta is not None:
+            if on_text_delta is not None and not already_streamed:
                 if (
                     stream_deltas is not None
                     and raw_reply_for_stream is not None
@@ -2208,15 +2312,52 @@ class AgentLoop:
                 is_mutating=self._is_call_mutating(call.name, call.arguments),
             )
 
-        def _execute_registry_call(tool_name: str, tool_args: dict[str, Any]) -> Awaitable[Any]:
-            return self.registry.execute(
-                tool_name,
-                tool_args,
-                confirm=effective_confirm,
-                permission_mode=self.policy_engine.default_permission_mode,
-                interaction_mode=self.policy_engine.default_interaction_mode,
-                workspace_root=workspace_root_path,
-            )
+        def _make_call_confirm(bound_call_id: str | None) -> ConfirmationCallback:
+            async def _bound_confirm(
+                definition: ToolDefinition,
+                arguments: dict[str, Any],
+            ) -> bool:
+                token = CURRENT_TOOL_CALL_ID.set(bound_call_id)
+                try:
+                    return await effective_confirm(definition, arguments)
+                finally:
+                    CURRENT_TOOL_CALL_ID.reset(token)
+
+            return _bound_confirm
+
+        def _execute_registry_call(
+            tool_name: str,
+            tool_args: dict[str, Any],
+            *,
+            call_id: str | None = None,
+        ) -> Awaitable[Any]:
+            async def _run_scoped() -> Any:
+                token = CURRENT_TOOL_CALL_ID.set(call_id)
+                try:
+                    return await self.registry.execute(
+                        tool_name,
+                        tool_args,
+                        confirm=_make_call_confirm(call_id),
+                        permission_mode=self.policy_engine.default_permission_mode,
+                        interaction_mode=self.policy_engine.default_interaction_mode,
+                        workspace_root=workspace_root_path,
+                    )
+                finally:
+                    CURRENT_TOOL_CALL_ID.reset(token)
+
+            return _run_scoped()
+
+        session._last_turn_finish_reason = None  # type: ignore[attr-defined]
+        session._last_turn_truncated = False  # type: ignore[attr-defined]
+        turn_thinking_level = select_thinking_level_for_turn(
+            user_text=user_text,
+            source=source,
+            is_commander=is_commander,
+            has_image=bool(image_bytes),
+        )
+        turn_max_output_tokens = load_max_output_tokens()
+        prior_narration_streamed = False
+        last_narration_tail = ""
 
         try:
             with scoped_model_route(self.router.routing_mode):
@@ -2375,10 +2516,89 @@ class AgentLoop:
                     tool_calls: list[ToolCall] = []
                     call_usage: TokenUsage | None = None
                     captured_thought_signature: str | None = None
+                    call_finish_reason: str | None = None
                     call_start = time.perf_counter()
                     call_ttft_ms: float | None = None
                     call_status = "error"
                     model_calls += 1
+
+                    unresolved_failure_pending = bool(
+                        outcome_ledger.unrecovered_failures(mutating_only=True)
+                        or outcome_ledger.subagent_provenance_failed()
+                    )
+                    can_stream_live = (on_text_delta is not None) and (
+                        not unresolved_failure_pending
+                    )
+                    round_live_streamed = False
+                    round_streamed_parts: list[str] = []
+                    held_claim_parts: list[str] = []
+                    emitted_sentence_norms: set[str] = set()
+                    pending_sentence_ws = ""
+                    current_sentence_buf = ""
+
+                    def _normalize_sentence_key(sentence: str) -> str:
+                        return re.sub(r"[^a-z0-9]+", " ", sentence.lower()).strip()
+
+                    def _filter_live_chunk(
+                        raw_chunk: str,
+                        _emitted_sentence_norms: set[str] = emitted_sentence_norms,
+                    ) -> str:
+                        nonlocal pending_sentence_ws, current_sentence_buf
+                        if not raw_chunk:
+                            return ""
+                        # Split any complete sentences inside this chunk so repeated
+                        # confirmation sentences emitted across chunks never double-stream.
+                        stripped = raw_chunk.strip()
+                        if stripped and not current_sentence_buf.strip():
+                            norm_whole = _normalize_sentence_key(stripped)
+                            if norm_whole and norm_whole in _emitted_sentence_norms:
+                                pending_sentence_ws = ""
+                                return ""
+
+                        # Defer trailing horizontal spaces right after sentence-ending punctuation
+                        # so a suppressed duplicate next chunk leaves no dangling trailing space.
+                        trailing_ws = ""
+                        body = raw_chunk
+                        ws_match = re.search(r"([.!?])([ \t]+)$", raw_chunk)
+                        if ws_match:
+                            trailing_ws = ws_match.group(2)
+                            body = raw_chunk[: -len(trailing_ws)]
+
+                        # Deduplicate repeated sentences within a single chunk as well.
+                        if body.strip() and "\n" not in body:
+                            parts = re.split(r"(?<=[.!?])\s+", body.strip())
+                            if len(parts) >= 2:
+                                kept: list[str] = []
+                                local_seen = set(_emitted_sentence_norms)
+                                for part in parts:
+                                    norm_p = _normalize_sentence_key(part)
+                                    if norm_p and norm_p in local_seen:
+                                        continue
+                                    kept.append(part)
+                                    if norm_p:
+                                        local_seen.add(norm_p)
+                                if len(kept) < len(parts):
+                                    leading_ws = body[: len(body) - len(body.lstrip(" \t"))]
+                                    body = leading_ws + " ".join(kept)
+
+                        if not body:
+                            return ""
+
+                        prefix_ws = pending_sentence_ws
+                        pending_sentence_ws = trailing_ws
+                        out = f"{prefix_ws}{body}"
+
+                        combined = f"{current_sentence_buf}{body}"
+                        completed = re.findall(r"[^.!?\n]+[.!?]", combined)
+                        for sent in completed:
+                            norm_s = _normalize_sentence_key(sent)
+                            if norm_s:
+                                _emitted_sentence_norms.add(norm_s)
+                        if re.search(r"[.!?]$", combined.rstrip()) or "\n" in body:
+                            current_sentence_buf = ""
+                        else:
+                            current_sentence_buf = combined[-240:]
+                        return out
 
                     call_history_messages = len(session.messages)
                     call_history_tokens_est = _estimate_history_tokens(session.messages)
@@ -2423,16 +2643,29 @@ class AgentLoop:
                                 exit_status="routing_blocked",
                             )
 
+                    provider_extra_kwargs = self._provider_stream_kwargs(
+                        thinking_level=turn_thinking_level,
+                        max_output_tokens=turn_max_output_tokens,
+                    )
+
                     async def _consume_provider_stream(
                         _call_start: float = call_start,
                         _text_parts: list[str] = text_parts,
                         _tool_calls: list[ToolCall] = tool_calls,
+                        _extra_kwargs: dict[str, Any] = provider_extra_kwargs,
+                        _can_stream_live: bool = can_stream_live,
+                        _round_streamed_parts: list[str] = round_streamed_parts,
+                        _held_claim_parts: list[str] = held_claim_parts,
+                        _prior_narration_streamed: bool = prior_narration_streamed,
+                        _last_narration_tail: str = last_narration_tail,
                     ) -> None:
-                        nonlocal call_usage, captured_thought_signature, ttft_ms, call_ttft_ms
+                        nonlocal call_usage, captured_thought_signature, call_finish_reason
+                        nonlocal ttft_ms, call_ttft_ms, round_live_streamed
                         async for chunk in self.provider.stream_turn(
                             messages=session.messages,
                             tools=tools,
                             system_prompt=system_prompt,
+                            **_extra_kwargs,
                         ):
                             if getattr(chunk, "thought_signature", None):
                                 captured_thought_signature = chunk.thought_signature
@@ -2443,10 +2676,50 @@ class AgentLoop:
                                 if call_ttft_ms is None:
                                     call_ttft_ms = (now - _call_start) * 1000.0
                                 _text_parts.append(chunk.text)
+                                if _can_stream_live and on_text_delta is not None:
+                                    if round_live_streamed:
+                                        filtered_chunk = _filter_live_chunk(chunk.text)
+                                        if filtered_chunk:
+                                            _round_streamed_parts.append(filtered_chunk)
+                                            await on_text_delta(filtered_chunk)
+                                    else:
+                                        candidate = "".join(_held_claim_parts) + chunk.text
+                                        is_premature_claim = (
+                                            bool(tools)
+                                            and len(candidate) <= 160
+                                            and "\n\n" not in candidate
+                                            and (
+                                                looks_like_unverified_success_claim(candidate)
+                                                or bool(
+                                                    _COMPLETION_CLAIM_RE.match(candidate.lstrip())
+                                                )
+                                            )
+                                        )
+                                        if is_premature_claim:
+                                            _held_claim_parts.append(chunk.text)
+                                        else:
+                                            _held_claim_parts.clear()
+                                            filtered_candidate = _filter_live_chunk(candidate)
+                                            if filtered_candidate:
+                                                round_live_streamed = True
+                                                prefix = ""
+                                                if _prior_narration_streamed:
+                                                    if _last_narration_tail == "\n\n":
+                                                        prefix = ""
+                                                    elif _last_narration_tail.endswith("\n"):
+                                                        prefix = "\n"
+                                                    else:
+                                                        prefix = "\n\n"
+                                                to_emit = f"{prefix}{filtered_candidate}"
+                                                _round_streamed_parts.append(to_emit)
+                                                await on_text_delta(to_emit)
                             elif chunk.type == "tool_call" and chunk.tool_call is not None:
                                 _tool_calls.append(chunk.tool_call)
-                            elif chunk.type == "done" and chunk.usage is not None:
-                                call_usage = chunk.usage
+                            elif chunk.type == "done":
+                                if chunk.usage is not None:
+                                    call_usage = chunk.usage
+                                if getattr(chunk, "finish_reason", None):
+                                    call_finish_reason = str(chunk.finish_reason)
 
                     try:
                         await _await_with_watchdog(_consume_provider_stream())
@@ -2475,6 +2748,7 @@ class AgentLoop:
 
                         logger.info(
                             "model_call session=%s round=%d status=%s duration_ms=%.1f ttft_ms=%s "
+                            "finish_reason=%s thinking_level=%s "
                             "history_messages=%d history_tokens_est=%d tools=%d "
                             "input_tokens=%s output_tokens=%s thought_tokens=%s",
                             session.id,
@@ -2482,6 +2756,8 @@ class AgentLoop:
                             call_status,
                             call_ms,
                             f"{call_ttft_ms:.1f}" if call_ttft_ms is not None else "null",
+                            call_finish_reason or "null",
+                            turn_thinking_level,
                             call_history_messages,
                             call_history_tokens_est,
                             len(tools),
@@ -2491,9 +2767,25 @@ class AgentLoop:
                         )
 
                     raw_turn_text = "".join(text_parts)
+                    norm_finish_reason = (call_finish_reason or "").strip().upper()
+                    is_non_stop_finish = (
+                        bool(norm_finish_reason)
+                        and norm_finish_reason not in _NORMAL_FINISH_REASONS
+                    )
+                    if norm_finish_reason:
+                        session._last_turn_finish_reason = norm_finish_reason  # type: ignore[attr-defined]
+                    if is_non_stop_finish:
+                        session._last_turn_truncated = True  # type: ignore[attr-defined]
+                        logger.warning(
+                            "model_call_non_stop_finish session=%s round=%d finish_reason=%s",
+                            session.id,
+                            round_idx + 1,
+                            norm_finish_reason,
+                        )
 
                     if not tool_calls:
-                        turn_text = _dedupe_response_text(raw_turn_text)
+                        deduped_text = _dedupe_response_text(raw_turn_text)
+                        turn_text = deduped_text
                         unrecovered_nodes = outcome_ledger.unrecovered_failures(mutating_only=True)
                         provenance_failed = outcome_ledger.subagent_provenance_failed()
                         if (
@@ -2517,13 +2809,63 @@ class AgentLoop:
                         )
                         turn_text = complete_ctx.summary or turn_text
 
+                        truncation_notice = ""
+                        if is_non_stop_finish:
+                            if norm_finish_reason in _TRUNCATED_FINISH_REASONS:
+                                notice_body = (
+                                    f"[Response truncated: reached output token limit "
+                                    f"({norm_finish_reason}). Ask to continue if needed.]"
+                                )
+                            else:
+                                notice_body = (
+                                    f"[Response ended early (finish_reason={norm_finish_reason}).]"
+                                )
+                            truncation_notice = (
+                                f"\n\n{notice_body}" if turn_text.strip() else notice_body
+                            )
+
+                        exit_status = (
+                            f"truncated:{norm_finish_reason.lower()}"
+                            if is_non_stop_finish
+                            else "ok"
+                        )
+
+                        if round_live_streamed:
+                            honesty_rewrote = turn_text != deduped_text
+                            if honesty_rewrote:
+                                addendum = (
+                                    f"\n\n[Notice] {turn_text}"
+                                    if deduped_text.strip()
+                                    else turn_text
+                                )
+                                extra_emit = f"{addendum}{truncation_notice}"
+                                if on_text_delta is not None and extra_emit:
+                                    await on_text_delta(extra_emit)
+                                turn_text = (
+                                    f"{deduped_text}{extra_emit}"
+                                    if deduped_text.strip()
+                                    else extra_emit
+                                )
+                            elif truncation_notice:
+                                if on_text_delta is not None:
+                                    await on_text_delta(truncation_notice)
+                                turn_text = f"{deduped_text}{truncation_notice}"
+                        elif truncation_notice:
+                            turn_text = f"{turn_text}{truncation_notice}"
+
                         return await _commit_turn_exit(
                             turn_text,
-                            exit_status="ok",
+                            exit_status=exit_status,
                             thought_signature=captured_thought_signature,
                             stream_deltas=text_parts,
                             raw_reply_for_stream=raw_turn_text,
+                            already_streamed=round_live_streamed,
                         )
+
+                    if round_live_streamed:
+                        prior_narration_streamed = True
+                        streamed_joined = "".join(round_streamed_parts)
+                        last_narration_tail = streamed_joined[-2:] if streamed_joined else ""
 
                     ordered_calls = _prioritize_app_first_calls(tool_calls, user_text)
                     assistant_tool_msg = Message(
@@ -2542,9 +2884,10 @@ class AgentLoop:
                             _normalized_args_hash(c.arguments),
                         )
 
-                    # Execute tool calls sequentially for mutating/stateful actions, while
-                    # batching ANY contiguous run of >= 2 strictly parallel-safe read-only calls
-                    # concurrently on demand (preserving exact callback and message order).
+                    # Execute tool calls sequentially for stateful OS mutations, while batching
+                    # ANY contiguous run of >= 2 strictly parallel-safe read-only calls OR >= 2
+                    # independent harness_spawn_agent / harness_stop_agent calls concurrently
+                    # (each isolated with its own per-call confirmation closure & context).
                     prefetched_readonly: dict[
                         int, tuple[Any, str, bool, bytes | None, str | None, float]
                     ] = {}
@@ -2556,7 +2899,11 @@ class AgentLoop:
                         t0 = time.perf_counter()
                         try:
                             raw_r = await _await_with_watchdog(
-                                _execute_registry_call(cand.name, cand.arguments)
+                                _execute_registry_call(
+                                    cand.name,
+                                    cand.arguments,
+                                    call_id=cand.id,
+                                )
                             )
                             img_b: bytes | None = None
                             img_m: str | None = None
@@ -2598,12 +2945,35 @@ class AgentLoop:
                         ):
                             parallel_candidates: list[tuple[int, ToolCall]] = []
                             seen_in_run: dict[tuple[str, str], int] = {}
+                            seen_harness_targets: set[str] = set()
+                            batch_mode: str | None = None
                             for scan_idx in range(call_idx, len(ordered_calls)):
                                 cand = ordered_calls[scan_idx]
                                 cand_sig = _canonical_call_key(cand)
+                                is_ro_cand = self._is_parallel_safe_readonly_call(cand)
+                                harness_target = (
+                                    None
+                                    if is_ro_cand
+                                    else self._parallel_harness_batch_target(cand)
+                                )
+                                if batch_mode is None:
+                                    if is_ro_cand:
+                                        batch_mode = "readonly"
+                                    elif harness_target is not None:
+                                        batch_mode = "harness"
+                                    else:
+                                        break
+                                elif batch_mode == "readonly" and not is_ro_cand:
+                                    break
+                                elif batch_mode == "harness":
+                                    if (
+                                        harness_target is None
+                                        or harness_target[1] in seen_harness_targets
+                                    ):
+                                        break
+
                                 if (
-                                    self._is_parallel_safe_readonly_call(cand)
-                                    and circuit_breaker.check_before_tool(cand.name, cand.arguments)
+                                    circuit_breaker.check_before_tool(cand.name, cand.arguments)
                                     is None
                                     and (
                                         identical_failure_counts.get(cand_sig, 0)
@@ -2636,18 +3006,27 @@ class AgentLoop:
                                         cand = cand.model_copy(
                                             update={"arguments": cand_pre_ctx.arguments}
                                         )
+                                    if harness_target is not None:
+                                        seen_harness_targets.add(harness_target[1])
                                     parallel_candidates.append((scan_idx, cand))
                                     seen_in_run[cand_sig] = seen_in_run.get(cand_sig, 0) + 1
                                 else:
                                     break
                             if len(parallel_candidates) >= 2:
+                                if batch_mode == "harness":
+                                    mutating_tool_ran_in_turn = True
                                 if on_tool_start is not None:
                                     for _, cand in parallel_candidates:
                                         await on_tool_start(cand)
                                 batch_t0 = time.perf_counter()
-                                gathered_ro = await asyncio.gather(
-                                    *(_exec_readonly_one(cand) for _, cand in parallel_candidates)
-                                )
+                                # Launch each concurrent call in its own Task so ContextVar
+                                # (CURRENT_TOOL_CALL_ID) and per-call confirmation closures
+                                # stay strictly isolated across parallel approvals.
+                                parallel_tasks = [
+                                    asyncio.create_task(_exec_readonly_one(cand))
+                                    for _, cand in parallel_candidates
+                                ]
+                                gathered_ro = await asyncio.gather(*parallel_tasks)
                                 tool_ms += (time.perf_counter() - batch_t0) * 1000.0
                                 for (orig_idx, _cand), item in zip(
                                     parallel_candidates, gathered_ro, strict=True
@@ -3024,6 +3403,7 @@ class AgentLoop:
                                         _execute_registry_call(
                                             "open_or_focus_app",
                                             {"app_name": norm_target},
+                                            call_id=call.id,
                                         )
                                     )
                                     tool_ms += (time.perf_counter() - t_start) * 1000.0
@@ -3071,7 +3451,11 @@ class AgentLoop:
                             t_start = time.perf_counter()
                             try:
                                 raw_result = await _await_with_watchdog(
-                                    _execute_registry_call(call.name, call.arguments)
+                                    _execute_registry_call(
+                                        call.name,
+                                        call.arguments,
+                                        call_id=call.id,
+                                    )
                                 )
                                 if isinstance(raw_result, dict) and "attachment" in raw_result:
                                     tool_att = raw_result["attachment"]

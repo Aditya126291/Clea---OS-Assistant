@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from typing import Literal
 
@@ -19,6 +20,7 @@ from clea.providers.openai_compat import (
 PlannerProviderKind = Literal["gemini", "openai_compat"]
 ConsolidationProviderKind = Literal["default", "gemini", "openai_compat"]
 RoutingMode = Literal["local_first", "local_only", "cloud"]
+ThinkingLevel = Literal["minimal", "low", "medium", "high"]
 
 DEFAULT_GEMINI_FIRST_EVENT_TIMEOUT_S = 20.0
 DEFAULT_ROUTING_MODE: RoutingMode = "local_first"
@@ -27,11 +29,44 @@ DEFAULT_CLOUD_MAX_INPUT_TOKENS_PER_RUN = 100_000
 DEFAULT_CLOUD_DAILY_TOKEN_BUDGET = 1_000_000
 DEFAULT_COMMANDER_MAX_STEPS = 15
 DEFAULT_HARNESS_MAX_STEPS = 35
+DEFAULT_CHAT_MAX_OUTPUT_TOKENS = 8192
+MIN_CHAT_MAX_OUTPUT_TOKENS = 4096
 
 _TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSY_ENV_VALUES = frozenset({"0", "false", "no", "off"})
 _VALID_ROUTING_MODES = frozenset({"local_first", "local_only", "cloud"})
 _OPENAI_COMPAT_ALIASES = frozenset({"openai_compat", "openai-compat", "openai", "ollama"})
+_VALID_THINKING_LEVELS: frozenset[str] = frozenset({"minimal", "low", "medium", "high"})
+_THINKING_LEVEL_ALIASES: dict[str, ThinkingLevel] = {
+    "none": "minimal",
+    "minimal": "minimal",
+    "min": "minimal",
+    "low": "low",
+    "medium": "medium",
+    "med": "medium",
+    "high": "high",
+    "xhigh": "high",
+    "max": "high",
+}
+_GREETING_ONLY_RE = re.compile(
+    r"^\s*(?:hey|hi|hello|yo|sup|howdy|good\s+(?:morning|afternoon|evening|night)|"
+    r"thanks?(?:\s+you)?|thank\s+you|thx|ty|ok(?:ay)?|cool|nice|great|got\s+it|"
+    r"ping|test|clea)(?:[\s,!?.]*)(?:clea[\s,!?.]*)?$",
+    re.IGNORECASE,
+)
+_COMPLEX_THINKING_RE = re.compile(
+    r"\b(?:debug|diagnose|root\s+cause|race\s+condition|deadlock|memory\s+leak|"
+    r"refactor|architect(?:ure)?|design\s+plan|migration\s+plan|deep\s+dive|"
+    r"step[- ]by[- ]step\s+plan|stack\s*trace|traceback|regression|audit\s+the\s+codebase|"
+    r"comprehensive\s+review|benchmark|profil(?:e|ing)|security\s+review|"
+    r"multi[- ]step\s+plan|plan\s+out|compare\s+trade[- ]?offs)\b",
+    re.IGNORECASE,
+)
+_SIMPLE_QA_RE = re.compile(
+    r"^\s*(?:what(?:'s|\s+is|\s+are)|who(?:'s|\s+is|\s+are)|when(?:'s|\s+is|\s+was)|"
+    r"where(?:'s|\s+is|\s+are)|define|how\s+many|convert\s+\d)\b",
+    re.IGNORECASE,
+)
 
 
 def _env_truthy(name: str) -> bool:
@@ -121,6 +156,75 @@ class StepBudgetConfig:
 
     commander_max_steps: int = DEFAULT_COMMANDER_MAX_STEPS
     harness_max_steps: int = DEFAULT_HARNESS_MAX_STEPS
+
+
+@dataclass(frozen=True, slots=True)
+class ThinkingLevelConfig:
+    """Resolved per-mode Gemini thinking_level defaults (configurable via env)."""
+
+    simple: ThinkingLevel = "minimal"
+    chat: ThinkingLevel = "low"
+    commander: ThinkingLevel = "medium"
+    complex: ThinkingLevel = "high"
+
+
+def normalize_thinking_level(raw: str | None) -> ThinkingLevel | None:
+    """Normalize an optional thinking_level / reasoning_effort value for Gemini."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        return None
+    return _THINKING_LEVEL_ALIASES.get(cleaned)
+
+
+def load_thinking_level_config() -> ThinkingLevelConfig:
+    """Load per-mode Gemini thinking levels from ``CLEA_THINKING_LEVEL_*`` env vars."""
+    global_override = normalize_thinking_level(os.environ.get("CLEA_THINKING_LEVEL"))
+
+    def _resolve(env_name: str, default: ThinkingLevel) -> ThinkingLevel:
+        explicit = normalize_thinking_level(os.environ.get(env_name))
+        if explicit is not None:
+            return explicit
+        if global_override is not None:
+            return global_override
+        return default
+
+    return ThinkingLevelConfig(
+        simple=_resolve("CLEA_THINKING_LEVEL_SIMPLE", "minimal"),
+        chat=_resolve("CLEA_THINKING_LEVEL_CHAT", "low"),
+        commander=_resolve("CLEA_THINKING_LEVEL_COMMANDER", "medium"),
+        complex=_resolve("CLEA_THINKING_LEVEL_COMPLEX", "high"),
+    )
+
+
+def select_thinking_level_for_turn(
+    *,
+    user_text: str,
+    source: str = "chat",
+    is_commander: bool = False,
+    has_image: bool = False,
+) -> ThinkingLevel:
+    """Choose an adaptive Gemini ``thinking_level`` based on turn mode and complexity."""
+    cfg = load_thinking_level_config()
+    text = (user_text or "").strip()
+    if not has_image and text and len(text) <= 48 and _GREETING_ONLY_RE.match(text):
+        return cfg.simple
+    if _COMPLEX_THINKING_RE.search(text):
+        return cfg.complex
+    if is_commander or source == "harness_commander":
+        return cfg.commander
+    if not has_image and len(text) <= 120 and _SIMPLE_QA_RE.search(text):
+        return cfg.chat
+    return cfg.chat
+
+
+def load_max_output_tokens() -> int:
+    """Resolve chat/commander max_output_tokens (always at least 4096)."""
+    val = _parse_optional_int("CLEA_MAX_OUTPUT_TOKENS")
+    if val is None:
+        return DEFAULT_CHAT_MAX_OUTPUT_TOKENS
+    return max(MIN_CHAT_MAX_OUTPUT_TOKENS, val)
 
 
 def load_commander_max_steps() -> int:

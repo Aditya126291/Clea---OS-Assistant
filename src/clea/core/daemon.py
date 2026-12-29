@@ -35,7 +35,7 @@ from clea.config import (
     resolve_consolidation_provider,
 )
 from clea.core import auth
-from clea.core.agent import AgentLoop
+from clea.core.agent import CURRENT_TOOL_CALL_ID, AgentLoop
 from clea.core.policy import RuntimePermissionMode
 from clea.core.protocol import (
     METHOD_RESULTS,
@@ -471,6 +471,7 @@ class CleaDaemon:
         self._ended_voice_call_ids: set[str] = set()
         self._startup_task: asyncio.Task[None] | None = None
         self._app_cache_warmup_task: asyncio.Task[None] | None = None
+        self._provider_warmup_task: asyncio.Task[None] | None = None
         self._prune_task: asyncio.Task[Any] | None = None
         data_base_dir = _resolve_data_base_dir(agent.memory.base_dir)
         self._data_base_dir = data_base_dir
@@ -782,6 +783,15 @@ class CleaDaemon:
                     self._warm_installed_apps_cache(),
                     name="installed-apps-warmup",
                 )
+            if os.environ.get("CLEA_DISABLE_STARTUP_PROVIDER_WARMUP", "").strip().lower() not in {
+                "1",
+                "true",
+                "yes",
+            }:
+                self._provider_warmup_task = self._spawn_background_task(
+                    self._warm_provider_and_caches(),
+                    name="provider-and-cache-warmup",
+                )
         except Exception:
             with contextlib.suppress(Exception):
                 await self.mcp_host.stop()
@@ -835,6 +845,15 @@ class CleaDaemon:
             daemon=True,
         ).start()
         await done_fut
+
+    async def _warm_provider_and_caches(self) -> None:
+        """Asynchronously warm provider HTTP connection pool and static prompt/schema caches."""
+        try:
+            await self.agent.prewarm()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("Startup provider/cache warmup failed cleanly: %s", exc)
 
     async def stop(self) -> None:
         """Gracefully close the WebSocket server and remove the token and lock files."""
@@ -917,6 +936,12 @@ class CleaDaemon:
                 and self._app_cache_warmup_task not in pending_tasks
             ):
                 pending_tasks.append(self._app_cache_warmup_task)
+            if (
+                self._provider_warmup_task is not None
+                and not self._provider_warmup_task.done()
+                and self._provider_warmup_task not in pending_tasks
+            ):
+                pending_tasks.append(self._provider_warmup_task)
             if not pending_tasks:
                 break
             for t in pending_tasks:
@@ -5988,7 +6013,7 @@ class CleaDaemon:
 
             async def confirm(definition: ToolDefinition, arguments: dict[str, Any]) -> bool:
                 approval_id = new_id()
-                call_id = state.current_call_id
+                call_id = CURRENT_TOOL_CALL_ID.get() or state.current_call_id
                 future: asyncio.Future[ApprovalDecision] = (
                     asyncio.get_running_loop().create_future()
                 )
@@ -6256,7 +6281,7 @@ class CleaDaemon:
             async def confirm(definition: ToolDefinition, arguments: dict[str, Any]) -> bool:
                 nonlocal pending_approval_id
                 approval_id = new_id()
-                call_id = state.current_call_id
+                call_id = CURRENT_TOOL_CALL_ID.get() or state.current_call_id
                 future: asyncio.Future[ApprovalDecision] = (
                     asyncio.get_running_loop().create_future()
                 )
