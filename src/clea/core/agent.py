@@ -2539,6 +2539,11 @@ class AgentLoop:
                     def _normalize_sentence_key(sentence: str) -> str:
                         return re.sub(r"[^a-z0-9]+", " ", sentence.lower()).strip()
 
+                    def _is_dedupable_sentence_key(norm: str) -> bool:
+                        # Never suppress numbered list markers ("1."), single-letter
+                        # tokens, or punctuation-only fragments across streamed chunks.
+                        return len(norm) >= 2 and any(ch.isalpha() for ch in norm)
+
                     def _filter_live_chunk(
                         raw_chunk: str,
                         _emitted_sentence_norms: set[str] = emitted_sentence_norms,
@@ -2546,12 +2551,21 @@ class AgentLoop:
                         nonlocal pending_sentence_ws, current_sentence_buf
                         if not raw_chunk:
                             return ""
-                        # Split any complete sentences inside this chunk so repeated
-                        # confirmation sentences emitted across chunks never double-stream.
+                        # Only suppress a chunk as a duplicate sentence when it is itself a
+                        # complete terminated sentence (ends with '.', '!', or '?'), never
+                        # an incomplete prefix token like "Yes" before ", I can help.".
                         stripped = raw_chunk.strip()
-                        if stripped and not current_sentence_buf.strip():
+                        if (
+                            stripped
+                            and "\n" not in raw_chunk
+                            and not current_sentence_buf.strip()
+                            and stripped[-1] in ".!?"
+                        ):
                             norm_whole = _normalize_sentence_key(stripped)
-                            if norm_whole and norm_whole in _emitted_sentence_norms:
+                            if (
+                                _is_dedupable_sentence_key(norm_whole)
+                                and norm_whole in _emitted_sentence_norms
+                            ):
                                 pending_sentence_ws = ""
                                 return ""
 
@@ -2564,7 +2578,7 @@ class AgentLoop:
                             trailing_ws = ws_match.group(2)
                             body = raw_chunk[: -len(trailing_ws)]
 
-                        # Deduplicate repeated sentences within a single chunk as well.
+                        # Deduplicate repeated sentences within a single-line chunk as well.
                         if body.strip() and "\n" not in body:
                             parts = re.split(r"(?<=[.!?])\s+", body.strip())
                             if len(parts) >= 2:
@@ -2572,10 +2586,15 @@ class AgentLoop:
                                 local_seen = set(_emitted_sentence_norms)
                                 for part in parts:
                                     norm_p = _normalize_sentence_key(part)
-                                    if norm_p and norm_p in local_seen:
+                                    is_term = bool(part) and part[-1] in ".!?"
+                                    if (
+                                        is_term
+                                        and _is_dedupable_sentence_key(norm_p)
+                                        and norm_p in local_seen
+                                    ):
                                         continue
                                     kept.append(part)
-                                    if norm_p:
+                                    if is_term and _is_dedupable_sentence_key(norm_p):
                                         local_seen.add(norm_p)
                                 if len(kept) < len(parts):
                                     leading_ws = body[: len(body) - len(body.lstrip(" \t"))]
@@ -2588,16 +2607,30 @@ class AgentLoop:
                         pending_sentence_ws = trailing_ws
                         out = f"{prefix_ws}{body}"
 
-                        combined = f"{current_sentence_buf}{body}"
-                        completed = re.findall(r"[^.!?\n]+[.!?]", combined)
-                        for sent in completed:
-                            norm_s = _normalize_sentence_key(sent)
-                            if norm_s:
-                                _emitted_sentence_norms.add(norm_s)
-                        if re.search(r"[.!?]$", combined.rstrip()) or "\n" in body:
-                            current_sentence_buf = ""
+                        if "\n" in body:
+                            # Match _dedupe_response_text: sentence deduplication applies within
+                            # single-paragraph prose, never across newlines / lists / code blocks.
+                            _emitted_sentence_norms.clear()
+                            last_line = body.rsplit("\n", 1)[-1]
+                            current_sentence_buf = last_line[-240:]
                         else:
-                            current_sentence_buf = combined[-240:]
+                            combined = f"{current_sentence_buf}{body}"
+                            segments = re.split(r"(?<=[.!?])\s+", combined.strip())
+                            for idx, seg in enumerate(segments):
+                                is_terminated = bool(seg) and seg[-1] in ".!?"
+                                is_complete_boundary = is_terminated and (
+                                    idx < len(segments) - 1
+                                    or bool(trailing_ws)
+                                    or combined.rstrip().endswith((".", "!", "?"))
+                                )
+                                if is_complete_boundary:
+                                    norm_s = _normalize_sentence_key(seg)
+                                    if _is_dedupable_sentence_key(norm_s):
+                                        _emitted_sentence_norms.add(norm_s)
+                            if re.search(r"[.!?]$", combined.rstrip()):
+                                current_sentence_buf = ""
+                            else:
+                                current_sentence_buf = combined[-240:]
                         return out
 
                     call_history_messages = len(session.messages)

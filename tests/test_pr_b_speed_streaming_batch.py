@@ -512,8 +512,27 @@ def test_antigravity_effort_model_json_schema_flags_and_api_key_env_stripping() 
     clean_env = _build_antigravity_env(dirty_env)
     for stripped_key in ANTIGRAVITY_STRIPPED_ENV_KEYS:
         assert stripped_key not in clean_env
+    assert "GOOGLE_GENAI_API_KEY" not in clean_env
     assert clean_env["PATH"] == dirty_env["PATH"]
     assert clean_env["USERNAME"] == "demo"
+
+    # Reject leading-dash flag injection and protected-path json_schema arguments
+    unsafe_flags = build_antigravity_flags(
+        permission_mode="supervised",
+        interaction_mode="execute",
+        model="--dangerously-skip-permissions",
+        json_schema="--dangerously-skip-permissions",
+    )
+    assert "--model" not in unsafe_flags
+    assert "--json-schema" not in unsafe_flags
+    assert "--dangerously-skip-permissions" not in unsafe_flags
+
+    protected_schema_flags = build_antigravity_flags(
+        permission_mode="supervised",
+        interaction_mode="execute",
+        json_schema=".env",
+    )
+    assert "--json-schema" not in protected_schema_flags
 
 
 class _FakeWarmAgyStdin:
@@ -1320,3 +1339,124 @@ async def test_clea_local_null_workspace_blocks_unsolicited_file_write_and_recov
         assert "2, 3, 5, 7, and 11" in out["final_text"]
     finally:
         await engine.close()
+
+
+async def test_agent_loop_live_stream_preserves_prefix_tokens_and_numbered_lists(
+    tmp_path: Path,
+) -> None:
+    """Live dedupe must not drop sentence-prefix tokens ('Yes' before ', I can') or list numbers."""
+    # Case 1: Single-word sentence 'Yes.' followed by token 'Yes' starting a longer sentence.
+    provider_prefix = _ScriptedProvider(
+        [
+            [
+                StreamChunk(type="text_delta", text="Yes. "),
+                StreamChunk(type="text_delta", text="Yes"),
+                StreamChunk(type="text_delta", text=", I can help with that."),
+                StreamChunk(type="done", finish_reason="STOP"),
+            ]
+        ]
+    )
+    agent1 = AgentLoop(
+        provider=provider_prefix,
+        registry=_make_registry(tmp_path),
+        memory=_make_memory(tmp_path),
+    )
+    deltas1: list[str] = []
+    reply1 = await agent1.run_turn(
+        session=Session(id="sess-prefix-token"),
+        user_text="can you help?",
+        on_text_delta=lambda d: _async_append(deltas1, d),
+    )
+    assert "".join(deltas1) == "Yes. Yes, I can help with that."
+    assert reply1 == "Yes. Yes, I can help with that."
+
+    # Case 2: Multi-paragraph numbered list with repeated '1.' markers.
+    provider_list = _ScriptedProvider(
+        [
+            [
+                StreamChunk(type="text_delta", text="1. First item.\n"),
+                StreamChunk(type="text_delta", text="2. Second item.\n\n"),
+                StreamChunk(type="text_delta", text="Section B:\n"),
+                StreamChunk(type="text_delta", text="1."),
+                StreamChunk(type="text_delta", text=" Third item."),
+                StreamChunk(type="done", finish_reason="STOP"),
+            ]
+        ]
+    )
+    agent2 = AgentLoop(
+        provider=provider_list,
+        registry=_make_registry(tmp_path),
+        memory=_make_memory(tmp_path),
+    )
+    deltas2: list[str] = []
+    reply2 = await agent2.run_turn(
+        session=Session(id="sess-numbered-list"),
+        user_text="show two lists",
+        on_text_delta=lambda d: _async_append(deltas2, d),
+    )
+    expected_list = "1. First item.\n2. Second item.\n\nSection B:\n1. Third item."
+    assert "".join(deltas2) == expected_list
+    assert reply2 == expected_list
+
+    # Case 3: Duplicate complete confirmation sentence across chunks IS deduplicated.
+    provider_dup = _ScriptedProvider(
+        [
+            [
+                StreamChunk(type="text_delta", text="Opened Notepad. "),
+                StreamChunk(type="text_delta", text="Opened Notepad."),
+                StreamChunk(type="done", finish_reason="STOP"),
+            ]
+        ]
+    )
+    agent3 = AgentLoop(
+        provider=provider_dup,
+        registry=_make_registry(tmp_path),
+        memory=_make_memory(tmp_path),
+    )
+    deltas3: list[str] = []
+    reply3 = await agent3.run_turn(
+        session=Session(id="sess-dup-confirm"),
+        user_text="status",
+        on_text_delta=lambda d: _async_append(deltas3, d),
+    )
+    assert "".join(deltas3) == "Opened Notepad."
+    assert reply3 == "Opened Notepad."
+
+
+async def _async_append(target: list[str], value: str) -> None:
+    target.append(value)
+
+
+async def test_commander_spawn_rejects_flag_injection_and_protected_json_schema(
+    tmp_path: Path,
+) -> None:
+    class _StubEngine:
+        def resolve_default_adapter(self) -> str:
+            return "antigravity"
+
+        def list_adapters(self) -> list[dict[str, Any]]:
+            return [{"adapter": "antigravity", "available": True}]
+
+    reg = _make_registry(tmp_path)
+    register_harness_commander_tools(reg, _StubEngine())  # type: ignore[arg-type]
+
+    bad_model = await reg.execute(
+        "harness_spawn_agent",
+        {"goal": "Say hi", "model": "--dangerously-skip-permissions"},
+    )
+    assert bad_model["ok"] is False
+    assert "model" in bad_model["error"].lower()
+
+    bad_schema_flag = await reg.execute(
+        "harness_spawn_agent",
+        {"goal": "Say hi", "json_schema": "--dangerously-skip-permissions"},
+    )
+    assert bad_schema_flag["ok"] is False
+    assert "json_schema" in bad_schema_flag["error"].lower()
+
+    bad_schema_secret = await reg.execute(
+        "harness_spawn_agent",
+        {"goal": "Say hi", "json_schema": ".env"},
+    )
+    assert bad_schema_secret["ok"] is False
+    assert "protected" in bad_schema_secret["error"].lower()

@@ -82,6 +82,7 @@ ANTIGRAVITY_STRIPPED_ENV_KEYS: frozenset[str] = frozenset(
     {
         "GEMINI_API_KEY",
         "GOOGLE_API_KEY",
+        "GOOGLE_GENAI_API_KEY",
         "GEMINI_LIVE_API_KEY",
         "ANTIGRAVITY_API_KEY",
         "AGY_API_KEY",
@@ -605,7 +606,7 @@ def _sanitize_cli_flag_value(raw: Any, *, max_len: int = 256) -> str | None:
     if not isinstance(raw, str):
         return None
     cleaned = _SESSION_ID_CONTROL_RE.sub("", raw).strip()
-    if not cleaned or len(cleaned) > max_len:
+    if not cleaned or len(cleaned) > max_len or cleaned.startswith("-"):
         return None
     return cleaned
 
@@ -619,7 +620,14 @@ def _serialize_json_schema_arg(json_schema: dict[str, Any] | str | None) -> str 
         return json.dumps(json_schema, separators=(",", ":"), ensure_ascii=False)
     if isinstance(json_schema, str):
         cleaned = _SESSION_ID_CONTROL_RE.sub("", json_schema).strip()
-        return cleaned or None
+        if not cleaned or cleaned.startswith("-"):
+            return None
+        if not cleaned.startswith("{"):
+            from clea.core.policy import is_protected_path
+
+            if is_protected_path(cleaned):
+                return None
+        return cleaned
     return None
 
 

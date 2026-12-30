@@ -472,17 +472,53 @@ def register_harness_commander_tools(
         ):
             clean_effort = "low"
 
-        clean_model: str | None = (
-            _sanitize_audit_string(model.strip())[:128]
-            if isinstance(model, str) and model.strip()
-            else None
-        )
+        clean_model: str | None = None
+        if isinstance(model, str) and model.strip():
+            raw_model = model.strip()
+            if raw_model.startswith("-"):
+                return {
+                    "ok": False,
+                    "run_id": "",
+                    "title": "",
+                    "adapter": clean_adapter,
+                    "status": "error",
+                    "workspace_path": clean_workspace,
+                    "summary": "",
+                    "error": "Invalid model name: must not start with '-'.",
+                }
+            clean_model = _sanitize_audit_string(raw_model)[:128]
 
         clean_schema: dict[str, Any] | str | None = None
         if isinstance(json_schema, dict) and json_schema:
             clean_schema = json_schema
         elif isinstance(json_schema, str) and json_schema.strip():
-            clean_schema = json_schema.strip()
+            raw_schema = json_schema.strip()
+            if raw_schema.startswith("-"):
+                return {
+                    "ok": False,
+                    "run_id": "",
+                    "title": "",
+                    "adapter": clean_adapter,
+                    "status": "error",
+                    "workspace_path": clean_workspace,
+                    "summary": "",
+                    "error": "Invalid json_schema: must not start with '-'.",
+                }
+            if not raw_schema.startswith("{") and is_protected_path(raw_schema):
+                return {
+                    "ok": False,
+                    "run_id": "",
+                    "title": "",
+                    "adapter": clean_adapter,
+                    "status": "error",
+                    "workspace_path": clean_workspace,
+                    "summary": "",
+                    "error": (
+                        "Blocked json_schema path targeting protected secret or runtime-state "
+                        "location."
+                    ),
+                }
+            clean_schema = raw_schema
 
         parsed_attachments, att_error = _normalize_attachments(attachments)
         if att_error is not None:
