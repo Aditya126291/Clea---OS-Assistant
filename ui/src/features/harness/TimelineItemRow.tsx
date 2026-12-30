@@ -282,9 +282,9 @@ export const TimelineItemRow = memo(function TimelineItemRow({
         className={cn(
           "rounded-xl border p-3.5 text-xs",
           verified === true
-            ? "border-emerald-500/35 bg-emerald-500/5"
+            ? "border-teal-500/35 bg-[var(--success-soft)]"
             : verified === false
-              ? "border-amber-500/40 bg-amber-500/5"
+              ? "border-amber-500/40 bg-[var(--warning-soft)]"
               : "border-[var(--border-strong)] bg-[var(--surface)]",
         )}
       >
@@ -331,10 +331,12 @@ export const TimelineItemRow = memo(function TimelineItemRow({
       data-testid={`timeline-item-${item.item_id}`}
       data-item-kind={displayKind}
       className={cn(
-        "rounded-lg border bg-[var(--surface)] text-xs transition-colors",
-        displayKind === "steering" && "border-l-[3px] border-l-[var(--ring)]",
+        "rounded-xl border bg-[var(--bg)]/45 text-xs transition-colors",
+        displayKind === "steering" && "border-l-[3px] border-l-[var(--accent)]",
         displayKind === "approval" && "border-l-[3px] border-l-[var(--warning)]",
-        isSelected ? "border-[var(--ring)] shadow-xs" : "border-[var(--border)]",
+        isSelected
+          ? "border-[var(--accent-border)] bg-[var(--accent-soft)]/50"
+          : "border-[var(--border)]/65 hover:border-[var(--border-strong)]",
       )}
     >
       <div className="flex items-center justify-between gap-2 px-3 py-2">
@@ -360,12 +362,12 @@ export const TimelineItemRow = memo(function TimelineItemRow({
           )}
           {renderStatusDot(item.status)}
           <Icon className={cn("h-3.5 w-3.5 shrink-0", accentClass)} aria-hidden="true" />
-          <span className="truncate font-mono font-medium text-[var(--text)]">
+          <span className="truncate font-medium text-[var(--text)]">
             {item.title || item.tool || label}
           </span>
-          <Badge variant="neutral" className="shrink-0">
+          <span className="shrink-0 text-[10px] font-medium text-[var(--text-subtle)]">
             {label}
-          </Badge>
+          </span>
           {refBadge && (
             <Badge variant="neutral" className="shrink-0 font-mono">
               {refBadge}

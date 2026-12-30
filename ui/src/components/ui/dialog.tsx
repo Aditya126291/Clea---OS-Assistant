@@ -13,7 +13,7 @@ export function DialogOverlay({
 }: ComponentPropsWithoutRef<typeof DialogPrimitive.Overlay>) {
   return (
     <DialogPrimitive.Overlay
-      className={cn("fixed inset-0 z-50 bg-black/50", className)}
+      className={cn("fixed inset-0 z-50 bg-black/55 backdrop-blur-[2px]", className)}
       {...props}
     />
   );
@@ -29,7 +29,7 @@ export function DialogContent({
       <DialogOverlay />
       <DialogPrimitive.Content
         className={cn(
-          "fixed left-1/2 top-[18%] z-50 w-full max-w-lg -translate-x-1/2 rounded-xl border border-[var(--border)] bg-[var(--surface)] shadow-2xl",
+          "fixed left-1/2 top-[16%] z-50 w-full max-w-lg -translate-x-1/2 rounded-2xl border border-[var(--border-strong)] bg-[var(--surface)] shadow-2xl",
           className,
         )}
         {...props}

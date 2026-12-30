@@ -1,6 +1,7 @@
 import { ArrowUp, X } from "lucide-react";
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Button } from "@/components/ui/button";
+import { CleaAvatarImg } from "@/components/ui/clea-avatar-img";
 import { ApprovalCard } from "@/features/approvals/ApprovalCard";
 import { MarkdownContent } from "@/features/chat/MarkdownContent";
 import { ToolCallCard } from "@/features/chat/ToolCallCard";
@@ -18,10 +19,10 @@ function StreamingIndicator() {
 
   return (
     <span
-      className="inline-flex items-center gap-1.5 text-xs text-[var(--text-subtle)]"
+      className="inline-flex items-center gap-1.5 text-xs text-[var(--text-muted)]"
       aria-live="polite"
     >
-      <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--text-muted)]" />
+      <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--accent)]" />
       {stillWorking ? "Still working…" : "Thinking…"}
     </span>
   );
@@ -78,12 +79,13 @@ export function QuickAskWindow() {
     <main className="flex h-full w-full items-start p-2">
       <div className="clea-glass flex max-h-full w-full flex-col rounded-2xl p-3 shadow-2xl">
         <form
-          className="flex items-center gap-2"
+          className="flex items-center gap-2.5"
           onSubmit={(e) => {
             e.preventDefault();
             submit();
           }}
         >
+          <CleaAvatarImg className="h-7 w-7 shrink-0 rounded-full overflow-hidden ring-[1.5px] ring-[var(--accent)]/75" />
           <input
             ref={inputRef}
             type="text"
@@ -97,13 +99,14 @@ export function QuickAskWindow() {
             }
             aria-label="Quick ask Clea"
             disabled={connectionState !== "connected"}
-            className="h-9 flex-1 bg-transparent px-2 text-sm text-[var(--text)] placeholder:text-[var(--text-subtle)] focus:outline-none"
+            className="h-9 flex-1 bg-transparent px-1 text-sm text-[var(--text)] placeholder:text-[var(--text-subtle)] focus:outline-none"
           />
           <Button
             type="submit"
             size="icon"
             disabled={!prompt.trim() || sending || connectionState !== "connected"}
             aria-label="Send quick ask"
+            className="h-8 w-8 rounded-full"
           >
             <ArrowUp className="h-4 w-4" aria-hidden="true" />
           </Button>
@@ -113,6 +116,7 @@ export function QuickAskWindow() {
             variant="ghost"
             onClick={() => window.cleaDesktop?.closeQuickAsk?.()}
             aria-label="Close quick ask"
+            className="h-8 w-8 rounded-full"
           >
             <X className="h-4 w-4" aria-hidden="true" />
           </Button>

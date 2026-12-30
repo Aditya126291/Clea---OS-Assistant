@@ -13,27 +13,27 @@ const ORB_STYLE: Record<VoiceState, { ring: string; label: string; anim: string 
     anim: "clea-orb-idle",
   },
   listening: {
-    ring: "ring-2 ring-cyan-400 shadow-[0_0_16px_rgba(34,211,238,0.42)]",
+    ring: "ring-2 ring-cyan-400 shadow-[0_0_20px_rgba(45,212,191,0.42)]",
     label: "Listening",
     anim: "clea-orb-listening",
   },
   thinking: {
-    ring: "ring-2 ring-violet-400 shadow-[0_0_16px_rgba(167,139,250,0.45)]",
+    ring: "ring-2 ring-violet-400 shadow-[0_0_20px_rgba(139,124,246,0.45)]",
     label: "Thinking",
     anim: "clea-orb-thinking",
   },
   speaking: {
-    ring: "ring-2 ring-amber-400 shadow-[0_0_18px_rgba(251,146,60,0.5)]",
+    ring: "ring-2 ring-amber-400 shadow-[0_0_22px_rgba(255,46,154,0.42)]",
     label: "Speaking",
     anim: "clea-orb-speaking",
   },
   reconnecting: {
-    ring: "ring-2 ring-amber-400/80 shadow-[0_0_14px_rgba(251,191,36,0.35)]",
+    ring: "ring-2 ring-amber-400/80 shadow-[0_0_16px_rgba(245,180,84,0.35)]",
     label: "Reconnecting",
     anim: "clea-orb-thinking",
   },
   error: {
-    ring: "ring-2 ring-rose-500 shadow-[0_0_16px_rgba(244,63,94,0.45)]",
+    ring: "ring-2 ring-rose-500 shadow-[0_0_18px_rgba(248,113,113,0.45)]",
     label: "Error",
     anim: "clea-orb-error",
   },
@@ -80,7 +80,7 @@ export function CallOverlay() {
       className="clea-glass fixed bottom-24 right-5 z-40 w-60 rounded-2xl p-4 shadow-2xl"
     >
       <div className="flex flex-col items-center text-center">
-        <div className="relative my-2.5 flex h-20 w-20 items-center justify-center">
+        <div className="relative my-2 flex h-20 w-20 items-center justify-center">
           <div
             data-voice-state={voiceState}
             data-testid="voice-avatar-ring"
@@ -97,22 +97,20 @@ export function CallOverlay() {
           </div>
         </div>
 
-        <div className="text-xs font-medium text-[var(--text)]" aria-live="polite">
+        <div className="text-xs font-semibold text-[var(--text)]" aria-live="polite">
           {current.label}
         </div>
         {voiceState === "reconnecting" ? (
-          <div className="mt-0.5 text-[11px] text-amber-500 dark:text-amber-400">
-            Reconnecting session...
-          </div>
+          <div className="mt-0.5 text-[11px] text-[var(--warning)]">Reconnecting session...</div>
         ) : voiceError ? (
-          <div className="mt-1 text-[11px] font-medium text-rose-500 text-center px-1">
+          <div className="mt-1 px-1 text-center text-[11px] font-medium text-[var(--danger)]">
             {voiceError}
           </div>
         ) : (
-          <div className="mt-0.5 text-[11px] text-[var(--text-subtle)]">Voice session</div>
+          <div className="mt-0.5 text-[11px] text-[var(--text-subtle)]">Live voice</div>
         )}
 
-        <Button size="sm" variant="destructive" onClick={handleEndCall} className="mt-3 w-full">
+        <Button size="sm" variant="destructive" onClick={handleEndCall} className="mt-3.5 w-full">
           <PhoneOff className="h-3.5 w-3.5" aria-hidden="true" />
           End Call
         </Button>

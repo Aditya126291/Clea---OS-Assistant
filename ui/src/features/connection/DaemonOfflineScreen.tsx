@@ -2,6 +2,7 @@ import { AlertCircle, Play, RefreshCw, Terminal } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { CleaAvatarImg } from "@/components/ui/clea-avatar-img";
 import type { ConnectionState } from "@/protocol/types";
 
 interface DaemonOfflineScreenProps {
@@ -56,22 +57,30 @@ export function DaemonOfflineScreen({
 
   return (
     <main className="flex h-full items-center justify-center bg-[var(--bg)] p-6">
-      <Card className="w-full max-w-md border-[var(--border-strong)]">
-        <CardHeader>
-          <div className="flex items-center gap-2.5 text-[var(--text)]">
-            <AlertCircle className="h-5 w-5 text-[var(--warning)]" aria-hidden="true" />
-            <CardTitle className="text-base">
-              {isAuthError ? "Daemon authentication failed" : "Clea daemon is not running"}
-            </CardTitle>
+      <Card className="w-full max-w-md border-[var(--border-strong)] shadow-xl">
+        <CardHeader className="space-y-3">
+          <div className="flex items-center gap-3">
+            <CleaAvatarImg className="h-10 w-10 rounded-full overflow-hidden ring-2 ring-zinc-500/50 opacity-85" />
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 text-[var(--text)]">
+                <AlertCircle
+                  className="h-4 w-4 shrink-0 text-[var(--warning)]"
+                  aria-hidden="true"
+                />
+                <CardTitle className="text-base">
+                  {isAuthError ? "Daemon authentication failed" : "Clea daemon is not running"}
+                </CardTitle>
+              </div>
+            </div>
           </div>
-          <p className="text-sm text-[var(--text-muted)]">
+          <p className="text-xs leading-relaxed text-[var(--text-muted)]">
             {isAuthError
               ? "The session token was rejected. If the daemon restarted, retry to pick up the new token."
-              : "Clea connects only to a local daemon on 127.0.0.1. Start the daemon to continue."}
+              : "Clea runs privately on your PC at 127.0.0.1. Start the local daemon to continue."}
           </p>
         </CardHeader>
         <CardContent className="space-y-4">
-          <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] p-3 font-mono text-xs text-[var(--text)]">
+          <div className="rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)] p-3 font-mono text-xs text-[var(--text)]">
             <div className="mb-1.5 flex items-center gap-1.5 text-[var(--text-subtle)]">
               <Terminal className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Start in a terminal</span>
@@ -90,7 +99,7 @@ export function DaemonOfflineScreen({
               {connectionState === "connecting"
                 ? "Connecting…"
                 : reconnectAttempt > 0
-                  ? `Auto-reconnecting (attempt ${reconnectAttempt})…`
+                  ? `Reconnecting (attempt ${reconnectAttempt})…`
                   : "Waiting for local daemon…"}
             </span>
             <div className="flex items-center gap-2">

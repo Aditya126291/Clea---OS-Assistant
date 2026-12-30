@@ -218,8 +218,8 @@ describe("HarnessAppShell full-window 3-panel shell", () => {
     expect(connectSpy).toHaveBeenCalledTimes(1);
     expect(disconnectSpy).toHaveBeenCalledTimes(0);
 
-    // Click Back to Chat in Panel 1 -> restores Standard Clea Shell without reconnecting
-    fireEvent.click(within(harnessSidebar).getByText("Back to Chat"));
+    // Click Chat in the shared mode switcher in Panel 1 -> restores Standard Clea Shell without reconnecting
+    fireEvent.click(within(harnessSidebar).getByRole("button", { name: /^Chat$/i }));
     expect(useCleaStore.getState().activeView).toBe("chat");
     expect(screen.queryByTestId("harness-app-shell")).toBeNull();
     const restoredSidebar = screen.getByLabelText("Sidebar");
@@ -549,7 +549,7 @@ describe("HarnessAppShell full-window 3-panel shell", () => {
     expect(screen.getByLabelText("Message Local Done")).toBeDisabled();
 
     // Open NewAgentModal and launch a Codex agent
-    fireEvent.click(screen.getAllByRole("button", { name: /New Agent/i })[0]!);
+    fireEvent.click(screen.getAllByRole("button", { name: /New task/i })[0]!);
     const modal = screen.getByTestId("new-agent-modal");
     fireEvent.click(within(modal).getByRole("radio", { name: /Codex/i }));
     fireEvent.change(within(modal).getByLabelText(/Agent Name/i), {
@@ -659,7 +659,7 @@ describe("HarnessAppShell full-window 3-panel shell", () => {
       </ThemeProvider>,
     );
 
-    fireEvent.click(screen.getAllByRole("button", { name: /New Agent/i })[0]!);
+    fireEvent.click(screen.getAllByRole("button", { name: /New task/i })[0]!);
     const modal = screen.getByTestId("new-agent-modal");
     expect(within(modal).getByRole("radio", { name: /^Antigravity\b/i })).toBeInTheDocument();
     const sshRadio = within(modal).getByRole("radio", { name: /Antigravity \(SSH\)/i });
@@ -1092,7 +1092,7 @@ describe("HarnessAppShell full-window 3-panel shell", () => {
       </ThemeProvider>,
     );
 
-    fireEvent.click(screen.getAllByRole("button", { name: /New Agent/i })[0]);
+    fireEvent.click(screen.getAllByRole("button", { name: /New task/i })[0]);
     const radioGroup = screen.getByRole("radiogroup", { name: "Select CLI adapter" });
     const agyRadio = within(radioGroup).getByRole("radio", { name: /^Antigravity(?!\s*\(SSH\))/i });
     const localRadio = within(radioGroup).getByRole("radio", { name: /^Clea Local/i });
@@ -1131,7 +1131,7 @@ describe("HarnessAppShell full-window 3-panel shell", () => {
       </ThemeProvider>,
     );
 
-    fireEvent.click(screen.getAllByRole("button", { name: /New Agent/i })[0]);
+    fireEvent.click(screen.getAllByRole("button", { name: /New task/i })[0]);
     const radioGroup2 = screen.getByRole("radiogroup", { name: "Select CLI adapter" });
     expect(within(radioGroup2).getByRole("radio", { name: /^Clea Local/i })).toHaveAttribute(
       "aria-checked",

@@ -108,7 +108,9 @@ describe("UI screens & navigation", () => {
     expect(within(footer).getByRole("button", { name: /^Voice$/i })).toBeInTheDocument();
     expect(within(footer).getByRole("button", { name: /Theme:/i })).toBeInTheDocument();
     expect(within(footer).queryByRole("button", { name: /^Log$/i })).toBeNull();
-    expect(within(footer).queryByRole("button", { name: /Open Voice Companion Transcript/i })).toBeNull();
+    expect(
+      within(footer).queryByRole("button", { name: /Open Voice Companion Transcript/i }),
+    ).toBeNull();
   });
 
   it("renders running and finished tasks in ActivityView", () => {
@@ -218,7 +220,7 @@ describe("UI screens & navigation", () => {
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
-  it("renders circular inline SVG avatar in Sidebar with emerald status ring when connected and muted gray when disconnected", () => {
+  it("renders circular inline SVG avatar in Sidebar with accent status ring when connected and muted gray when disconnected", () => {
     useCleaStore.setState({ connectionState: "connected" });
     const { rerender } = render(
       <ThemeProvider>
@@ -227,7 +229,8 @@ describe("UI screens & navigation", () => {
     );
 
     const avatar = screen.getByTestId("sidebar-avatar");
-    expect(avatar).toHaveClass("w-5", "h-5", "rounded-full", "overflow-hidden", "ring-emerald-500");
+    expect(avatar).toHaveClass("w-7", "h-7", "rounded-full", "overflow-hidden");
+    expect(avatar.className).toContain("ring-[var(--accent)]");
     expect(avatar.querySelector("svg")).not.toBeNull();
 
     act(() => {
@@ -239,8 +242,43 @@ describe("UI screens & navigation", () => {
       </ThemeProvider>,
     );
 
-    expect(avatar).not.toHaveClass("ring-emerald-500");
+    expect(avatar.className).not.toContain("ring-[var(--accent)]");
     expect(avatar.className).toContain("ring-zinc-500/60");
+  });
+
+  it("filters Sidebar conversations live via the search box", () => {
+    useCleaStore.setState({
+      conversations: [
+        {
+          date: "2026-11-12",
+          session_id: "hist-1",
+          title: "Morning playlist",
+          turns: 2,
+          last_time: "09:15:00",
+        },
+        {
+          date: "2026-11-11",
+          session_id: "hist-2",
+          title: "Fix printer driver",
+          turns: 4,
+          last_time: "14:20:00",
+        },
+      ],
+    });
+
+    render(
+      <ThemeProvider>
+        <Sidebar />
+      </ThemeProvider>,
+    );
+
+    const searchInput = screen.getByLabelText("Search conversations");
+    fireEvent.change(searchInput, { target: { value: "printer" } });
+    expect(screen.getByText("Fix printer driver")).toBeInTheDocument();
+    expect(screen.queryByText("Morning playlist")).toBeNull();
+
+    fireEvent.click(screen.getByLabelText("Clear search"));
+    expect(screen.getByText("Morning playlist")).toBeInTheDocument();
   });
 
   it("clears horizontal space on the ChatView composer when the voice call overlay is open", () => {

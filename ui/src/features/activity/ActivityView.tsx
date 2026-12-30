@@ -132,11 +132,11 @@ export function ActivityView() {
   const isEmpty = runningAndUpcoming.length === 0 && recent.length === 0;
 
   return (
-    <section aria-label="Activity" className="flex h-full flex-col">
-      <header className="flex items-center justify-between border-b border-[var(--border)] px-6 py-3">
+    <section aria-label="Activity" className="flex h-full flex-col bg-[var(--bg)]">
+      <header className="flex h-14 shrink-0 items-center justify-between border-b border-[var(--border)] px-6">
         <div>
-          <h1 className="text-sm font-medium text-[var(--text)]">Activity</h1>
-          <p className="text-xs text-[var(--text-subtle)]">
+          <h1 className="text-[15px] font-semibold tracking-tight text-[var(--text)]">Activity</h1>
+          <p className="text-[11px] text-[var(--text-subtle)]">
             Background tasks, scheduled jobs, and agent runs.
           </p>
         </div>
@@ -174,7 +174,7 @@ export function ActivityView() {
             <>
               {runningAndUpcoming.length > 0 && (
                 <div className="space-y-3">
-                  <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-subtle)]">
+                  <h2 className="text-xs font-medium text-[var(--text-subtle)]">
                     Running and upcoming ({runningAndUpcoming.length})
                   </h2>
                   <div className="space-y-2">
@@ -187,7 +187,7 @@ export function ActivityView() {
 
               {recent.length > 0 && (
                 <div className="space-y-3">
-                  <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-subtle)]">
+                  <h2 className="text-xs font-medium text-[var(--text-subtle)]">
                     Recent ({recent.length})
                   </h2>
                   <div className="space-y-2">
