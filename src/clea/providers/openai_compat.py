@@ -717,6 +717,21 @@ class OpenAICompatProvider(LLMProvider):
             headers["Authorization"] = f"Bearer {self.api_key}"
         return headers
 
+    @staticmethod
+    def _normalize_reasoning_effort(raw: str | None, *, is_local: bool) -> str | None:
+        if not isinstance(raw, str):
+            return None
+        cleaned = raw.strip().lower()
+        if not cleaned:
+            return None
+        if cleaned in {"minimal", "min"}:
+            return "none" if is_local else "low"
+        if cleaned == "med":
+            return "medium"
+        if cleaned in {"xhigh", "max"}:
+            return "high"
+        return cleaned
+
     def _build_payload(
         self,
         *,
@@ -724,16 +739,26 @@ class OpenAICompatProvider(LLMProvider):
         tools: list[ToolDefinition],
         system_prompt: str,
         response_format: dict[str, Any] | None = None,
+        reasoning_effort: str | None = None,
+        max_output_tokens: int | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": self.model,
             "messages": _to_openai_messages(messages, system_prompt),
             "stream": False,
         }
-        if self.reasoning_effort is not None:
+        is_local = is_localhost_url(self.base_url)
+        effective_effort = (
+            self._normalize_reasoning_effort(reasoning_effort, is_local=is_local)
+            if isinstance(reasoning_effort, str) and reasoning_effort.strip()
+            else self.reasoning_effort
+        )
+        if effective_effort is not None:
             # Top-level reasoning_effort (supported by Ollama /v1/chat/completions & OpenAI).
             # Never send Ollama-native "think": false which /v1/chat/completions ignores.
-            payload["reasoning_effort"] = self.reasoning_effort
+            payload["reasoning_effort"] = effective_effort
+        if max_output_tokens is not None and int(max_output_tokens) > 0:
+            payload["max_tokens"] = int(max_output_tokens)
         if self.temperature is not None:
             payload["temperature"] = self.temperature
         if tools:
@@ -750,6 +775,9 @@ class OpenAICompatProvider(LLMProvider):
         tools: list[ToolDefinition],
         system_prompt: str,
         response_format: dict[str, Any] | None = None,
+        thinking_level: str | None = None,
+        reasoning_effort: str | None = None,
+        max_output_tokens: int | None = None,
     ) -> AsyncIterator[StreamChunk]:
         """Execute one OpenAI-compatible Chat Completions turn and yield Clea StreamChunks."""
         cache = self._effective_health_cache()
@@ -760,11 +788,21 @@ class OpenAICompatProvider(LLMProvider):
                 f"Ollama health cache in COOLDOWN_OFFLINE ({rem:.0f}s remaining)."
             )
 
+        # Explicit reasoning_effort always wins; Gemini adaptive thinking_level hints
+        # must NEVER override a configured self.reasoning_effort (e.g. "none" on local
+        # Ollama qwen3.5:4b) or implicitly enable thinking on localhost endpoints.
+        resolved_effort: str | None = reasoning_effort
+        if resolved_effort is None and self.reasoning_effort is None:
+            if thinking_level is not None and not is_localhost_url(self.base_url):
+                resolved_effort = thinking_level
+
         payload = self._build_payload(
             messages=messages,
             tools=tools,
             system_prompt=system_prompt,
             response_format=response_format,
+            reasoning_effort=resolved_effort,
+            max_output_tokens=max_output_tokens,
         )
         headers = self._build_headers()
 
@@ -906,4 +944,11 @@ class OpenAICompatProvider(LLMProvider):
             yield StreamChunk(type="tool_call", tool_call=tool_call)
 
         usage = _parse_usage(data.get("usage"))
-        yield StreamChunk(type="done", usage=usage)
+        normalized_finish: str | None = None
+        if finish_reason == "length":
+            normalized_finish = "MAX_TOKENS"
+        elif finish_reason in {"stop", "tool_calls"}:
+            normalized_finish = "STOP"
+        elif finish_reason:
+            normalized_finish = finish_reason.upper()
+        yield StreamChunk(type="done", usage=usage, finish_reason=normalized_finish)

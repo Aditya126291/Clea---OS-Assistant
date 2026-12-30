@@ -65,7 +65,7 @@ export function CommandPalette() {
           <Command.Input
             autoFocus
             placeholder="Type a command or jump to…"
-            className="h-11 w-full border-b border-[var(--border)] bg-transparent px-4 text-sm text-[var(--text)] placeholder:text-[var(--text-subtle)] focus:outline-none"
+            className="h-12 w-full border-b border-[var(--border)] bg-transparent px-4 text-sm text-[var(--text)] placeholder:text-[var(--text-subtle)] focus:outline-none"
           />
           <Command.List className="max-h-72 overflow-y-auto p-2 text-sm">
             <Command.Empty className="py-6 text-center text-xs text-[var(--text-subtle)]">
@@ -89,7 +89,7 @@ export function CommandPalette() {
                       }
                     })
                   }
-                  className="flex cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-2 text-sm text-[var(--text)] aria-selected:bg-[var(--bg-subtle)]"
+                  className="flex cursor-pointer items-center gap-2.5 rounded-xl px-3 py-2 text-sm text-[var(--text)] aria-selected:bg-[var(--accent-soft)]"
                 >
                   <Edit2 className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
                   Rename Conversation
@@ -100,7 +100,7 @@ export function CommandPalette() {
                       void pinConversation(sessionId, !currentConv?.pinned);
                     })
                   }
-                  className="flex cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-2 text-sm text-[var(--text)] aria-selected:bg-[var(--bg-subtle)]"
+                  className="flex cursor-pointer items-center gap-2.5 rounded-xl px-3 py-2 text-sm text-[var(--text)] aria-selected:bg-[var(--accent-soft)]"
                 >
                   {currentConv?.pinned ? (
                     <>
@@ -120,7 +120,7 @@ export function CommandPalette() {
                       void exportConversation(sessionId);
                     })
                   }
-                  className="flex cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-2 text-sm text-[var(--text)] aria-selected:bg-[var(--bg-subtle)]"
+                  className="flex cursor-pointer items-center gap-2.5 rounded-xl px-3 py-2 text-sm text-[var(--text)] aria-selected:bg-[var(--accent-soft)]"
                 >
                   <Download className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
                   Export Conversation (Markdown)
@@ -137,7 +137,7 @@ export function CommandPalette() {
                       }
                     })
                   }
-                  className="flex cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-2 text-sm text-[var(--danger)] aria-selected:bg-[var(--bg-subtle)]"
+                  className="flex cursor-pointer items-center gap-2.5 rounded-xl px-3 py-2 text-sm text-[var(--danger)] aria-selected:bg-[var(--danger-soft)]"
                 >
                   <Trash2 className="h-4 w-4 text-[var(--danger)]" aria-hidden="true" />
                   Delete Conversation
@@ -151,35 +151,35 @@ export function CommandPalette() {
             >
               <Command.Item
                 onSelect={() => runAndClose(() => setActiveView("chat"))}
-                className="flex cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-2 text-sm text-[var(--text)] aria-selected:bg-[var(--bg-subtle)]"
+                className="flex cursor-pointer items-center gap-2.5 rounded-xl px-3 py-2 text-sm text-[var(--text)] aria-selected:bg-[var(--accent-soft)]"
               >
                 <MessageSquare className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
                 Go to Chat
               </Command.Item>
               <Command.Item
                 onSelect={() => runAndClose(() => setActiveView("harness"))}
-                className="flex cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-2 text-sm text-[var(--text)] aria-selected:bg-[var(--bg-subtle)]"
+                className="flex cursor-pointer items-center gap-2.5 rounded-xl px-3 py-2 text-sm text-[var(--text)] aria-selected:bg-[var(--accent-soft)]"
               >
                 <Layers className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
                 Open Harness Cockpit
               </Command.Item>
               <Command.Item
                 onSelect={() => runAndClose(() => setActiveView("activity"))}
-                className="flex cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-2 text-sm text-[var(--text)] aria-selected:bg-[var(--bg-subtle)]"
+                className="flex cursor-pointer items-center gap-2.5 rounded-xl px-3 py-2 text-sm text-[var(--text)] aria-selected:bg-[var(--accent-soft)]"
               >
                 <Activity className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
                 Go to Activity
               </Command.Item>
               <Command.Item
                 onSelect={() => runAndClose(() => setActiveView("memory"))}
-                className="flex cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-2 text-sm text-[var(--text)] aria-selected:bg-[var(--bg-subtle)]"
+                className="flex cursor-pointer items-center gap-2.5 rounded-xl px-3 py-2 text-sm text-[var(--text)] aria-selected:bg-[var(--accent-soft)]"
               >
                 <BookOpen className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
                 Go to Memory
               </Command.Item>
               <Command.Item
                 onSelect={() => runAndClose(() => setActiveView("settings"))}
-                className="flex cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-2 text-sm text-[var(--text)] aria-selected:bg-[var(--bg-subtle)]"
+                className="flex cursor-pointer items-center gap-2.5 rounded-xl px-3 py-2 text-sm text-[var(--text)] aria-selected:bg-[var(--accent-soft)]"
               >
                 <Settings className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
                 Go to Settings
@@ -192,7 +192,7 @@ export function CommandPalette() {
             >
               <Command.Item
                 onSelect={() => runAndClose(() => void newSession())}
-                className="flex cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-2 text-sm text-[var(--text)] aria-selected:bg-[var(--bg-subtle)]"
+                className="flex cursor-pointer items-center gap-2.5 rounded-xl px-3 py-2 text-sm text-[var(--text)] aria-selected:bg-[var(--accent-soft)]"
               >
                 <MessageSquarePlus
                   className="h-4 w-4 text-[var(--text-muted)]"
@@ -202,21 +202,21 @@ export function CommandPalette() {
               </Command.Item>
               <Command.Item
                 onSelect={() => runAndClose(() => setCallOverlayOpen(!callOverlayOpen))}
-                className="flex cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-2 text-sm text-[var(--text)] aria-selected:bg-[var(--bg-subtle)]"
+                className="flex cursor-pointer items-center gap-2.5 rounded-xl px-3 py-2 text-sm text-[var(--text)] aria-selected:bg-[var(--accent-soft)]"
               >
                 <AudioLines className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
                 {callOverlayOpen ? "Close Voice Overlay" : "Open Voice Overlay"}
               </Command.Item>
               <Command.Item
                 onSelect={() => runAndClose(cycleTheme)}
-                className="flex cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-2 text-sm text-[var(--text)] aria-selected:bg-[var(--bg-subtle)]"
+                className="flex cursor-pointer items-center gap-2.5 rounded-xl px-3 py-2 text-sm text-[var(--text)] aria-selected:bg-[var(--accent-soft)]"
               >
                 <SunMoon className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
                 Cycle Theme (System / Dark / Light)
               </Command.Item>
               <Command.Item
                 onSelect={() => runAndClose(retryNow)}
-                className="flex cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-2 text-sm text-[var(--text)] aria-selected:bg-[var(--bg-subtle)]"
+                className="flex cursor-pointer items-center gap-2.5 rounded-xl px-3 py-2 text-sm text-[var(--text)] aria-selected:bg-[var(--accent-soft)]"
               >
                 <RefreshCw className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
                 Reconnect to Daemon

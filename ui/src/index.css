@@ -2,44 +2,64 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* Clea Dawn (Light) */
 :root {
-  --bg: #f8f9fa;
-  --bg-subtle: #f1f3f5;
+  --bg: #faf9f6;
+  --bg-subtle: #f3f2ee;
   --surface: #ffffff;
-  --surface-elevated: #ffffff;
-  --border: #e4e7ec;
-  --border-strong: #cbd2d9;
-  --text: #111827;
-  --text-muted: #4b5563;
-  --text-subtle: #6b7280;
-  --accent: #18181b;
-  --accent-fg: #fafafa;
-  --ring: #2563eb;
-  --success: #15803d;
-  --warning: #b45309;
-  --danger: #b91c1c;
-  --glass-bg: rgba(255, 255, 255, 0.78);
-  --glass-border: rgba(17, 24, 39, 0.1);
+  --surface-elevated: #f8f7f4;
+  --border: #e6e3dd;
+  --border-strong: #d5d1c8;
+  --text: #1a1b1f;
+  --text-muted: #5f636e;
+  --text-subtle: #8b8f99;
+  --accent: #6d5de8;
+  --accent-hover: #5e4edb;
+  --accent-fg: #ffffff;
+  --accent-soft: rgba(109, 93, 232, 0.1);
+  --accent-border: rgba(109, 93, 232, 0.3);
+  --ring: #6d5de8;
+  --focus: #6d5de8;
+  --success: #0f9f8f;
+  --success-soft: rgba(15, 159, 143, 0.1);
+  --warning: #c98a1b;
+  --warning-soft: rgba(201, 138, 27, 0.11);
+  --danger: #d9534f;
+  --danger-soft: rgba(217, 83, 79, 0.1);
+  --glass-bg: rgba(250, 249, 246, 0.86);
+  --glass-border: rgba(26, 27, 31, 0.1);
+  --scrollbar-thumb: rgba(26, 27, 31, 0.16);
+  --scrollbar-thumb-hover: rgba(26, 27, 31, 0.28);
 }
 
+/* Clea Dusk (Dark) */
 .dark {
-  --bg: #0b0d10;
-  --bg-subtle: #111419;
-  --surface: #14181f;
-  --surface-elevated: #191e27;
-  --border: #232934;
-  --border-strong: #323a49;
-  --text: #eef1f5;
-  --text-muted: #a1aab8;
-  --text-subtle: #788292;
-  --accent: #e5e7eb;
-  --accent-fg: #0b0d10;
-  --ring: #60a5fa;
-  --success: #4ade80;
-  --warning: #fbbf24;
+  --bg: #0e0f13;
+  --bg-subtle: #121318;
+  --surface: #17191f;
+  --surface-elevated: #1f222b;
+  --border: #252830;
+  --border-strong: #343845;
+  --text: #ecedef;
+  --text-muted: #8e94a0;
+  --text-subtle: #666c78;
+  --accent: #8b7cf6;
+  --accent-hover: #9b8df8;
+  --accent-fg: #ffffff;
+  --accent-soft: rgba(139, 124, 246, 0.14);
+  --accent-border: rgba(139, 124, 246, 0.38);
+  --ring: #8b7cf6;
+  --focus: #8b7cf6;
+  --success: #2dd4bf;
+  --success-soft: rgba(45, 212, 191, 0.12);
+  --warning: #f5b454;
+  --warning-soft: rgba(245, 180, 84, 0.12);
   --danger: #f87171;
-  --glass-bg: rgba(20, 24, 31, 0.72);
-  --glass-border: rgba(255, 255, 255, 0.1);
+  --danger-soft: rgba(248, 113, 113, 0.12);
+  --glass-bg: rgba(23, 25, 31, 0.82);
+  --glass-border: rgba(255, 255, 255, 0.09);
+  --scrollbar-thumb: rgba(236, 237, 239, 0.13);
+  --scrollbar-thumb-hover: rgba(236, 237, 239, 0.24);
 }
 
 @layer base {
@@ -60,6 +80,7 @@
     font-family:
       "Segoe UI Variable",
       "Segoe UI",
+      "Inter",
       system-ui,
       -apple-system,
       sans-serif;
@@ -75,14 +96,53 @@
     outline: 2px solid var(--ring);
     outline-offset: 2px;
   }
+
+  /* Quiet custom scrollbars for calm dark & light surfaces */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar-thumb) transparent;
+  }
+
+  *::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background-color: var(--scrollbar-thumb);
+    border-radius: 9999px;
+  }
+
+  *::-webkit-scrollbar-thumb:hover {
+    background-color: var(--scrollbar-thumb-hover);
+  }
 }
 
 /* Subtle glass surface — used ONLY for the call overlay and quick-ask window */
 .clea-glass {
   background-color: var(--glass-bg);
   border: 1px solid var(--glass-border);
-  backdrop-filter: blur(18px) saturate(140%);
-  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  backdrop-filter: blur(20px) saturate(145%);
+  -webkit-backdrop-filter: blur(20px) saturate(145%);
+}
+
+/* Clea sunset presence ring — echoes clea-avatar.svg (#6A4CFF -> #FF2E9A -> #FFA24A) */
+.clea-sunset-ring {
+  background: linear-gradient(145deg, #6a4cff 0%, #ff2e9a 56%, #ffa24a 100%);
+  box-shadow:
+    0 0 18px rgba(139, 124, 246, 0.28),
+    0 0 28px rgba(255, 46, 154, 0.16);
+}
+
+.clea-sunset-ring-active {
+  background: linear-gradient(145deg, #2dd4bf 0%, #8b7cf6 52%, #ff2e9a 100%);
+  box-shadow:
+    0 0 0 3px rgba(139, 124, 246, 0.24),
+    0 0 24px rgba(45, 212, 191, 0.34);
 }
 
 /* Voice orb motion (disabled cleanly when prefers-reduced-motion is set) */
@@ -90,10 +150,10 @@
   0%,
   100% {
     transform: scale(1);
-    opacity: 0.92;
+    opacity: 0.94;
   }
   50% {
-    transform: scale(1.06);
+    transform: scale(1.04);
     opacity: 1;
   }
 }
@@ -102,11 +162,11 @@
   0%,
   100% {
     transform: scale(1);
-    box-shadow: 0 0 0 0 rgba(34, 211, 238, 0.42);
+    box-shadow: 0 0 0 0 rgba(45, 212, 191, 0.44);
   }
   50% {
-    transform: scale(1.06);
-    box-shadow: 0 0 0 12px rgba(34, 211, 238, 0);
+    transform: scale(1.05);
+    box-shadow: 0 0 0 12px rgba(45, 212, 191, 0);
   }
 }
 
@@ -114,23 +174,32 @@
   0%,
   100% {
     transform: scale(1);
-    box-shadow: 0 0 0 0 rgba(167, 139, 250, 0.45);
+    box-shadow: 0 0 0 0 rgba(139, 124, 246, 0.46);
   }
   50% {
-    transform: scale(1.05);
-    box-shadow: 0 0 0 10px rgba(167, 139, 250, 0.08);
+    transform: scale(1.04);
+    box-shadow: 0 0 0 10px rgba(139, 124, 246, 0.06);
   }
 }
 
 @keyframes clea-orb-speak {
   0%,
   100% {
-    transform: scale(0.98);
-    box-shadow: 0 0 0 2px rgba(251, 146, 60, 0.42);
+    transform: scale(0.99);
+    box-shadow: 0 0 0 2px rgba(255, 46, 154, 0.42);
   }
   50% {
-    transform: scale(1.08);
-    box-shadow: 0 0 0 12px rgba(251, 146, 60, 0.08);
+    transform: scale(1.06);
+    box-shadow: 0 0 0 12px rgba(255, 162, 74, 0.08);
+  }
+}
+
+@keyframes clea-progress-indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(260%);
   }
 }
 
@@ -143,18 +212,23 @@
 }
 
 .clea-orb-thinking {
-  animation: clea-orb-think 2.4s linear infinite;
+  animation: clea-orb-think 2.2s ease-in-out infinite;
 }
 
 .clea-orb-speaking {
-  animation: clea-orb-speak 0.9s ease-in-out infinite;
+  animation: clea-orb-speak 0.95s ease-in-out infinite;
+}
+
+.clea-progress-indeterminate {
+  animation: clea-progress-indeterminate 1.8s ease-in-out infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .clea-orb-idle,
   .clea-orb-listening,
   .clea-orb-thinking,
-  .clea-orb-speaking {
+  .clea-orb-speaking,
+  .clea-progress-indeterminate {
     animation: none !important;
   }
 }

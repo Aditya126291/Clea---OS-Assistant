@@ -185,7 +185,7 @@ function ProjectsSubView({
             : "No projects match your search."}
         </div>
       ) : (
-        <div className="divide-y divide-[var(--border)] rounded-lg border border-[var(--border)] bg-[var(--surface)]">
+        <div className="divide-y divide-[var(--border)] rounded-2xl border border-[var(--border)] bg-[var(--surface)]">
           {filtered.map((project) => {
             const isActive = activeProjectPath === project.path;
             return (
@@ -310,7 +310,7 @@ function AgentsSubView({ onOpenNewAgent, onFocusAgent, onInspectAgent }: Harness
           {adapters.map((item) => (
             <div
               key={item.adapter}
-              className="flex flex-col justify-between gap-2.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3"
+              className="flex flex-col justify-between gap-2.5 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4"
             >
               <div className="space-y-1">
                 <div className="flex items-center justify-between gap-2">
@@ -485,7 +485,7 @@ function WorkflowsSubView({
         {templates.map((tpl) => (
           <div
             key={tpl.id}
-            className="flex flex-col justify-between gap-3 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-4"
+            className="flex flex-col justify-between gap-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4"
           >
             <div className="space-y-1">
               <h3 className="text-xs font-semibold text-[var(--text)]">{tpl.name}</h3>
@@ -629,7 +629,7 @@ function HarnessSettingsSubView() {
         </Button>
       </div>
 
-      <div className="divide-y divide-[var(--border)] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-xs">
+      <div className="divide-y divide-[var(--border)] rounded-2xl border border-[var(--border)] bg-[var(--surface)] text-xs">
         <div className="flex items-center justify-between gap-4 px-4 py-3">
           <div>
             <div className="font-medium text-[var(--text)]">Default Agent Runtime</div>

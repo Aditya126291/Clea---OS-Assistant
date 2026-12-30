@@ -20,6 +20,107 @@ from clea.providers.base import LLMProvider, Message, StreamChunk, TokenUsage, T
 from clea.tools.registry import ToolDefinition
 
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+DEFAULT_GEMINI_MAX_OUTPUT_TOKENS = 8192
+MIN_GEMINI_MAX_OUTPUT_TOKENS = 4096
+
+_THINKING_LEVEL_MAP: dict[str, str] = {
+    "none": "minimal",
+    "minimal": "minimal",
+    "min": "minimal",
+    "low": "low",
+    "medium": "medium",
+    "med": "medium",
+    "high": "high",
+    "xhigh": "high",
+    "max": "high",
+}
+
+_INTERACTION_STATUS_TO_FINISH_REASON: dict[str, str] = {
+    "completed": "STOP",
+    "requires_action": "STOP",
+    "incomplete": "MAX_TOKENS",
+    "budget_exceeded": "MAX_TOKENS",
+    "requires_continuation": "MAX_TOKENS",
+    "cancelled": "CANCELLED",
+    "canceled": "CANCELLED",
+    "failed": "ERROR",
+}
+
+
+def _normalize_gemini_thinking_level(raw: str | None) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        return None
+    return _THINKING_LEVEL_MAP.get(cleaned)
+
+
+def _normalize_finish_reason(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    if hasattr(raw, "value") and isinstance(raw.value, str):
+        val = raw.value
+    elif hasattr(raw, "name") and isinstance(raw.name, str):
+        val = raw.name
+    else:
+        val = str(raw)
+    cleaned = val.strip()
+    if not cleaned:
+        return None
+    if cleaned.startswith("FinishReason."):
+        cleaned = cleaned.split(".", 1)[1]
+    upper = cleaned.upper()
+    if upper in {"LENGTH", "MAX_OUTPUT_TOKENS", "TOKEN_LIMIT"}:
+        return "MAX_TOKENS"
+    if upper in {"FINISH_REASON_UNSPECIFIED", "UNSPECIFIED"}:
+        return None
+    return upper
+
+
+def _extract_finish_reason_from_event(event: Any) -> tuple[str | None, bool]:
+    """Return ``(finish_reason, is_authoritative_candidate_reason)`` from an SSE event."""
+    # Direct finish_reason on event / delta / step
+    for obj in (
+        event,
+        getattr(event, "delta", None),
+        getattr(event, "step", None),
+    ):
+        if obj is None:
+            continue
+        direct = _normalize_finish_reason(getattr(obj, "finish_reason", None))
+        if direct is not None:
+            return (direct, True)
+
+    interaction = getattr(event, "interaction", None)
+    if interaction is not None:
+        direct_int = _normalize_finish_reason(getattr(interaction, "finish_reason", None))
+        if direct_int is not None:
+            return (direct_int, True)
+        candidates = getattr(interaction, "candidates", None)
+        if isinstance(candidates, (list, tuple)) and candidates:
+            cand_fr = _normalize_finish_reason(getattr(candidates[0], "finish_reason", None))
+            if cand_fr is not None:
+                return (cand_fr, True)
+        status_raw = getattr(interaction, "status", None)
+        if status_raw is not None:
+            status_norm = str(getattr(status_raw, "value", status_raw)).strip().lower()
+            mapped = _INTERACTION_STATUS_TO_FINISH_REASON.get(status_norm)
+            if mapped is not None:
+                return (mapped, False)
+
+    event_type = getattr(event, "event_type", None)
+    if event_type == "interaction.status_update":
+        status_raw = getattr(event, "status", None)
+        if status_raw is not None:
+            status_norm = str(getattr(status_raw, "value", status_raw)).strip().lower()
+            mapped = _INTERACTION_STATUS_TO_FINISH_REASON.get(status_norm)
+            if mapped is not None:
+                return (mapped, False)
+    elif event_type == "error":
+        return ("ERROR", True)
+
+    return (None, False)
 
 
 def _to_gemini_tools(tools: list[ToolDefinition]) -> list[dict[str, Any]]:
@@ -299,6 +400,43 @@ class GeminiProvider(LLMProvider):
         self._tools_cache_key: tuple[tuple[str, str, int], ...] | None = None
         self._tools_cache_refs: tuple[ToolDefinition, ...] | None = None
         self._tools_cache_value: list[dict[str, Any]] | None = None
+        raw_max_out = os.environ.get("CLEA_MAX_OUTPUT_TOKENS", "").strip()
+        try:
+            parsed_max_out = int(raw_max_out) if raw_max_out else DEFAULT_GEMINI_MAX_OUTPUT_TOKENS
+        except ValueError:
+            parsed_max_out = DEFAULT_GEMINI_MAX_OUTPUT_TOKENS
+        self.default_max_output_tokens = max(MIN_GEMINI_MAX_OUTPUT_TOKENS, parsed_max_out)
+
+    async def prewarm(
+        self,
+        *,
+        tools: list[ToolDefinition] | None = None,
+        timeout_s: float = 5.0,
+    ) -> bool:
+        """Warm Gemini tool schema cache and the Interactions async HTTP connection pool."""
+        if tools:
+            self._get_gemini_tools_cached(tools)
+        try:
+            interactions_res = self._client.aio.interactions
+            sdk_cfg = getattr(interactions_res, "sdk_configuration", None)
+            async_client = getattr(sdk_cfg, "async_client", None)
+            server_url = getattr(sdk_cfg, "server_url", None)
+            if async_client is not None and server_url and hasattr(async_client, "head"):
+                await asyncio.wait_for(
+                    async_client.head(str(server_url)),
+                    timeout=max(0.2, float(timeout_s)),
+                )
+                return True
+            if async_client is not None and server_url and hasattr(async_client, "get"):
+                await asyncio.wait_for(
+                    async_client.get(str(server_url)),
+                    timeout=max(0.2, float(timeout_s)),
+                )
+                return True
+            return interactions_res is not None
+        except Exception as exc:
+            logger.debug("GeminiProvider prewarm skipped or failed cleanly: %s", exc)
+            return False
 
     def _get_gemini_tools_cached(self, tools: list[ToolDefinition]) -> list[dict[str, Any]]:
         key = tuple((t.name, t.description, id(t.input_schema)) for t in tools)
@@ -317,14 +455,30 @@ class GeminiProvider(LLMProvider):
         tools: list[ToolDefinition],
         system_prompt: str,
         response_format: dict[str, Any] | None = None,
+        thinking_level: str | None = None,
+        reasoning_effort: str | None = None,
+        max_output_tokens: int | None = None,
     ) -> AsyncIterator[StreamChunk]:
         """Stream one model response turn, yielding text deltas and tool calls."""
+        resolved_max_output = (
+            max(MIN_GEMINI_MAX_OUTPUT_TOKENS, int(max_output_tokens))
+            if max_output_tokens is not None
+            else self.default_max_output_tokens
+        )
+        generation_config: dict[str, Any] = {
+            "max_output_tokens": resolved_max_output,
+        }
+        resolved_thinking = _normalize_gemini_thinking_level(thinking_level or reasoning_effort)
+        if resolved_thinking is not None:
+            generation_config["thinking_level"] = resolved_thinking
+
         kwargs: dict[str, Any] = {
             "model": self.model,
             "input": _to_gemini_steps(messages),
             "system_instruction": system_prompt,
             "stream": True,
             "store": False,
+            "generation_config": generation_config,
         }
         if tools:
             kwargs["tools"] = self._get_gemini_tools_cached(tools)
@@ -442,14 +596,25 @@ class GeminiProvider(LLMProvider):
         final_tool_calls: list[ToolCall] = []
         final_usage: TokenUsage | None = None
         captured_thought_signature: str | None = None
+        captured_finish_reason: str | None = None
+        has_authoritative_finish_reason = False
 
         def _handle_event(event: Any) -> list[StreamChunk]:
             nonlocal final_usage, captured_thought_signature
+            nonlocal captured_finish_reason, has_authoritative_finish_reason
             chunks_to_yield: list[StreamChunk] = []
             event_type = getattr(event, "event_type", None)
 
+            ev_finish_reason, is_auth = _extract_finish_reason_from_event(event)
+            if ev_finish_reason is not None and (is_auth or not has_authoritative_finish_reason):
+                captured_finish_reason = ev_finish_reason
+                if is_auth:
+                    has_authoritative_finish_reason = True
+
             if event_type == "interaction.created":
                 pending_calls.clear()
+                if not has_authoritative_finish_reason:
+                    captured_finish_reason = None
 
             elif event_type == "step.start":
                 step = getattr(event, "step", None)
@@ -569,4 +734,5 @@ class GeminiProvider(LLMProvider):
             type="done",
             usage=final_usage,
             thought_signature=captured_thought_signature,
+            finish_reason=captured_finish_reason,
         )

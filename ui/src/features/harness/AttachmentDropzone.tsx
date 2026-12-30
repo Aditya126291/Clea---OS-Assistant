@@ -1,12 +1,4 @@
-import {
-  FileCode,
-  FileText,
-  Image as ImageIcon,
-  Paperclip,
-  Terminal,
-  Upload,
-  X,
-} from "lucide-react";
+import { FileCode, FileText, Image as ImageIcon, Terminal, Upload, X } from "lucide-react";
 import {
   memo,
   useCallback,
@@ -216,7 +208,6 @@ export const AttachmentDropzone = memo(function AttachmentDropzone({
   attachments,
   onAddAttachments,
   onRemoveAttachment,
-  compact,
   panelDragActive = false,
   onSpawnWithAttachments,
 }: AttachmentDropzoneProps) {
@@ -468,7 +459,7 @@ export const AttachmentDropzone = memo(function AttachmentDropzone({
     }
   };
 
-  const showExpandedZone = isDragging || !compact;
+  const hasVisibleContent = isDragging || attachments.length > 0 || Boolean(errorMessage);
 
   return (
     <div
@@ -477,7 +468,10 @@ export const AttachmentDropzone = memo(function AttachmentDropzone({
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
-      className="shrink-0 border-t border-[var(--border)] bg-[var(--bg)] px-3 py-2"
+      className={cn(
+        "shrink-0 bg-[var(--bg)] transition-all",
+        hasVisibleContent ? "border-t border-[var(--border)] px-3.5 py-2.5" : "px-3.5 py-0",
+      )}
     >
       <input
         ref={fileInputRef}
@@ -493,14 +487,14 @@ export const AttachmentDropzone = memo(function AttachmentDropzone({
       {errorMessage && (
         <div
           role="alert"
-          className="mb-1.5 flex items-center justify-between gap-2 rounded-md border border-red-500/35 bg-red-500/10 px-2 py-1 text-[11px] text-[var(--danger)]"
+          className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-red-500/35 bg-[var(--danger-soft)] px-2.5 py-1.5 text-[11px] text-[var(--danger)]"
         >
           <span className="truncate">{errorMessage}</span>
           <button
             type="button"
             onClick={() => setErrorMessage(null)}
             aria-label="Dismiss attachment error"
-            className="rounded p-0.5 hover:bg-red-500/15 cursor-pointer"
+            className="rounded-lg p-0.5 hover:bg-red-500/15 cursor-pointer"
           >
             <X className="h-3 w-3" aria-hidden="true" />
           </button>
@@ -509,7 +503,7 @@ export const AttachmentDropzone = memo(function AttachmentDropzone({
 
       {attachments.length > 0 && (
         <div
-          className="mb-1.5 flex flex-wrap items-center gap-1.5"
+          className={cn("flex flex-wrap items-center gap-1.5", isDragging && "mb-2")}
           data-testid="commander-attachment-list"
         >
           {attachments.map((item) => {
@@ -519,10 +513,10 @@ export const AttachmentDropzone = memo(function AttachmentDropzone({
                 key={item.id}
                 data-testid="commander-attachment-chip"
                 title={item.attachment.path || item.attachment.name}
-                className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-0.5 text-[11px] text-[var(--text)]"
+                className="inline-flex max-w-full items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-[11px] text-[var(--text)]"
               >
                 {attachmentIcon(item.attachment)}
-                <span className="truncate max-w-[130px] font-medium">{item.attachment.name}</span>
+                <span className="max-w-[130px] truncate font-medium">{item.attachment.name}</span>
                 {sizeText && (
                   <span className="text-[10px] text-[var(--text-subtle)]">{sizeText}</span>
                 )}
@@ -530,7 +524,7 @@ export const AttachmentDropzone = memo(function AttachmentDropzone({
                   type="button"
                   onClick={() => onRemoveAttachment(item.id)}
                   aria-label={`Remove ${item.attachment.name}`}
-                  className="ml-0.5 rounded p-0.5 text-[var(--text-subtle)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text)] cursor-pointer"
+                  className="ml-0.5 rounded-md p-0.5 text-[var(--text-subtle)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text)] cursor-pointer"
                 >
                   <X className="h-3 w-3" aria-hidden="true" />
                 </button>
@@ -543,48 +537,26 @@ export const AttachmentDropzone = memo(function AttachmentDropzone({
               type="button"
               onClick={onSpawnWithAttachments}
               data-testid="commander-spawn-with-attachments"
-              title="Spawn agent directly with attached files"
-              className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--surface-elevated)] px-2 py-0.5 text-[11px] font-medium text-[var(--text)] transition-colors hover:bg-[var(--bg-subtle)] cursor-pointer"
+              title="Start an agent directly with these files"
+              className="inline-flex items-center gap-1 rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--accent-fg)] cursor-pointer"
             >
-              <Terminal className="h-3 w-3 text-[var(--text-muted)]" aria-hidden="true" />
-              <span>Spawn with files</span>
+              <Terminal className="h-3 w-3" aria-hidden="true" />
+              <span>Start with files</span>
             </button>
           )}
         </div>
       )}
 
-      {showExpandedZone ? (
+      {isDragging && (
         <button
           type="button"
           onClick={openFilePicker}
           data-testid="commander-dropzone-trigger"
-          className={cn(
-            "flex w-full items-center justify-center gap-2 rounded-lg border border-dashed px-3 py-2 text-[11px] transition-colors cursor-pointer",
-            isDragging
-              ? "border-[var(--ring)] bg-[var(--surface-elevated)] text-[var(--text)]"
-              : "border-[var(--border-strong)] bg-[var(--surface)]/50 text-[var(--text-muted)] hover:border-[var(--text-subtle)] hover:text-[var(--text)]",
-          )}
+          className="flex w-full items-center justify-center gap-2 rounded-xl border border-dashed border-[var(--accent)] bg-[var(--accent-soft)] px-3 py-2.5 text-xs font-medium text-[var(--text)] transition-colors cursor-pointer"
         >
-          <Upload className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-          <span>
-            {isDragging
-              ? "Drop PDF, text, code, or image files here"
-              : "Drop files or click to attach (PDF, code, TXT, images)"}
-          </span>
+          <Upload className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" aria-hidden="true" />
+          <span>Drop files here to attach</span>
         </button>
-      ) : (
-        <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-subtle)]">
-          <button
-            type="button"
-            onClick={openFilePicker}
-            data-testid="commander-dropzone-trigger"
-            className="inline-flex items-center gap-1.5 rounded px-1 py-0.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text)] cursor-pointer"
-          >
-            <Paperclip className="h-3 w-3 shrink-0" aria-hidden="true" />
-            <span>Drop or attach files</span>
-          </button>
-          <span className="font-mono text-[10px] text-[var(--text-subtle)]">PDF · Code · Img</span>
-        </div>
       )}
     </div>
   );

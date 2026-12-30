@@ -29,7 +29,7 @@ import type {
 export type HarnessNavSection =
   "workspace" | "projects" | "agents" | "workflows" | "tools" | "settings";
 
-export type HarnessGridFilter = "all" | "active" | "idle" | "completed";
+export type HarnessGridFilter = "all" | "active" | "idle" | "completed" | "cancelled";
 
 export const DEFAULT_SHELL_LIMIT = 50;
 export const DEFAULT_RUN_SNAPSHOT_LIMIT = 80;
@@ -136,6 +136,7 @@ export interface HarnessStoreState {
   actionError: string | null;
 
   draft: HarnessDraftConfig;
+  draftAdapterExplicit: boolean;
 
   loadShellSnapshot: (limit?: number) => Promise<void>;
   loadProjects: () => Promise<void>;
@@ -236,6 +237,12 @@ function bumpHistoryEpoch(runId: string): number {
   return next;
 }
 
+export function resolveDefaultHarnessAdapter(adapters: HarnessAdapterInfo[]): HarnessAdapterId {
+  return adapters.some((a) => a.adapter === "antigravity" && a.available)
+    ? "antigravity"
+    : "clea_local";
+}
+
 function mergeRunSummaryPreferNewer(
   prevRun: HarnessRunSummary | undefined,
   incoming: HarnessRunSummary,
@@ -248,6 +255,9 @@ function mergeRunSummaryPreferNewer(
     return {
       ...incoming,
       adapter: prevRun.adapter ?? incoming.adapter,
+      active_model: prevRun.active_model ?? incoming.active_model,
+      effort: prevRun.effort ?? incoming.effort,
+      goal_mode: prevRun.goal_mode ?? incoming.goal_mode,
       cli_session_id: prevRun.cli_session_id ?? incoming.cli_session_id,
       attachments: prevRun.attachments ?? incoming.attachments,
       status: prevRun.status ?? incoming.status,
@@ -265,6 +275,9 @@ function mergeRunSummaryPreferNewer(
       input_tokens: Math.max(prevRun.input_tokens ?? 0, incoming.input_tokens ?? 0),
       output_tokens: Math.max(prevRun.output_tokens ?? 0, incoming.output_tokens ?? 0),
       cloud_tokens: Math.max(prevRun.cloud_tokens ?? 0, incoming.cloud_tokens ?? 0),
+      last_hop_input_tokens: prevRun.last_hop_input_tokens ?? incoming.last_hop_input_tokens ?? 0,
+      last_hop_output_tokens:
+        prevRun.last_hop_output_tokens ?? incoming.last_hop_output_tokens ?? 0,
       latest_seq: prevSeq,
       summary: prevRun.summary || incoming.summary,
       error: prevRun.error !== undefined && prevRun.error !== null ? prevRun.error : incoming.error,
@@ -735,6 +748,7 @@ function makeInitialState() {
     actionError: null as string | null,
 
     draft: { ...DEFAULT_DRAFT },
+    draftAdapterExplicit: false,
   };
 }
 
@@ -773,10 +787,14 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
         if (!state.shellLoaded && nextActiveProjectPath === null && nextProjects.length > 0) {
           nextActiveProjectPath = nextProjects[0].path;
         }
-        const nextDraft =
+        const nextDraftBase =
           nextActiveProjectPath && !state.draft.workspacePath.trim()
             ? { ...state.draft, workspacePath: nextActiveProjectPath }
             : state.draft;
+        const nextDraft =
+          !state.draftAdapterExplicit && nextAdapters.length > 0
+            ? { ...nextDraftBase, adapter: resolveDefaultHarnessAdapter(nextAdapters) }
+            : nextDraftBase;
         return {
           runsById: nextRunsById,
           runOrder: nextOrder,
@@ -826,7 +844,15 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
     set({ adaptersLoading: true });
     try {
       const res = await client.request("harness.adapters_list", {});
-      set({ adapters: res.adapters ?? [], adaptersLoading: false });
+      const nextAdapters = res.adapters ?? [];
+      set((state) => ({
+        adapters: nextAdapters,
+        adaptersLoading: false,
+        draft:
+          !state.draftAdapterExplicit && nextAdapters.length > 0
+            ? { ...state.draft, adapter: resolveDefaultHarnessAdapter(nextAdapters) }
+            : state.draft,
+      }));
     } catch (err) {
       set({
         adaptersLoading: false,
@@ -1406,6 +1432,7 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
       runSnapshotLoading: false,
       runSnapshotError: null,
       actionError: null,
+      draftAdapterExplicit: prefill?.adapter !== undefined ? true : state.draftAdapterExplicit,
       draft: {
         ...state.draft,
         goal: prefill?.goal !== undefined ? prefill.goal : state.draft.goal,
@@ -1423,6 +1450,7 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
   setDraft: (patch) => {
     set((state) => ({
       draft: { ...state.draft, ...patch },
+      draftAdapterExplicit: patch.adapter !== undefined ? true : state.draftAdapterExplicit,
     }));
   },
 
@@ -1465,6 +1493,10 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
             title: prevRun?.title || d.summary || runId,
             status: nextStatus,
             adapter: d.adapter ?? prevRun?.adapter ?? "clea_local",
+            active_model:
+              d.active_model !== undefined ? d.active_model : (prevRun?.active_model ?? null),
+            effort: d.effort !== undefined ? d.effort : (prevRun?.effort ?? null),
+            goal_mode: d.goal_mode ?? prevRun?.goal_mode ?? "auto",
             cli_session_id:
               d.cli_session_id !== undefined ? d.cli_session_id : (prevRun?.cli_session_id ?? null),
             attachments: prevRun?.attachments ?? EMPTY_ATTACHMENTS,
@@ -1485,6 +1517,10 @@ export const useHarnessStore = create<HarnessStoreState>((set, get) => ({
             input_tokens: d.token_budget?.input_tokens ?? prevRun?.input_tokens ?? 0,
             output_tokens: d.token_budget?.output_tokens ?? prevRun?.output_tokens ?? 0,
             cloud_tokens: d.token_budget?.cloud_tokens ?? prevRun?.cloud_tokens ?? 0,
+            last_hop_input_tokens:
+              d.token_budget?.last_hop_input_tokens ?? prevRun?.last_hop_input_tokens ?? 0,
+            last_hop_output_tokens:
+              d.token_budget?.last_hop_output_tokens ?? prevRun?.last_hop_output_tokens ?? 0,
             latest_seq: Math.max(prevRun?.latest_seq ?? 0, d.seq ?? 0),
             summary: d.summary ?? prevRun?.summary ?? "",
             error: d.error !== undefined ? d.error : (prevRun?.error ?? null),

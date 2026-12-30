@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
 import {
+  resolveDefaultHarnessAdapter,
   useHarnessActiveProjectPath,
   useHarnessAdapters,
   useHarnessProjects,
@@ -44,6 +45,7 @@ function NewAgentModalBody({
   const projects = useHarnessProjects();
   const activeProjectPath = useHarnessActiveProjectPath();
   const draft = useHarnessStore((s) => s.draft);
+  const draftAdapterExplicit = useHarnessStore((s) => s.draftAdapterExplicit);
   const creatingRun = useHarnessStore((s) => s.creatingRun);
   const createRun = useHarnessStore((s) => s.createRun);
   const setSelectedNav = useHarnessStore((s) => s.setSelectedNav);
@@ -61,9 +63,11 @@ function NewAgentModalBody({
   const initialWs = initialWorkspacePath ?? activeProjectPath ?? draft.workspacePath ?? "";
   const initialParsedSsh = useMemo(() => parseSshWorkspaceUri(initialWs), [initialWs]);
 
-  const [adapter, setAdapter] = useState<HarnessAdapterId>(
-    initialAdapter ?? draft.adapter ?? "clea_local",
+  const defaultAdapter = useMemo(() => resolveDefaultHarnessAdapter(adapters), [adapters]);
+  const [selectedAdapter, setSelectedAdapter] = useState<HarnessAdapterId | null>(
+    initialAdapter ?? (draftAdapterExplicit ? draft.adapter : null),
   );
+  const adapter = selectedAdapter ?? defaultAdapter;
   const [workspacePath, setWorkspacePath] = useState(initialParsedSsh ? "" : initialWs);
   const [sshHost, setSshHost] = useState(() => initialParsedSsh?.host ?? sshHosts[0]?.alias ?? "");
   const [customHostMode, setCustomHostMode] = useState(() =>
@@ -169,16 +173,16 @@ function NewAgentModalBody({
                 role="radio"
                 aria-checked={selected}
                 disabled={disabled}
-                onClick={() => setAdapter(item.adapter)}
+                onClick={() => setSelectedAdapter(item.adapter)}
                 title={
                   disabled
                     ? `Install "${item.command}" on PATH to use ${item.label}`
                     : item.description || item.label
                 }
                 className={cn(
-                  "flex flex-col gap-0.5 rounded-md border px-2.5 py-2 text-left text-xs transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-45",
+                  "flex flex-col gap-0.5 rounded-xl border px-3 py-2.5 text-left text-xs transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-45",
                   selected
-                    ? "border-[var(--border-strong)] bg-[var(--surface-elevated)] text-[var(--text)]"
+                    ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--text)]"
                     : "border-[var(--border)] bg-[var(--bg)] text-[var(--text-muted)] hover:border-[var(--border-strong)] hover:text-[var(--text)]",
                 )}
               >
@@ -526,11 +530,9 @@ export function NewAgentModal({
       >
         <div className="flex items-center justify-between border-b border-[var(--border)] px-5 py-3.5">
           <div>
-            <DialogTitle className="text-sm font-semibold text-[var(--text)]">
-              New Agent
-            </DialogTitle>
+            <DialogTitle className="text-sm font-semibold text-[var(--text)]">New task</DialogTitle>
             <DialogDescription className="mt-0.5 text-xs text-[var(--text-subtle)]">
-              Launch a headless CLI coding agent or local Clea planner in a workspace.
+              Start an AI coding agent on your project folder.
             </DialogDescription>
           </div>
           <Button

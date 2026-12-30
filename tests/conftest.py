@@ -60,14 +60,24 @@ def _sandbox_clea_environment(
         "CLEA_GEMINI_FIRST_EVENT_TIMEOUT_S",
         "CLEA_FIRST_EVENT_TIMEOUT",
         "CLEA_STREAM_EVENT_TIMEOUT",
+        "CLEA_THINKING_LEVEL",
+        "CLEA_THINKING_LEVEL_SIMPLE",
+        "CLEA_THINKING_LEVEL_CHAT",
+        "CLEA_THINKING_LEVEL_COMMANDER",
+        "CLEA_THINKING_LEVEL_COMPLEX",
+        "CLEA_MAX_OUTPUT_TOKENS",
+        "CLEA_AGY_WARM_TTL_S",
     ):
         monkeypatch.delenv(_planner_var, raising=False)
     # Never auto-attach to the user's live Chrome during pytest runs.
     monkeypatch.setenv("CLEA_CDP_DISABLE_AUTO_DISCOVERY", "1")
     monkeypatch.delenv("CLEA_CDP_WS_URL", raising=False)
     monkeypatch.delenv("CLEA_CDP_URL", raising=False)
-    # Prevent daemon startup from spawning host Get-StartApps PowerShell during unrelated tests.
+    # Prevent daemon startup from spawning host Get-StartApps PowerShell, live provider
+    # HTTP warmup, or host CLI auto-discovery during unrelated unit tests.
     monkeypatch.setenv("CLEA_DISABLE_STARTUP_APP_WARMUP", "1")
+    monkeypatch.setenv("CLEA_DISABLE_STARTUP_PROVIDER_WARMUP", "1")
+    monkeypatch.setenv("CLEA_DISABLE_HOST_CLI_DISCOVERY", "1")
 
     from clea.providers.ollama_health import reset_ollama_health_cache
     from clea.tools.cdp_bridge import set_default_cdp_bridge

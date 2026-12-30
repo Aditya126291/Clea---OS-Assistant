@@ -218,8 +218,8 @@ describe("HarnessAppShell full-window 3-panel shell", () => {
     expect(connectSpy).toHaveBeenCalledTimes(1);
     expect(disconnectSpy).toHaveBeenCalledTimes(0);
 
-    // Click Back to Chat in Panel 1 -> restores Standard Clea Shell without reconnecting
-    fireEvent.click(within(harnessSidebar).getByText("Back to Chat"));
+    // Click Chat in the shared mode switcher in Panel 1 -> restores Standard Clea Shell without reconnecting
+    fireEvent.click(within(harnessSidebar).getByRole("button", { name: /^Chat$/i }));
     expect(useCleaStore.getState().activeView).toBe("chat");
     expect(screen.queryByTestId("harness-app-shell")).toBeNull();
     const restoredSidebar = screen.getByLabelText("Sidebar");
@@ -549,7 +549,7 @@ describe("HarnessAppShell full-window 3-panel shell", () => {
     expect(screen.getByLabelText("Message Local Done")).toBeDisabled();
 
     // Open NewAgentModal and launch a Codex agent
-    fireEvent.click(screen.getAllByRole("button", { name: /New Agent/i })[0]!);
+    fireEvent.click(screen.getAllByRole("button", { name: /New task/i })[0]!);
     const modal = screen.getByTestId("new-agent-modal");
     fireEvent.click(within(modal).getByRole("radio", { name: /Codex/i }));
     fireEvent.change(within(modal).getByLabelText(/Agent Name/i), {
@@ -659,7 +659,7 @@ describe("HarnessAppShell full-window 3-panel shell", () => {
       </ThemeProvider>,
     );
 
-    fireEvent.click(screen.getAllByRole("button", { name: /New Agent/i })[0]!);
+    fireEvent.click(screen.getAllByRole("button", { name: /New task/i })[0]!);
     const modal = screen.getByTestId("new-agent-modal");
     expect(within(modal).getByRole("radio", { name: /^Antigravity\b/i })).toBeInTheDocument();
     const sshRadio = within(modal).getByRole("radio", { name: /Antigravity \(SSH\)/i });
@@ -819,7 +819,7 @@ describe("HarnessAppShell full-window 3-panel shell", () => {
     fireEvent.click(removeLiveBtn);
     expect(deleteRunSpy).toHaveBeenCalledWith("run-live");
 
-    // When only active runs remain, Clear becomes Clear All and passes includeActive=true
+    // When only active runs remain, Clear becomes Clear All and requires explicit confirmation
     act(() => {
       useHarnessStore.setState({
         runsById: {
@@ -837,6 +837,18 @@ describe("HarnessAppShell full-window 3-panel shell", () => {
     expect(clearAllBtn).toHaveAttribute("aria-label", "Clear all agents");
     expect(clearAllBtn).toHaveTextContent("Clear All");
     fireEvent.click(clearAllBtn);
+    // Guard blocks immediate destructive clear of active runs
+    expect(clearRunsSpy).not.toHaveBeenCalledWith(true);
+    expect(screen.getByTestId("harness-clear-all-confirm")).toBeInTheDocument();
+
+    // Cancel dismisses the guard without terminating active runs
+    fireEvent.click(screen.getByTestId("harness-clear-all-cancel-btn"));
+    expect(screen.queryByTestId("harness-clear-all-confirm")).toBeNull();
+    expect(clearRunsSpy).not.toHaveBeenCalledWith(true);
+
+    // Re-open and confirm calls clearRuns(true)
+    fireEvent.click(screen.getByTestId("harness-clear-agents"));
+    fireEvent.click(screen.getByTestId("harness-clear-all-confirm-btn"));
     expect(clearRunsSpy).toHaveBeenCalledWith(true);
 
     // Agents sub-view Run History table Remove button calls deleteRun
@@ -855,5 +867,278 @@ describe("HarnessAppShell full-window 3-panel shell", () => {
       });
     });
     expect(screen.queryByTestId("harness-clear-agents")).toBeNull();
+  });
+
+  it("displays dynamic Inspector adapter/model labels and both last-hop and cumulative tokens", () => {
+    useHarnessStore.setState({
+      adapters: SAMPLE_ADAPTERS,
+      runsById: {
+        "run-agy": makeRun({
+          run_id: "run-agy",
+          title: "Local Antigravity",
+          adapter: "antigravity",
+          provider_route: "antigravity",
+          active_model: null,
+          status: "succeeded",
+          input_tokens: 9400,
+          output_tokens: 1200,
+          last_hop_input_tokens: 3100,
+          last_hop_output_tokens: 420,
+          cloud_tokens: 0,
+        }),
+        "run-agy-model": makeRun({
+          run_id: "run-agy-model",
+          title: "Local Antigravity Custom Model",
+          adapter: "antigravity",
+          provider_route: "antigravity",
+          active_model: "gemini-3.8-pro",
+          status: "succeeded",
+          input_tokens: 4000,
+          output_tokens: 500,
+          last_hop_input_tokens: 1500,
+          last_hop_output_tokens: 200,
+          cloud_tokens: 0,
+        }),
+        "run-cloud": makeRun({
+          run_id: "run-cloud",
+          title: "Cloud Fallback",
+          adapter: "clea_local",
+          provider_route: "cloud",
+          active_model: "gemini-3.8-flash",
+          status: "succeeded",
+          input_tokens: 18000,
+          output_tokens: 2400,
+          last_hop_input_tokens: 6200,
+          last_hop_output_tokens: 800,
+          cloud_tokens: 20400,
+        }),
+        "run-local": makeRun({
+          run_id: "run-local",
+          title: "Local Qwen",
+          adapter: "clea_local",
+          provider_route: "local",
+          active_model: "qwen3.5:4b",
+          status: "succeeded",
+          input_tokens: 12000,
+          output_tokens: 900,
+          last_hop_input_tokens: 4200,
+          last_hop_output_tokens: 300,
+          cloud_tokens: 0,
+        }),
+      },
+      runOrder: ["run-agy", "run-agy-model", "run-cloud", "run-local"],
+      activeRunId: "run-agy",
+    });
+
+    render(
+      <ThemeProvider>
+        <HarnessAppShell />
+      </ThemeProvider>,
+    );
+
+    // Open Inspector drawer and switch to the Context tab
+    fireEvent.click(screen.getByRole("button", { name: /Inspector/i }));
+    const inspector = screen.getByTestId("harness-inspector-panel");
+    fireEvent.click(within(inspector).getByRole("tab", { name: /^Context$/i }));
+
+    // Antigravity run displays Antigravity (agy) instead of hardcoded qwen3.5:4b
+    const labelEl = screen.getByTestId("inspector-runtime-label");
+    expect(labelEl).toHaveTextContent(/Antigravity \(agy\)/i);
+    expect(labelEl).not.toHaveTextContent(/qwen3\.5:4b/i);
+    expect(screen.getByTestId("inspector-last-hop-tokens")).toHaveTextContent(/3\.1K in/i);
+    expect(screen.getByTestId("inspector-last-hop-tokens")).toHaveTextContent(/420 out/i);
+    expect(screen.getByTestId("inspector-cumulative-tokens")).toHaveTextContent(/10\.6K/i);
+
+    // Custom active_model on Antigravity displays Antigravity (<model>)
+    act(() => {
+      useHarnessStore.setState({ activeRunId: "run-agy-model" });
+    });
+    expect(screen.getByTestId("inspector-runtime-label")).toHaveTextContent(
+      /Antigravity \(gemini-3\.8-pro\)/i,
+    );
+
+    // Switch to Gemini Cloud run -> shows Gemini Cloud (gemini-3.8-flash)
+    act(() => {
+      useHarnessStore.setState({ activeRunId: "run-cloud" });
+    });
+    expect(screen.getByTestId("inspector-runtime-label")).toHaveTextContent(
+      /Gemini Cloud \(gemini-3\.8-flash\)/i,
+    );
+    expect(screen.getByTestId("inspector-last-hop-tokens")).toHaveTextContent(/6\.2K in/i);
+    expect(screen.getByTestId("inspector-cumulative-tokens")).toHaveTextContent(/20\.4K/i);
+
+    // Switch to local clea_local run -> shows qwen3.5:4b · 16K Context + last-hop ceiling bar
+    act(() => {
+      useHarnessStore.setState({ activeRunId: "run-local" });
+    });
+    expect(screen.getByTestId("inspector-runtime-label")).toHaveTextContent(
+      /qwen3\.5:4b · 16K Context/i,
+    );
+    expect(screen.getByTestId("inspector-last-hop-tokens")).toHaveTextContent(/4\.2K \/ 12\.3K/i);
+    expect(screen.getByTestId("inspector-cumulative-tokens")).toHaveTextContent(/12\.9K/i);
+  });
+
+  it("shows explicit Cancelled badge and keeps Active/Idle/Completed/Cancelled counts mutually exclusive", () => {
+    useHarnessStore.setState({
+      adapters: SAMPLE_ADAPTERS,
+      runsById: {
+        "run-running": makeRun({
+          run_id: "run-running",
+          title: "Running Agent",
+          adapter: "clea_local",
+          status: "running",
+        }),
+        "run-paused": makeRun({
+          run_id: "run-paused",
+          title: "Paused Agent",
+          adapter: "clea_local",
+          status: "paused",
+        }),
+        "run-succeeded": makeRun({
+          run_id: "run-succeeded",
+          title: "Succeeded Local Agent",
+          adapter: "clea_local",
+          status: "succeeded",
+        }),
+        "run-failed": makeRun({
+          run_id: "run-failed",
+          title: "Failed Agent",
+          adapter: "clea_local",
+          status: "failed",
+        }),
+        "run-cancelled": makeRun({
+          run_id: "run-cancelled",
+          title: "Cancelled Agent",
+          adapter: "claude_code",
+          status: "cancelled",
+        }),
+      },
+      runOrder: ["run-running", "run-paused", "run-succeeded", "run-failed", "run-cancelled"],
+      activeRunId: "run-running",
+      gridFilter: "all",
+    });
+
+    render(
+      <ThemeProvider>
+        <HarnessAppShell />
+      </ThemeProvider>,
+    );
+
+    // Cancelled card displays explicit "Cancelled" badge and never "Idle"
+    const cancelledBadge = screen.getByTestId("agent-card-status-run-cancelled");
+    expect(cancelledBadge).toHaveTextContent(/^Cancelled$/);
+
+    // Mutually exclusive counts: All=5, Active=1, Idle=1, Completed=2, Cancelled=1 (sum=5)
+    const tablist = screen.getByRole("tablist", { name: "Filter agents by status" });
+    const allTab = within(tablist).getByRole("tab", { name: /^All\s*5$/i });
+    const activeTab = within(tablist).getByRole("tab", { name: /^Active\s*1$/i });
+    const idleTab = within(tablist).getByRole("tab", { name: /^Idle\s*1$/i });
+    const completedTab = within(tablist).getByRole("tab", { name: /^Completed\s*2$/i });
+    const cancelledTab = within(tablist).getByRole("tab", { name: /^Cancelled\s*1$/i });
+    expect(allTab).toBeInTheDocument();
+    expect(activeTab).toBeInTheDocument();
+    expect(idleTab).toBeInTheDocument();
+    expect(completedTab).toBeInTheDocument();
+    expect(cancelledTab).toBeInTheDocument();
+
+    // Clicking Cancelled filter shows ONLY the cancelled agent
+    fireEvent.click(cancelledTab);
+    expect(screen.getByTestId("agent-card-run-cancelled")).toBeInTheDocument();
+    expect(screen.queryByTestId("agent-card-run-paused")).toBeNull();
+    expect(screen.queryByTestId("agent-card-run-succeeded")).toBeNull();
+
+    // Clicking Idle filter shows ONLY the paused agent (never cancelled)
+    fireEvent.click(idleTab);
+    expect(screen.getByTestId("agent-card-run-paused")).toBeInTheDocument();
+    expect(screen.queryByTestId("agent-card-run-cancelled")).toBeNull();
+
+    // Clicking Completed filter shows succeeded + failed (never cancelled)
+    fireEvent.click(completedTab);
+    expect(screen.getByTestId("agent-card-run-succeeded")).toBeInTheDocument();
+    expect(screen.getByTestId("agent-card-run-failed")).toBeInTheDocument();
+    expect(screen.queryByTestId("agent-card-run-cancelled")).toBeNull();
+  });
+
+  it("defaults NewAgentModal to antigravity when healthy and falls back to clea_local when unavailable", () => {
+    const createRunSpy = vi.fn().mockResolvedValue(makeRun({ adapter: "antigravity" }));
+    useHarnessStore.setState({
+      adapters: [
+        {
+          adapter: "clea_local",
+          label: "Clea Local",
+          command: "qwen3.5:4b",
+          available: true,
+        },
+        {
+          adapter: "antigravity",
+          label: "Antigravity",
+          command: "agy",
+          available: true,
+        },
+        {
+          adapter: "antigravity_ssh",
+          label: "Antigravity (SSH)",
+          command: "ssh",
+          available: true,
+        },
+      ],
+      createRun: createRunSpy,
+      draftAdapterExplicit: false,
+    });
+
+    const { unmount } = render(
+      <ThemeProvider>
+        <HarnessAppShell />
+      </ThemeProvider>,
+    );
+
+    fireEvent.click(screen.getAllByRole("button", { name: /New task/i })[0]);
+    const radioGroup = screen.getByRole("radiogroup", { name: "Select CLI adapter" });
+    const agyRadio = within(radioGroup).getByRole("radio", { name: /^Antigravity(?!\s*\(SSH\))/i });
+    const localRadio = within(radioGroup).getByRole("radio", { name: /^Clea Local/i });
+    expect(agyRadio).toHaveAttribute("aria-checked", "true");
+    expect(localRadio).toHaveAttribute("aria-checked", "false");
+    unmount();
+
+    // When antigravity is unavailable (even if antigravity_ssh is available), fall back to clea_local
+    useHarnessStore.setState({
+      adapters: [
+        {
+          adapter: "clea_local",
+          label: "Clea Local",
+          command: "qwen3.5:4b",
+          available: true,
+        },
+        {
+          adapter: "antigravity",
+          label: "Antigravity",
+          command: "agy",
+          available: false,
+        },
+        {
+          adapter: "antigravity_ssh",
+          label: "Antigravity (SSH)",
+          command: "ssh",
+          available: true,
+        },
+      ],
+      draftAdapterExplicit: false,
+    });
+
+    render(
+      <ThemeProvider>
+        <HarnessAppShell />
+      </ThemeProvider>,
+    );
+
+    fireEvent.click(screen.getAllByRole("button", { name: /New task/i })[0]);
+    const radioGroup2 = screen.getByRole("radiogroup", { name: "Select CLI adapter" });
+    expect(within(radioGroup2).getByRole("radio", { name: /^Clea Local/i })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    expect(
+      within(radioGroup2).getByRole("radio", { name: /^Antigravity \(SSH\)/i }),
+    ).toHaveAttribute("aria-checked", "false");
   });
 });

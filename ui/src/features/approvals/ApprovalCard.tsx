@@ -2,6 +2,7 @@ import { ShieldAlert, ShieldCheck, ShieldQuestion } from "lucide-react";
 import { useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { cn } from "@/lib/utils";
 import type { ApprovalDecision, ApprovalItem } from "@/protocol/types";
 
 interface ApprovalCardProps {
@@ -40,7 +41,14 @@ export function ApprovalCard({ approval, onRespond }: ApprovalCardProps) {
     <div
       role="region"
       aria-label={`Approval request for ${approval.tool}`}
-      className="rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] p-3 text-xs"
+      className={cn(
+        "rounded-2xl border p-3.5 text-xs transition-colors",
+        isPending
+          ? isDestructive
+            ? "border-[var(--danger)]/55 bg-[var(--danger-soft)]"
+            : "border-[var(--warning)]/55 bg-[var(--warning-soft)]"
+          : "border-[var(--border)] bg-[var(--surface)]",
+      )}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
@@ -52,23 +60,23 @@ export function ApprovalCard({ approval, onRespond }: ApprovalCardProps) {
             <ShieldQuestion className="h-4 w-4 text-[var(--warning)]" aria-hidden="true" />
           )}
           <span className="font-medium text-[var(--text)]">
-            Approval required: <code className="font-mono">{approval.tool}</code>
+            Approval required: <code className="font-mono text-[11px]">{approval.tool}</code>
           </span>
         </div>
         <Badge variant={riskBadgeVariant}>{approval.riskLevel}</Badge>
       </div>
 
-      <pre className="mt-2 max-h-36 overflow-auto rounded border border-[var(--border)] bg-[var(--bg-subtle)] p-2 font-mono text-[11px] text-[var(--text-muted)]">
+      <pre className="mt-2.5 max-h-36 overflow-auto rounded-xl border border-[var(--border)] bg-[var(--bg)]/80 p-2.5 font-mono text-[11px] text-[var(--text-muted)]">
         {JSON.stringify(approval.arguments, null, 2)}
       </pre>
 
-      <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
         {isPending ? (
           <>
-            <span className="text-[11px] text-[var(--text-subtle)]">
+            <span className="text-[11px] text-[var(--text-muted)]">
               {confirmingDestructive
-                ? "Destructive action: click again to confirm execution."
-                : `Timeout: ${Math.round(approval.timeoutSeconds)}s`}
+                ? "Destructive action: click again to confirm."
+                : `Waiting for your OK · ${Math.round(approval.timeoutSeconds)}s`}
             </span>
             <div className="flex items-center gap-2">
               {confirmingDestructive ? (
@@ -101,10 +109,10 @@ export function ApprovalCard({ approval, onRespond }: ApprovalCardProps) {
         ) : (
           <span className="text-[11px] text-[var(--text-muted)]">
             {approval.decision === "allow"
-              ? "Allowed by user"
+              ? "Approved"
               : approval.reason === "timeout"
-                ? "Denied (timed out)"
-                : "Denied by user"}
+                ? "Timed out"
+                : "Denied"}
           </span>
         )}
       </div>

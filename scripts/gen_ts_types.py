@@ -89,6 +89,8 @@ from clea.core.protocol import (  # noqa: E402
     HarnessCommandOutputData,
     HarnessCommandOutputEvent,
     HarnessCommandStream,
+    HarnessEffortLevel,
+    HarnessGoalMode,
     HarnessInteractionMode,
     HarnessItemDeltaData,
     HarnessItemDeltaEvent,
@@ -247,6 +249,8 @@ def build_json_schema() -> dict[str, Any]:
         harness_run_status: HarnessRunStatus
         harness_approval_scope: HarnessApprovalScope
         harness_command_stream: HarnessCommandStream
+        harness_effort_level: HarnessEffortLevel
+        harness_goal_mode: HarnessGoalMode
         harness_item_kind: HarnessItemKind
         voice_state: VoiceState
         call_state: CallState

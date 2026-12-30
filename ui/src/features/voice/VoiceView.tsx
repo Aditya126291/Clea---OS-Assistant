@@ -101,14 +101,14 @@ export function VoiceView() {
   return (
     <div className="flex h-full flex-col overflow-hidden bg-[var(--bg)] text-[var(--text)]">
       {/* Top Header */}
-      <div className="flex shrink-0 items-center justify-between border-b border-[var(--border)] px-6 py-4">
+      <div className="flex h-14 shrink-0 items-center justify-between border-b border-[var(--border)] px-6">
         <div className="flex items-center gap-3">
-          <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-[var(--surface)] text-[var(--text)] border border-[var(--border)]">
-            <AudioLines className="h-5 w-5" aria-hidden="true" />
+          <div className="flex h-8 w-8 items-center justify-center rounded-xl border border-[var(--border)] bg-[var(--surface)] text-[var(--accent)]">
+            <AudioLines className="h-4 w-4" aria-hidden="true" />
           </div>
           <div>
             <div className="flex items-center gap-2">
-              <h1 className="text-sm font-semibold tracking-tight text-[var(--text)]">
+              <h1 className="text-[15px] font-semibold tracking-tight text-[var(--text)]">
                 Voice Companion
               </h1>
               <Badge
@@ -139,9 +139,8 @@ export function VoiceView() {
                 )}
               </Badge>
             </div>
-            <p className="text-xs text-[var(--text-muted)] mt-0.5">
-              Single continuous ambient voice stream. Spoken turns stay here and do not clutter
-              sidebar History.
+            <p className="text-[11px] text-[var(--text-subtle)]">
+              Live voice history, kept separate from text chats.
             </p>
           </div>
         </div>

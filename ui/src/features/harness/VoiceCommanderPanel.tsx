@@ -1,4 +1,4 @@
-import { ArrowUp, Folder, Mic, MicOff, Paperclip, Radio, ShieldAlert, Trash2 } from "lucide-react";
+import { ArrowUp, Folder, Mic, Paperclip, ShieldAlert, Trash2 } from "lucide-react";
 import {
   memo,
   useCallback,
@@ -11,6 +11,7 @@ import {
   type KeyboardEvent,
 } from "react";
 import { Button } from "@/components/ui/button";
+import { CleaAvatarImg } from "@/components/ui/clea-avatar-img";
 import { cn } from "@/lib/utils";
 import { useCleaStore } from "@/protocol/store";
 import type { ApprovalDecision, ChatImageAttachment, HarnessAttachment } from "@/protocol/types";
@@ -34,18 +35,25 @@ const MAX_PROMPT_PREVIEW_CHARS = 12_288;
 function statusDotClass(state: VoiceDisplayState): string {
   switch (state) {
     case "Listening":
-      return "bg-[var(--success)]";
+      return "bg-[var(--success)] animate-pulse";
     case "Thinking":
     case "Connecting":
-      return "bg-[var(--warning)]";
+      return "bg-[var(--accent)] animate-pulse";
     case "Speaking":
-      return "bg-[var(--ring)]";
+      return "bg-[var(--warning)] animate-pulse";
     case "Error":
       return "bg-[var(--danger)]";
     case "Ready":
     default:
       return "bg-[var(--text-subtle)]";
   }
+}
+
+function orbAnimClass(state: VoiceDisplayState, active: boolean): string {
+  if (state === "Listening") return "clea-orb-listening";
+  if (state === "Thinking" || state === "Connecting") return "clea-orb-thinking";
+  if (state === "Speaking") return "clea-orb-speaking";
+  return active ? "clea-orb-listening" : "";
 }
 
 function workspaceBasename(workspacePath: string): string {
@@ -166,7 +174,7 @@ export const VoiceCommanderPanel = memo(function VoiceCommanderPanel({
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 128)}px`;
+    el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
   }, [draft]);
 
   const handleAddAttachments = useCallback((items: CommanderAttachment[]) => {
@@ -261,6 +269,7 @@ export const VoiceCommanderPanel = memo(function VoiceCommanderPanel({
 
   const hasFeedItems = messages.length > 0 || voiceTranscripts.length > 0;
   const canSend = (draft.trim().length > 0 || attachments.length > 0) && !sending;
+  const orbActive = isHoldingPtt || isVoiceActive;
 
   return (
     <aside
@@ -273,16 +282,16 @@ export const VoiceCommanderPanel = memo(function VoiceCommanderPanel({
       onDrop={handlePanelDrop}
       className="flex h-full shrink-0 flex-col border-l border-[var(--border)] bg-[var(--bg)] text-[var(--text)]"
     >
-      {/* Top Header */}
-      <header className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--surface)] px-3.5">
+      {/* Calm Header matching Mockup */}
+      <header className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-[var(--border)] px-4">
         <div className="flex min-w-0 items-center gap-2">
-          <h2 className="truncate text-xs font-semibold tracking-tight text-[var(--text)]">
-            Clea Commander
+          <h2 className="truncate text-[15px] font-semibold tracking-tight text-[var(--text)]">
+            Clea
           </h2>
           <span
             data-testid="commander-voice-status"
             aria-live="polite"
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-muted)]"
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-muted)]"
           >
             <span
               className={cn("h-1.5 w-1.5 rounded-full", statusDotClass(displayState))}
@@ -296,7 +305,7 @@ export const VoiceCommanderPanel = memo(function VoiceCommanderPanel({
               role="status"
               aria-live="polite"
               title={`${pendingApprovalCount} pending approval request${pendingApprovalCount === 1 ? "" : "s"}`}
-              className="inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-[var(--warning)]"
+              className="inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-500/40 bg-[var(--warning-soft)] px-2 py-0.5 text-[10px] font-semibold text-[var(--warning)]"
             >
               <ShieldAlert className="h-3 w-3" aria-hidden="true" />
               <span>{pendingApprovalCount} pending</span>
@@ -316,9 +325,9 @@ export const VoiceCommanderPanel = memo(function VoiceCommanderPanel({
               void newSession({ preserveView: true, clearVoice: true });
             }}
             aria-label="Clear commander chat"
-            title="Clear chat and start a new session"
+            title="Start a fresh Clea thread"
             data-testid="commander-clear-chat"
-            className="h-6.5 w-6.5 text-[var(--text-muted)] hover:text-[var(--danger)]"
+            className="h-7 w-7 rounded-lg text-[var(--text-muted)] hover:text-[var(--danger)]"
           >
             <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
           </Button>
@@ -326,7 +335,7 @@ export const VoiceCommanderPanel = memo(function VoiceCommanderPanel({
           <div
             role="group"
             aria-label="Voice input mode"
-            className="inline-flex shrink-0 items-center rounded-md border border-[var(--border)] bg-[var(--bg-subtle)] p-0.5"
+            className="inline-flex shrink-0 items-center rounded-full border border-[var(--border)] bg-[var(--surface)] p-0.5"
           >
             <button
               type="button"
@@ -334,7 +343,7 @@ export const VoiceCommanderPanel = memo(function VoiceCommanderPanel({
               onClick={() => setMode("ptt")}
               data-testid="commander-mode-ptt"
               className={cn(
-                "rounded px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer",
+                "rounded-full px-2 py-0.5 text-[10px] font-medium transition-colors cursor-pointer",
                 mode === "ptt"
                   ? "bg-[var(--surface-elevated)] text-[var(--text)] shadow-2xs"
                   : "text-[var(--text-subtle)] hover:text-[var(--text)]",
@@ -348,7 +357,7 @@ export const VoiceCommanderPanel = memo(function VoiceCommanderPanel({
               onClick={() => setMode("always_on")}
               data-testid="commander-mode-always-on"
               className={cn(
-                "rounded px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer",
+                "rounded-full px-2 py-0.5 text-[10px] font-medium transition-colors cursor-pointer",
                 mode === "always_on"
                   ? "bg-[var(--surface-elevated)] text-[var(--text)] shadow-2xs"
                   : "text-[var(--text-subtle)] hover:text-[var(--text)]",
@@ -359,82 +368,6 @@ export const VoiceCommanderPanel = memo(function VoiceCommanderPanel({
           </div>
         </div>
       </header>
-
-      {/* Primary Voice Control Block */}
-      <div className="shrink-0 border-b border-[var(--border)] bg-[var(--surface)]/60 px-3.5 py-2.5 space-y-1.5">
-        {mode === "ptt" ? (
-          <button
-            type="button"
-            data-testid="commander-ptt-button"
-            aria-label="Hold to Talk"
-            aria-pressed={isHoldingPtt}
-            {...pttButtonHandlers}
-            className={cn(
-              "flex w-full items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs font-medium transition-colors select-none cursor-pointer",
-              isHoldingPtt || isVoiceActive
-                ? "border-[var(--ring)] bg-[var(--bg-subtle)] text-[var(--text)] ring-1 ring-[var(--ring)]/40"
-                : "border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)] hover:border-[var(--border-strong)]",
-            )}
-          >
-            <span className="flex items-center gap-2">
-              <Mic
-                className={cn(
-                  "h-3.5 w-3.5 shrink-0",
-                  isHoldingPtt || isVoiceActive
-                    ? "text-[var(--success)]"
-                    : "text-[var(--text-muted)]",
-                )}
-                aria-hidden="true"
-              />
-              <span>
-                {isHoldingPtt || isVoiceActive ? "Listening… Release to stop" : "Hold to Talk"}
-              </span>
-            </span>
-            <kbd className="rounded border border-[var(--border)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10px] font-normal text-[var(--text-subtle)]">
-              Alt+Space
-            </kbd>
-          </button>
-        ) : (
-          <button
-            type="button"
-            data-testid="commander-always-on-toggle"
-            aria-pressed={isVoiceActive}
-            onClick={toggleAlwaysOnCall}
-            className={cn(
-              "flex w-full items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs font-medium transition-colors cursor-pointer",
-              isVoiceActive
-                ? "border-[var(--border-strong)] bg-[var(--surface-elevated)] text-[var(--text)] ring-1 ring-[var(--ring)]/30"
-                : "border-[var(--border)] bg-[var(--bg-subtle)] text-[var(--text-muted)] hover:border-[var(--border-strong)] hover:text-[var(--text)]",
-            )}
-          >
-            <span className="flex items-center gap-2">
-              {isVoiceActive ? (
-                <Radio className="h-3.5 w-3.5 shrink-0 text-[var(--success)]" aria-hidden="true" />
-              ) : (
-                <MicOff
-                  className="h-3.5 w-3.5 shrink-0 text-[var(--text-subtle)]"
-                  aria-hidden="true"
-                />
-              )}
-              <span>
-                {isVoiceActive ? "Always-On active · Click to pause" : "Always-On paused · Resume"}
-              </span>
-            </span>
-            <span className="font-mono text-[10px] uppercase tracking-wider text-[var(--text-subtle)]">
-              {isVoiceActive ? "Live" : "Off"}
-            </span>
-          </button>
-        )}
-
-        {voiceError && (
-          <div
-            role="alert"
-            className="rounded-md border border-red-500/35 bg-red-500/10 px-2.5 py-1 text-[11px] text-[var(--danger)]"
-          >
-            {voiceError}
-          </div>
-        )}
-      </div>
 
       {/* Unified Chronological Voice + Chat Feed */}
       <CommanderFeed
@@ -457,84 +390,162 @@ export const VoiceCommanderPanel = memo(function VoiceCommanderPanel({
         }
       />
 
-      {/* Bottom Multiline Composer */}
-      <div className="shrink-0 border-t border-[var(--border)] bg-[var(--surface)] px-3 py-2.5">
-        {activeWorkspacePath && (
+      {/* Bottom Dock: Signature Clea Avatar Hold-to-Talk Orb + Message Clea Input */}
+      <div className="shrink-0 border-t border-[var(--border)] bg-[var(--bg-subtle)]/55 px-3.5 py-3 space-y-2">
+        {voiceError && (
           <div
-            title={activeWorkspacePath}
-            className="mb-1.5 flex items-center gap-1.5 px-0.5 text-[10px] text-[var(--text-subtle)]"
+            role="alert"
+            className="rounded-xl border border-red-500/35 bg-[var(--danger-soft)] px-3 py-1.5 text-[11px] text-[var(--danger)]"
           >
-            <Folder className="h-3 w-3 shrink-0" aria-hidden="true" />
-            <span className="truncate font-mono">{workspaceBasename(activeWorkspacePath)}</span>
+            {voiceError}
           </div>
         )}
 
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            handleSend();
-          }}
-          className="flex flex-col gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--bg)] p-1.5 focus-within:border-[var(--border-strong)]"
-        >
-          <textarea
-            ref={textareaRef}
-            rows={1}
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            onKeyDown={handleKeyDown}
-            onPaste={handlePaste}
-            placeholder="Ask Clea or command agents..."
-            aria-label="Ask Clea or command agents"
-            className="max-h-32 min-h-[34px] w-full resize-none bg-transparent px-2 py-1.5 text-xs leading-relaxed text-[var(--text)] placeholder:text-[var(--text-subtle)] focus:outline-none"
-          />
-
-          <div className="flex items-center justify-between gap-1 px-0.5">
-            <div className="flex items-center gap-1">
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                onClick={() => dropzoneRef.current?.openFilePicker()}
-                aria-label="Attach files"
-                title="Attach files (PDF, code, TXT, images)"
-                className="h-7 w-7"
-              >
-                <Paperclip className="h-3.5 w-3.5" aria-hidden="true" />
-              </Button>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                onClick={toggleAlwaysOn}
-                aria-label={
-                  mode === "always_on" ? "Disable Always-On voice" : "Enable Always-On voice"
-                }
-                aria-pressed={mode === "always_on"}
-                title={mode === "always_on" ? "Switch to Push-to-Talk" : "Toggle Always-On voice"}
-                className={cn(
-                  "h-7 w-7",
-                  mode === "always_on" && "bg-[var(--bg-subtle)] text-[var(--text)]",
-                )}
-              >
-                {mode === "always_on" ? (
-                  <Mic className="h-3.5 w-3.5 text-[var(--success)]" aria-hidden="true" />
-                ) : (
-                  <Mic className="h-3.5 w-3.5" aria-hidden="true" />
-                )}
-              </Button>
-            </div>
-
-            <Button
-              type="submit"
-              size="icon"
-              disabled={!canSend}
-              aria-label="Send command"
-              className="h-7 w-7 shrink-0 rounded-lg"
+        <div className="flex items-end gap-3">
+          {/* Iconic Clea Avatar Voice Control */}
+          {mode === "ptt" ? (
+            <button
+              type="button"
+              data-testid="commander-ptt-button"
+              aria-label="Hold to Talk"
+              aria-pressed={isHoldingPtt}
+              title="Hold to talk (Alt+Space)"
+              {...pttButtonHandlers}
+              className="group flex shrink-0 flex-col items-center gap-1 select-none cursor-pointer focus-visible:outline-none"
             >
-              <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
-            </Button>
+              <span
+                className={cn(
+                  "flex h-11 w-11 items-center justify-center rounded-full p-[2px] transition-transform duration-150 group-active:scale-95",
+                  orbActive ? "clea-sunset-ring-active" : "clea-sunset-ring",
+                  orbAnimClass(displayState, orbActive),
+                )}
+              >
+                <CleaAvatarImg className="h-full w-full rounded-full overflow-hidden bg-[var(--bg)]" />
+              </span>
+              <span
+                className={cn(
+                  "text-[10px] font-medium leading-none transition-colors",
+                  orbActive ? "text-[var(--success)]" : "text-[var(--text-muted)]",
+                )}
+              >
+                {orbActive ? "Listening…" : "Hold to talk"}
+              </span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              data-testid="commander-always-on-toggle"
+              aria-pressed={isVoiceActive}
+              onClick={toggleAlwaysOnCall}
+              title={isVoiceActive ? "Click to pause Always-On" : "Click to resume Always-On"}
+              className="group flex shrink-0 flex-col items-center gap-1 select-none cursor-pointer focus-visible:outline-none"
+            >
+              <span
+                className={cn(
+                  "flex h-11 w-11 items-center justify-center rounded-full p-[2px] transition-transform duration-150 group-active:scale-95",
+                  isVoiceActive
+                    ? "clea-sunset-ring-active"
+                    : "border border-[var(--border-strong)] bg-[var(--surface)] opacity-75 group-hover:opacity-100",
+                  orbAnimClass(displayState, isVoiceActive),
+                )}
+              >
+                <CleaAvatarImg className="h-full w-full rounded-full overflow-hidden bg-[var(--bg)]" />
+              </span>
+              <span
+                className={cn(
+                  "max-w-[78px] text-center text-[10px] font-medium leading-tight",
+                  isVoiceActive ? "text-[var(--success)]" : "text-[var(--text-subtle)]",
+                )}
+              >
+                {isVoiceActive ? "Always-On active" : "Always-On paused"}
+              </span>
+            </button>
+          )}
+
+          {/* Sleek Rounded Composer */}
+          <div className="flex min-w-0 flex-1 flex-col gap-1">
+            {activeWorkspacePath && (
+              <div
+                title={activeWorkspacePath}
+                className="flex items-center gap-1.5 px-1 text-[10px] text-[var(--text-subtle)]"
+              >
+                <Folder className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                <span className="truncate">{workspaceBasename(activeWorkspacePath)}</span>
+              </div>
+            )}
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                handleSend();
+              }}
+              className="flex min-w-0 flex-1 flex-col gap-1 rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 transition-colors focus-within:border-[var(--accent-border)]"
+            >
+              <textarea
+                ref={textareaRef}
+                rows={1}
+                value={draft}
+                onChange={(e) => setDraft(e.target.value)}
+                onKeyDown={handleKeyDown}
+                onPaste={handlePaste}
+                placeholder="Message Clea…"
+                aria-label="Ask Clea or command agents"
+                className="max-h-28 min-h-[30px] w-full resize-none bg-transparent px-1 py-1 text-xs leading-relaxed text-[var(--text)] placeholder:text-[var(--text-subtle)] focus:outline-none"
+              />
+
+              <div className="flex items-center justify-between gap-1">
+                <div className="flex items-center gap-0.5">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    onClick={() => dropzoneRef.current?.openFilePicker()}
+                    aria-label="Attach files"
+                    title="Attach files (PDF, code, TXT, images)"
+                    className="h-6.5 w-6.5 rounded-lg"
+                  >
+                    <Paperclip className="h-3.5 w-3.5" aria-hidden="true" />
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    onClick={toggleAlwaysOn}
+                    aria-label={
+                      mode === "always_on" ? "Disable Always-On voice" : "Enable Always-On voice"
+                    }
+                    aria-pressed={mode === "always_on"}
+                    title={
+                      mode === "always_on" ? "Switch to Hold to talk" : "Switch to Always-On voice"
+                    }
+                    className={cn(
+                      "h-6.5 w-6.5 rounded-lg",
+                      mode === "always_on" && "bg-[var(--accent-soft)] text-[var(--accent)]",
+                    )}
+                  >
+                    <Mic
+                      className={cn(
+                        "h-3.5 w-3.5",
+                        mode === "always_on" && isVoiceActive && "text-[var(--success)]",
+                      )}
+                      aria-hidden="true"
+                    />
+                  </Button>
+                </div>
+
+                <Button
+                  type="submit"
+                  size="icon"
+                  disabled={!canSend}
+                  aria-label="Send command"
+                  className="h-6.5 w-6.5 shrink-0 rounded-full"
+                >
+                  <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
+                </Button>
+              </div>
+            </form>
           </div>
-        </form>
+        </div>
       </div>
     </aside>
   );

@@ -52,12 +52,12 @@ export function SettingsView() {
   };
 
   return (
-    <section aria-label="Settings" className="flex h-full flex-col">
-      <header className="flex items-center justify-between border-b border-[var(--border)] px-6 py-3">
+    <section aria-label="Settings" className="flex h-full flex-col bg-[var(--bg)]">
+      <header className="flex h-14 shrink-0 items-center justify-between border-b border-[var(--border)] px-6">
         <div>
-          <h1 className="text-sm font-medium text-[var(--text)]">Settings</h1>
-          <p className="text-xs text-[var(--text-subtle)]">
-            Daemon status, active model, and permission policies (read-only, no secrets).
+          <h1 className="text-[15px] font-semibold tracking-tight text-[var(--text)]">Settings</h1>
+          <p className="text-[11px] text-[var(--text-subtle)]">
+            Appearance, startup, active model, and safety rules.
           </p>
         </div>
         <Button
@@ -194,7 +194,7 @@ export function SettingsView() {
                 return (
                   <div
                     key={item.tier}
-                    className="rounded-md border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-2"
+                    className="rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)] px-3.5 py-2.5"
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-mono text-[var(--text)]">{item.tier}</span>
@@ -219,7 +219,7 @@ export function SettingsView() {
               {settings?.tools.map((tool) => (
                 <div
                   key={tool.name}
-                  className="rounded-md border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-2"
+                  className="rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)] px-3.5 py-2.5"
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-mono font-medium text-[var(--text)]">{tool.name}</span>

@@ -9,6 +9,7 @@ import {
   Wrench,
 } from "lucide-react";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { CleaAvatarImg } from "@/components/ui/clea-avatar-img";
 import { ApprovalCard } from "@/features/approvals/ApprovalCard";
 import { MarkdownContent } from "@/features/chat/MarkdownContent";
 import { cn } from "@/lib/utils";
@@ -104,9 +105,9 @@ function extractAgentActionMeta(call: ToolCallItem): AgentActionMeta {
     case "harness_spawn_agent":
       verb =
         call.status === "running"
-          ? "Spawning"
+          ? "Starting"
           : call.status === "error"
-            ? "Spawn failed"
+            ? "Start failed"
             : "Spawned";
       break;
     case "harness_message_agent":
@@ -172,7 +173,7 @@ const AgentActionPill = memo(function AgentActionPill({
   const meta = useMemo(() => extractAgentActionMeta(call), [call]);
   const icon =
     meta.status === "running" ? (
-      <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[var(--ring)]" aria-hidden="true" />
+      <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[var(--accent)]" aria-hidden="true" />
     ) : meta.status === "error" ? (
       <AlertCircle className="h-3 w-3 shrink-0 text-[var(--danger)]" aria-hidden="true" />
     ) : (
@@ -187,12 +188,12 @@ const AgentActionPill = memo(function AgentActionPill({
         data-testid={`commander-agent-pill-${targetRunId}`}
         data-tool-name={meta.toolName}
         onClick={() => onFocusAgent(targetRunId)}
-        title={`Focus agent ${meta.label} (${targetRunId})`}
-        className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--surface-elevated)] px-2 py-1 text-[11px] text-[var(--text)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+        title={`Open ${meta.label}`}
+        className="inline-flex max-w-full items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface-elevated)] px-2.5 py-1 text-[11px] text-[var(--text)] transition-colors hover:border-[var(--accent-border)] hover:bg-[var(--accent-soft)] cursor-pointer"
       >
         {icon}
         <span className="shrink-0 font-medium">{meta.verb}</span>
-        <span className="truncate max-w-[150px] text-[var(--text-muted)]">{meta.label}</span>
+        <span className="max-w-[150px] truncate text-[var(--text-muted)]">{meta.label}</span>
         <ArrowUpRight className="h-3 w-3 shrink-0 text-[var(--text-subtle)]" aria-hidden="true" />
       </button>
     );
@@ -201,27 +202,27 @@ const AgentActionPill = memo(function AgentActionPill({
   return (
     <span
       data-tool-name={meta.toolName}
-      className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--bg-subtle)] px-2 py-1 text-[11px] text-[var(--text-muted)]"
+      className="inline-flex max-w-full items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)] px-2.5 py-1 text-[11px] text-[var(--text-muted)]"
     >
       {icon}
       <span className="shrink-0 font-medium text-[var(--text)]">{meta.verb}</span>
-      <span className="truncate max-w-[150px]">{meta.label}</span>
+      <span className="max-w-[150px] truncate">{meta.label}</span>
     </span>
   );
 });
 
 const CompactToolChip = memo(function CompactToolChip({ call }: { call: ToolCallItem }) {
   return (
-    <span className="inline-flex items-center gap-1 rounded border border-[var(--border)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] text-[var(--text-subtle)]">
+    <span className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[10px] text-[var(--text-subtle)]">
       {call.status === "running" ? (
-        <Loader2 className="h-2.5 w-2.5 animate-spin text-[var(--text-muted)]" aria-hidden="true" />
+        <Loader2 className="h-2.5 w-2.5 animate-spin text-[var(--accent)]" aria-hidden="true" />
       ) : call.status === "error" ? (
         <AlertCircle className="h-2.5 w-2.5 text-[var(--danger)]" aria-hidden="true" />
       ) : (
         <CheckCircle2 className="h-2.5 w-2.5 text-[var(--success)]" aria-hidden="true" />
       )}
       <Wrench className="h-2.5 w-2.5 opacity-60" aria-hidden="true" />
-      <span className="truncate max-w-[140px] font-mono">{call.name}</span>
+      <span className="max-w-[140px] truncate font-mono">{call.name}</span>
     </span>
   );
 });
@@ -238,7 +239,7 @@ const ChatFeedRow = memo(function ChatFeedRow({
   if (msg.role === "user") {
     return (
       <div data-testid={`commander-chat-row-${msg.id}`} className="flex justify-end">
-        <div className="max-w-[88%] rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-2 text-xs leading-relaxed text-[var(--text)]">
+        <div className="max-w-[85%] rounded-2xl border border-[var(--border)] bg-[var(--surface-elevated)] px-3.5 py-2 text-xs leading-relaxed text-[var(--text)]">
           <p className="whitespace-pre-wrap break-words">{msg.content}</p>
         </div>
       </div>
@@ -249,63 +250,63 @@ const ChatFeedRow = memo(function ChatFeedRow({
   const otherCalls = msg.toolCalls.filter((tc) => !isHarnessAgentTool(tc.name));
 
   return (
-    <div data-testid={`commander-chat-row-${msg.id}`} className="space-y-1.5">
-      <div className="flex items-center gap-1.5 text-[10px] font-medium uppercase tracking-wider text-[var(--text-subtle)]">
-        <span>Clea</span>
+    <div data-testid={`commander-chat-row-${msg.id}`} className="flex items-start gap-2.5">
+      <CleaAvatarImg className="mt-0.5 h-6 w-6 shrink-0 rounded-full overflow-hidden ring-1 ring-[var(--accent)]/60" />
+
+      <div className="min-w-0 flex-1 space-y-2">
+        {msg.content ? (
+          <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2.5 [&_div.clea-markdown]:text-xs [&_div.clea-markdown]:leading-relaxed">
+            <MarkdownContent content={msg.content} />
+          </div>
+        ) : msg.streaming ? (
+          <div
+            className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs text-[var(--text-subtle)]"
+            aria-live="polite"
+          >
+            <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--accent)]" />
+            <span>Thinking…</span>
+          </div>
+        ) : null}
+
+        {agentCalls.length > 0 && (
+          <div className="flex flex-wrap gap-1.5" data-testid="commander-agent-pills">
+            {agentCalls.map((call) => (
+              <AgentActionPill key={call.callId} call={call} onFocusAgent={onFocusAgent} />
+            ))}
+          </div>
+        )}
+
+        {otherCalls.length > 0 && (
+          <div className="flex flex-wrap gap-1">
+            {otherCalls.map((call) => (
+              <CompactToolChip key={call.callId} call={call} />
+            ))}
+          </div>
+        )}
+
+        {msg.approvals.length > 0 && (
+          <div className="space-y-1.5" data-testid="commander-inline-approvals">
+            {msg.approvals.map((approval) => (
+              <ApprovalCard
+                key={approval.approvalId}
+                approval={approval}
+                onRespond={(approvalId, decision) => {
+                  onRespondApproval?.(approvalId, decision);
+                }}
+              />
+            ))}
+          </div>
+        )}
+
+        {msg.error && (
+          <div
+            role="alert"
+            className="rounded-xl border border-red-500/35 bg-[var(--danger-soft)] px-3 py-2 text-xs text-[var(--danger)]"
+          >
+            {msg.error}
+          </div>
+        )}
       </div>
-
-      {agentCalls.length > 0 && (
-        <div className="flex flex-wrap gap-1.5" data-testid="commander-agent-pills">
-          {agentCalls.map((call) => (
-            <AgentActionPill key={call.callId} call={call} onFocusAgent={onFocusAgent} />
-          ))}
-        </div>
-      )}
-
-      {otherCalls.length > 0 && (
-        <div className="flex flex-wrap gap-1">
-          {otherCalls.map((call) => (
-            <CompactToolChip key={call.callId} call={call} />
-          ))}
-        </div>
-      )}
-
-      {msg.approvals.length > 0 && (
-        <div className="space-y-1.5" data-testid="commander-inline-approvals">
-          {msg.approvals.map((approval) => (
-            <ApprovalCard
-              key={approval.approvalId}
-              approval={approval}
-              onRespond={(approvalId, decision) => {
-                onRespondApproval?.(approvalId, decision);
-              }}
-            />
-          ))}
-        </div>
-      )}
-
-      {msg.content ? (
-        <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 [&_div.clea-markdown]:text-xs [&_div.clea-markdown]:leading-relaxed">
-          <MarkdownContent content={msg.content} />
-        </div>
-      ) : msg.streaming ? (
-        <div
-          className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs text-[var(--text-subtle)]"
-          aria-live="polite"
-        >
-          <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--text-muted)]" />
-          <span>Thinking…</span>
-        </div>
-      ) : null}
-
-      {msg.error && (
-        <div
-          role="alert"
-          className="rounded-lg border border-red-500/35 bg-red-500/10 px-2.5 py-1.5 text-xs text-[var(--danger)]"
-        >
-          {msg.error}
-        </div>
-      )}
     </div>
   );
 });
@@ -326,12 +327,12 @@ const VoiceFeedRow = memo(function VoiceFeedRow({
       <div data-testid={`commander-voice-row-${rowKey}`} className="flex flex-col items-end gap-1">
         <div className="flex items-center gap-1 text-[10px] text-[var(--text-subtle)]">
           <Mic className="h-2.5 w-2.5" aria-hidden="true" />
-          <span>You · Voice</span>
+          <span>You</span>
           {timeLabel && <span>· {timeLabel}</span>}
         </div>
         <div
           className={cn(
-            "max-w-[88%] rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-2 text-xs leading-relaxed text-[var(--text)]",
+            "max-w-[85%] rounded-2xl border border-[var(--border)] bg-[var(--surface-elevated)] px-3.5 py-2 text-xs leading-relaxed text-[var(--text)]",
             isPartial && "italic opacity-80",
           )}
         >
@@ -342,19 +343,22 @@ const VoiceFeedRow = memo(function VoiceFeedRow({
   }
 
   return (
-    <div data-testid={`commander-voice-row-${rowKey}`} className="space-y-1">
-      <div className="flex items-center gap-1 text-[10px] font-medium uppercase tracking-wider text-[var(--text-subtle)]">
-        <Volume2 className="h-2.5 w-2.5" aria-hidden="true" />
-        <span>Clea · Voice</span>
-        {timeLabel && <span className="normal-case">· {timeLabel}</span>}
-      </div>
-      <div
-        className={cn(
-          "rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs leading-relaxed text-[var(--text)]",
-          isPartial && "italic opacity-80",
-        )}
-      >
-        <p className="whitespace-pre-wrap break-words">{entry.text}</p>
+    <div data-testid={`commander-voice-row-${rowKey}`} className="flex items-start gap-2.5">
+      <CleaAvatarImg className="mt-0.5 h-6 w-6 shrink-0 rounded-full overflow-hidden ring-1 ring-[var(--accent)]/60" />
+      <div className="min-w-0 flex-1 space-y-1">
+        <div className="flex items-center gap-1 text-[10px] text-[var(--text-subtle)]">
+          <Volume2 className="h-2.5 w-2.5" aria-hidden="true" />
+          <span>Voice</span>
+          {timeLabel && <span>· {timeLabel}</span>}
+        </div>
+        <div
+          className={cn(
+            "rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2 text-xs leading-relaxed text-[var(--text)]",
+            isPartial && "italic opacity-80",
+          )}
+        >
+          <p className="whitespace-pre-wrap break-words">{entry.text}</p>
+        </div>
       </div>
     </div>
   );
@@ -420,8 +424,7 @@ export const CommanderFeed = memo(function CommanderFeed({
     return { nextSeq: seq, orderByKey: initial };
   });
 
-  // Record arrival order for newly appearing chat messages or voice transcripts during render
-  // (React 19 supported pattern; avoids ref mutation during render and effect cascades).
+  // Record arrival order for newly appearing chat messages or voice transcripts during render.
   const missingKeys: string[] = [];
   for (const msg of messages) {
     const k = `chat:${msg.id}`;
@@ -480,15 +483,15 @@ export const CommanderFeed = memo(function CommanderFeed({
     return (
       <div
         data-testid="commander-feed-empty"
-        className="flex flex-1 flex-col items-center justify-center px-5 py-8 text-center"
+        className="flex flex-1 flex-col items-center justify-center px-6 py-8 text-center"
       >
-        <div className="mb-2.5 flex h-9 w-9 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface)] text-[var(--text-muted)]">
-          <Mic className="h-4 w-4" aria-hidden="true" />
+        <div className="clea-sunset-ring mb-3.5 rounded-full p-[2px]">
+          <CleaAvatarImg className="h-12 w-12 rounded-full overflow-hidden bg-[var(--bg)]" />
         </div>
-        <p className="text-xs font-medium text-[var(--text)]">Ready for commands</p>
-        <p className="mt-1 max-w-[230px] text-[11px] leading-relaxed text-[var(--text-subtle)]">
-          Hold Push-to-Talk, press <span className="font-mono">Alt+Space</span>, or type below to
-          spawn and direct agents.
+        <p className="text-sm font-medium text-[var(--text)]">Clea is ready</p>
+        <p className="mt-1.5 max-w-[230px] text-xs leading-relaxed text-[var(--text-muted)]">
+          Hold to talk, press <span className="font-mono text-[11px]">Alt+Space</span>, or type
+          below to start and guide agents.
         </p>
       </div>
     );
@@ -497,7 +500,7 @@ export const CommanderFeed = memo(function CommanderFeed({
   return (
     <div
       data-testid="commander-feed"
-      className="flex-1 overflow-y-auto px-3.5 py-3 space-y-3"
+      className="flex-1 space-y-3.5 overflow-y-auto px-4 py-4"
       aria-label="Commander conversation feed"
     >
       {unifiedItems.map((item) =>

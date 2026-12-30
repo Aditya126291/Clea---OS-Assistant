@@ -735,7 +735,16 @@ export type Goal1 = string;
 export type Title4 = string | null;
 export type WorkspacePath = string | null;
 export type Adapter =
-  "clea_local" | "antigravity" | "antigravity_ssh" | "claude_code" | "codex" | "gemini_cli" | "opencode";
+  ("clea_local" | "antigravity" | "antigravity_ssh" | "claude_code" | "codex" | "gemini_cli" | "opencode") | null;
+export type Effort = ("none" | "low" | "medium" | "high" | "xhigh" | "max") | null;
+export type Model = string | null;
+export type JsonSchema =
+  | {
+      [k: string]: unknown | undefined;
+    }
+  | string
+  | null;
+export type GoalMode = "auto" | "text_only" | "workspace_mutation" | "desktop_action";
 export type Name2 = string;
 export type Path = string | null;
 export type MimeType1 = string;
@@ -1053,6 +1062,9 @@ export type Status3 =
   "queued" | "running" | "awaiting_approval" | "awaiting_plan" | "paused" | "succeeded" | "failed" | "cancelled";
 export type Adapter1 =
   ("clea_local" | "antigravity" | "antigravity_ssh" | "claude_code" | "codex" | "gemini_cli" | "opencode") | null;
+export type ActiveModel = string | null;
+export type Effort1 = ("none" | "low" | "medium" | "high" | "xhigh" | "max") | null;
+export type GoalMode1 = ("auto" | "text_only" | "workspace_mutation" | "desktop_action") | null;
 export type CliSessionId = string | null;
 export type InteractionMode2 = "plan" | "execute";
 export type PermissionMode2 = "supervised" | "auto_workspace_edits" | "auto_safe" | "full_access";
@@ -1063,6 +1075,8 @@ export type MaxSteps3 = number;
 export type InputTokens1 = number;
 export type OutputTokens1 = number;
 export type CloudTokens = number;
+export type LastHopInputTokens = number;
+export type LastHopOutputTokens = number;
 export type LocalCeilingTokens = number;
 export type LocalContextWindow = number;
 export type GoalVerified1 = boolean | null;
@@ -1074,7 +1088,8 @@ export type VerificationScope =
   | "ui_element_delta"
   | "in_app_view"
   | "browser_dom"
-  | "mcp";
+  | "mcp"
+  | "text_response";
 export type Summary1 = string;
 export type Error2 = string | null;
 export type UpdatedAt2 = string;
@@ -1135,6 +1150,7 @@ export type VerificationScope1 =
       | "in_app_view"
       | "browser_dom"
       | "mcp"
+      | "text_response"
     )
   | null;
 export type DurationMs1 = number | null;
@@ -1309,7 +1325,7 @@ export type UndoWindowSeconds1 = number;
 export type RestoredCount = number;
 export type SessionIds1 = string[];
 export type Provider = string;
-export type Model = string;
+export type Model1 = string;
 export type Host = string;
 export type Port = number;
 export type ApprovalTimeoutSeconds = number;
@@ -1484,6 +1500,7 @@ export type VerificationScope2 =
       | "in_app_view"
       | "browser_dom"
       | "mcp"
+      | "text_response"
     )
   | null;
 export type GoalVerified3 = boolean | null;
@@ -1512,6 +1529,7 @@ export type VerificationScope3 =
       | "in_app_view"
       | "browser_dom"
       | "mcp"
+      | "text_response"
     )
   | null;
 export type GoalVerified4 = boolean | null;
@@ -1585,6 +1603,7 @@ export type VerificationScope4 =
       | "in_app_view"
       | "browser_dom"
       | "mcp"
+      | "text_response"
     )
   | null;
 export type GoalVerified5 = boolean | null;
@@ -1615,6 +1634,7 @@ export type VerificationScope5 =
       | "in_app_view"
       | "browser_dom"
       | "mcp"
+      | "text_response"
     )
   | null;
 export type GoalVerified6 = boolean | null;
@@ -1720,6 +1740,7 @@ export type VerificationScope6 =
       | "in_app_view"
       | "browser_dom"
       | "mcp"
+      | "text_response"
     )
   | null;
 export type GoalVerified7 = boolean | null;
@@ -1770,6 +1791,7 @@ export type VerificationScope7 =
       | "in_app_view"
       | "browser_dom"
       | "mcp"
+      | "text_response"
     )
   | null;
 export type GoalVerified8 = boolean | null;
@@ -1856,6 +1878,7 @@ export type VerificationScope8 =
       | "in_app_view"
       | "browser_dom"
       | "mcp"
+      | "text_response"
     )
   | null;
 export type GoalVerified9 = boolean | null;
@@ -1914,6 +1937,7 @@ export type VerificationScope9 =
       | "in_app_view"
       | "browser_dom"
       | "mcp"
+      | "text_response"
     )
   | null;
 export type GoalVerified10 = boolean | null;
@@ -1938,7 +1962,7 @@ export type PhysicalY1 = number | null;
 export type Confidence2 = number | null;
 export type MinConfidence = number | null;
 export type Reason15 = string | null;
-export type Model1 = string | null;
+export type Model2 = string | null;
 export type WindowTitle8 = string | null;
 export type Hwnd5 = number | null;
 export type ActiveHwnd1 = number | null;
@@ -1970,6 +1994,7 @@ export type VerificationScope10 =
       | "in_app_view"
       | "browser_dom"
       | "mcp"
+      | "text_response"
     )
   | null;
 export type GoalVerified11 = boolean | null;
@@ -2011,7 +2036,8 @@ export type VerificationScope11 =
   | "ui_element_delta"
   | "in_app_view"
   | "browser_dom"
-  | "mcp";
+  | "mcp"
+  | "text_response";
 export type Summary4 = string;
 export type StepsTaken1 = number;
 export type UsedTiers = string[];
@@ -2045,6 +2071,9 @@ export type Status33 =
   "queued" | "running" | "awaiting_approval" | "awaiting_plan" | "paused" | "succeeded" | "failed" | "cancelled";
 export type Adapter2 =
   "clea_local" | "antigravity" | "antigravity_ssh" | "claude_code" | "codex" | "gemini_cli" | "opencode";
+export type ActiveModel1 = string | null;
+export type Effort2 = ("none" | "low" | "medium" | "high" | "xhigh" | "max") | null;
+export type GoalMode2 = "auto" | "text_only" | "workspace_mutation" | "desktop_action";
 export type CliSessionId1 = string | null;
 export type Attachments2 = HarnessAttachment[];
 export type InteractionMode3 = "plan" | "execute";
@@ -2066,10 +2095,13 @@ export type VerificationScope12 =
   | "ui_element_delta"
   | "in_app_view"
   | "browser_dom"
-  | "mcp";
+  | "mcp"
+  | "text_response";
 export type InputTokens2 = number;
 export type OutputTokens2 = number;
 export type CloudTokens1 = number;
+export type LastHopInputTokens1 = number;
+export type LastHopOutputTokens1 = number;
 export type LatestSeq = number;
 export type Summary5 = string;
 export type Error18 = string | null;
@@ -2175,6 +2207,8 @@ export type HarnessRunStatus =
   "queued" | "running" | "awaiting_approval" | "awaiting_plan" | "paused" | "succeeded" | "failed" | "cancelled";
 export type HarnessApprovalScope = "once" | "session_workspace";
 export type HarnessCommandStream = "stdout" | "stderr";
+export type HarnessEffortLevel = "none" | "low" | "medium" | "high" | "xhigh" | "max";
+export type HarnessGoalMode = "auto" | "text_only" | "workspace_mutation" | "desktop_action";
 export type HarnessItemKind =
   | "user_goal"
   | "plan"
@@ -2233,6 +2267,8 @@ export interface CleaProtocolSchema {
   harness_run_status: HarnessRunStatus;
   harness_approval_scope: HarnessApprovalScope;
   harness_command_stream: HarnessCommandStream;
+  harness_effort_level: HarnessEffortLevel;
+  harness_goal_mode: HarnessGoalMode;
   harness_item_kind: HarnessItemKind;
   voice_state: VoiceState3;
   call_state: CallState5;
@@ -3318,6 +3354,10 @@ export interface HarnessRunCreateParams {
   title?: Title4;
   workspace_path?: WorkspacePath;
   adapter?: Adapter;
+  effort?: Effort;
+  model?: Model;
+  json_schema?: JsonSchema;
+  goal_mode?: GoalMode;
   attachments?: Attachments;
   interaction_mode?: InteractionMode;
   permission_mode?: PermissionMode;
@@ -3781,6 +3821,9 @@ export interface HarnessRunUpdatedData {
   seq?: Seq;
   status?: Status3;
   adapter?: Adapter1;
+  active_model?: ActiveModel;
+  effort?: Effort1;
+  goal_mode?: GoalMode1;
   cli_session_id?: CliSessionId;
   interaction_mode?: InteractionMode2;
   permission_mode?: PermissionMode2;
@@ -3799,6 +3842,8 @@ export interface HarnessTokenBudget {
   input_tokens?: InputTokens1;
   output_tokens?: OutputTokens1;
   cloud_tokens?: CloudTokens;
+  last_hop_input_tokens?: LastHopInputTokens;
+  last_hop_output_tokens?: LastHopOutputTokens;
   local_ceiling_tokens?: LocalCeilingTokens;
   local_context_window?: LocalContextWindow;
 }
@@ -4209,7 +4254,7 @@ export interface ConversationUndoDeleteResult {
  */
 export interface SettingsGetResult {
   provider: Provider;
-  model: Model;
+  model: Model1;
   host: Host;
   port: Port;
   approval_timeout_seconds: ApprovalTimeoutSeconds;
@@ -4846,7 +4891,7 @@ export interface OsLocateVisualTargetResult {
   confidence?: Confidence2;
   min_confidence?: MinConfidence;
   reason?: Reason15;
-  model?: Model1;
+  model?: Model2;
   window_title?: WindowTitle8;
   hwnd?: Hwnd5;
   active_hwnd?: ActiveHwnd1;
@@ -4957,6 +5002,9 @@ export interface HarnessRunSummary {
   title: Title27;
   status?: Status33;
   adapter?: Adapter2;
+  active_model?: ActiveModel1;
+  effort?: Effort2;
+  goal_mode?: GoalMode2;
   cli_session_id?: CliSessionId1;
   attachments?: Attachments2;
   interaction_mode?: InteractionMode3;
@@ -4974,6 +5022,8 @@ export interface HarnessRunSummary {
   input_tokens?: InputTokens2;
   output_tokens?: OutputTokens2;
   cloud_tokens?: CloudTokens1;
+  last_hop_input_tokens?: LastHopInputTokens1;
+  last_hop_output_tokens?: LastHopOutputTokens1;
   latest_seq?: LatestSeq;
   summary?: Summary5;
   error?: Error18;

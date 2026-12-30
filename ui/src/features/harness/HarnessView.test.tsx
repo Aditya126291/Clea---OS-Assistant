@@ -165,8 +165,8 @@ describe("HarnessView & Cockpit integration", () => {
     expect(screen.queryByTestId("harness-app-shell")).toBeNull();
     expect(screen.queryByTestId("harness-inspector-panel")).toBeNull();
 
-    // Unobtrusive "Promote to Harness" pre-fills goal and switches to HarnessAppShell
-    fireEvent.click(screen.getByRole("button", { name: /Promote to Harness/i }));
+    // Unobtrusive "Hand off" pre-fills goal and switches to HarnessAppShell
+    fireEvent.click(screen.getByRole("button", { name: /Hand off/i }));
     expect(useCleaStore.getState().activeView).toBe("harness");
     expect(useHarnessStore.getState().draft.goal).toBe("Open browser and test checkout flow");
     expect(useHarnessStore.getState().draft.sourceChatSessionId).toBe("sess-chat-1");

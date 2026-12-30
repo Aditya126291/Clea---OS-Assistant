@@ -204,16 +204,25 @@ export function sanitizeSvg(rawSvg: string): string {
   return cleaned.trim();
 }
 
-const DEFAULT_SANITIZED_AVATAR_SVG = sanitizeSvg(rawDefaultAvatarSvg);
+let cachedDefaultSanitizedAvatarSvg: string | null = null;
+
+function getDefaultSanitizedAvatarSvg(): string {
+  if (cachedDefaultSanitizedAvatarSvg === null) {
+    cachedDefaultSanitizedAvatarSvg = sanitizeSvg(rawDefaultAvatarSvg);
+  }
+  return cachedDefaultSanitizedAvatarSvg;
+}
 
 export interface CleaAvatarProps extends HTMLAttributes<HTMLDivElement> {
   /** Optional raw SVG markup override (defaults to `/clea-avatar.svg`). */
   svgMarkup?: string;
+  /** Frame crop inside circular avatars: `"face"` zooms onto her face & sunset halo (default), `"full"` shows the whole SVG frame. */
+  framing?: "face" | "full";
 }
 
-export function CleaAvatar({ className, svgMarkup, ...props }: CleaAvatarProps) {
+export function CleaAvatar({ className, svgMarkup, framing = "face", ...props }: CleaAvatarProps) {
   const initialMarkup = useMemo(
-    () => (svgMarkup !== undefined ? sanitizeSvg(svgMarkup) : DEFAULT_SANITIZED_AVATAR_SVG),
+    () => (svgMarkup !== undefined ? sanitizeSvg(svgMarkup) : getDefaultSanitizedAvatarSvg()),
     [svgMarkup],
   );
   const [fetchedMarkup, setFetchedMarkup] = useState<string | null>(null);
@@ -251,6 +260,7 @@ export function CleaAvatar({ className, svgMarkup, ...props }: CleaAvatarProps) 
       aria-hidden="true"
       className={cn(
         "inline-flex shrink-0 items-center justify-center rounded-full overflow-hidden [&>svg]:block [&>svg]:h-full [&>svg]:w-full",
+        framing === "face" && "[&>svg]:scale-[1.62] [&>svg]:translate-y-[18%]",
         className,
       )}
       dangerouslySetInnerHTML={{ __html: html }}

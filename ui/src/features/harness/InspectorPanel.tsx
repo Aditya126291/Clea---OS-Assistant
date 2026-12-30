@@ -776,6 +776,81 @@ function ScreenRefsTabContent({ runId }: { runId: string }) {
   );
 }
 
+function formatRuntimeModelLabel(
+  adapter: string | undefined,
+  providerRoute: string,
+  activeModel: string | null | undefined,
+  localWindow: number,
+): { label: string; isLocal16k: boolean } {
+  const cleanModel = (activeModel ?? "").trim();
+  const routeLow = providerRoute.toLowerCase();
+  const isCloudRoute = routeLow.includes("cloud") || routeLow.includes("gemini");
+  const windowLabel = `${Math.max(1, Math.round(localWindow / 1024))}K Context`;
+
+  switch (adapter) {
+    case "antigravity":
+      return {
+        label:
+          cleanModel && cleanModel.toLowerCase() !== "agy"
+            ? `Antigravity (${cleanModel})`
+            : "Antigravity (agy)",
+        isLocal16k: false,
+      };
+    case "antigravity_ssh":
+      return {
+        label:
+          cleanModel && cleanModel.toLowerCase() !== "ssh" && cleanModel.toLowerCase() !== "agy"
+            ? `Antigravity SSH (${cleanModel})`
+            : "Antigravity (SSH · agy)",
+        isLocal16k: false,
+      };
+    case "claude_code":
+      return {
+        label:
+          cleanModel && cleanModel.toLowerCase() !== "claude"
+            ? `Claude Code (${cleanModel})`
+            : "Claude Code (claude)",
+        isLocal16k: false,
+      };
+    case "codex":
+      return {
+        label:
+          cleanModel && cleanModel.toLowerCase() !== "codex"
+            ? `Codex (${cleanModel})`
+            : "Codex (codex)",
+        isLocal16k: false,
+      };
+    case "gemini_cli":
+      return {
+        label:
+          cleanModel && cleanModel.toLowerCase() !== "gemini"
+            ? `Gemini CLI (${cleanModel})`
+            : "Gemini CLI (gemini)",
+        isLocal16k: false,
+      };
+    case "opencode":
+      return {
+        label:
+          cleanModel && cleanModel.toLowerCase() !== "opencode"
+            ? `OpenCode (${cleanModel})`
+            : "OpenCode (opencode)",
+        isLocal16k: false,
+      };
+    case "clea_local":
+    default:
+      if (isCloudRoute) {
+        return {
+          label: cleanModel ? `Gemini Cloud (${cleanModel})` : "Gemini Cloud",
+          isLocal16k: false,
+        };
+      }
+      return {
+        label: `${cleanModel || "qwen3.5:4b"} · ${windowLabel}`,
+        isLocal16k: true,
+      };
+  }
+}
+
 function ContextBudgetTabContent({ runId }: { runId: string }) {
   const run = useHarnessRun(runId);
   const budget = useHarnessTokenBudget(runId);
@@ -784,15 +859,27 @@ function ContextBudgetTabContent({ runId }: { runId: string }) {
   const inputTokens = budget?.input_tokens ?? run?.input_tokens ?? 0;
   const outputTokens = budget?.output_tokens ?? run?.output_tokens ?? 0;
   const cloudTokens = budget?.cloud_tokens ?? run?.cloud_tokens ?? 0;
+  const cumulativeTotal = inputTokens + outputTokens;
+  const lastHopInput = budget?.last_hop_input_tokens ?? run?.last_hop_input_tokens ?? 0;
+  const lastHopOutput = budget?.last_hop_output_tokens ?? run?.last_hop_output_tokens ?? 0;
+  const hasExplicitLastHop = lastHopInput > 0 || lastHopOutput > 0;
+  const effectiveContextInput = hasExplicitLastHop ? lastHopInput : inputTokens;
+  const effectiveContextOutput = hasExplicitLastHop ? lastHopOutput : outputTokens;
   const localCeiling = budget?.local_ceiling_tokens ?? DEFAULT_LOCAL_CEILING;
   const localWindow = budget?.local_context_window ?? DEFAULT_LOCAL_WINDOW;
 
-  const windowPct = Math.min(100, Math.round((inputTokens / Math.max(1, localWindow)) * 100));
+  const windowPct = Math.min(
+    100,
+    Math.round((effectiveContextInput / Math.max(1, localWindow)) * 100),
+  );
   const ceilingMarkerPct = Math.min(
     100,
     Math.round((localCeiling / Math.max(1, localWindow)) * 100),
   );
-  const ceilingPct = Math.min(100, Math.round((inputTokens / Math.max(1, localCeiling)) * 100));
+  const ceilingPct = Math.min(
+    100,
+    Math.round((effectiveContextInput / Math.max(1, localCeiling)) * 100),
+  );
   const barTone =
     ceilingPct >= 85
       ? "bg-[var(--danger)]"
@@ -803,6 +890,13 @@ function ContextBudgetTabContent({ runId }: { runId: string }) {
   const providerRoute = run?.provider_route || "local";
   const isCloudActive =
     providerRoute.toLowerCase().includes("cloud") || providerRoute.toLowerCase().includes("gemini");
+  const runtimeInfo = formatRuntimeModelLabel(
+    run?.adapter,
+    providerRoute,
+    run?.active_model,
+    localWindow,
+  );
+  const windowShort = `${Math.max(1, Math.round(localWindow / 1024))}K`;
   // Approximate cloud flash cost indicator ($0.15 / 1M blended estimate for quick glance)
   const estCloudUsd = ((cloudTokens / 1_000_000) * 0.15).toFixed(4);
 
@@ -813,47 +907,65 @@ function ContextBudgetTabContent({ runId }: { runId: string }) {
         className="rounded-lg border border-[var(--border)] bg-[var(--bg)] p-3 space-y-2.5"
       >
         <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5 font-medium text-[var(--text)]">
-            <Cpu className="h-3.5 w-3.5 text-[var(--ring)]" aria-hidden="true" />
-            <span>qwen3.5:4b · 16K Context</span>
+          <div
+            data-testid="inspector-runtime-label"
+            className="flex min-w-0 items-center gap-1.5 font-medium text-[var(--text)]"
+          >
+            <Cpu className="h-3.5 w-3.5 shrink-0 text-[var(--ring)]" aria-hidden="true" />
+            <span className="truncate">{runtimeInfo.label}</span>
           </div>
-          <Badge variant={ceilingPct >= 85 ? "danger" : ceilingPct >= 60 ? "warning" : "success"}>
-            {windowPct}% of 16K
-          </Badge>
+          {runtimeInfo.isLocal16k ? (
+            <Badge variant={ceilingPct >= 85 ? "danger" : ceilingPct >= 60 ? "warning" : "success"}>
+              {windowPct}% of {windowShort}
+            </Badge>
+          ) : (
+            <Badge variant="neutral">{formatTokenCount(effectiveContextInput)} hop</Badge>
+          )}
         </div>
 
-        <div
-          role="progressbar"
-          aria-label="Local 16K context utilization"
-          aria-valuemin={0}
-          aria-valuemax={localWindow}
-          aria-valuenow={Math.min(inputTokens, localWindow)}
-          aria-valuetext={`${formatTokenCount(inputTokens)} of ${formatTokenCount(localWindow)} tokens (${windowPct}%)`}
-          className="relative h-2 w-full overflow-hidden rounded-full border border-[var(--border)] bg-[var(--bg-subtle)]"
-        >
+        {runtimeInfo.isLocal16k && (
           <div
-            className={cn("h-full transition-all", barTone)}
-            style={{ width: `${windowPct}%` }}
-          />
-          <div
-            aria-hidden="true"
-            title={`Local prompt ceiling (${formatTokenCount(localCeiling)} tokens)`}
-            style={{ left: `${ceilingMarkerPct}%` }}
-            className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-[var(--text-subtle)]/70"
-          />
-        </div>
+            role="progressbar"
+            aria-label="Last-hop context utilization"
+            aria-valuemin={0}
+            aria-valuemax={localWindow}
+            aria-valuenow={Math.min(effectiveContextInput, localWindow)}
+            aria-valuetext={`${formatTokenCount(effectiveContextInput)} of ${formatTokenCount(localWindow)} tokens (${windowPct}%)`}
+            className="relative h-2 w-full overflow-hidden rounded-full border border-[var(--border)] bg-[var(--bg-subtle)]"
+          >
+            <div
+              className={cn("h-full transition-all", barTone)}
+              style={{ width: `${windowPct}%` }}
+            />
+            <div
+              aria-hidden="true"
+              title={`Local prompt ceiling (${formatTokenCount(localCeiling)} tokens)`}
+              style={{ left: `${ceilingMarkerPct}%` }}
+              className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-[var(--text-subtle)]/70"
+            />
+          </div>
+        )}
 
         <div className="grid grid-cols-2 gap-2 text-[11px]">
-          <div className="rounded border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5">
-            <div className="text-[10px] text-[var(--text-subtle)]">Input / Ceiling</div>
+          <div
+            data-testid="inspector-last-hop-tokens"
+            className="rounded border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5"
+          >
+            <div className="text-[10px] text-[var(--text-subtle)]">Last Hop Context</div>
             <div className="mt-0.5 font-mono font-medium text-[var(--text)]">
-              {formatTokenCount(inputTokens)} / {formatTokenCount(localCeiling)}
+              {runtimeInfo.isLocal16k
+                ? `${formatTokenCount(effectiveContextInput)} / ${formatTokenCount(localCeiling)}`
+                : `${formatTokenCount(effectiveContextInput)} in · ${formatTokenCount(effectiveContextOutput)} out`}
             </div>
           </div>
-          <div className="rounded border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5">
-            <div className="text-[10px] text-[var(--text-subtle)]">Output Tokens</div>
+          <div
+            data-testid="inspector-cumulative-tokens"
+            className="rounded border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5"
+          >
+            <div className="text-[10px] text-[var(--text-subtle)]">Cumulative Run Tokens</div>
             <div className="mt-0.5 font-mono font-medium text-[var(--text)]">
-              {formatTokenCount(outputTokens)}
+              {formatTokenCount(cumulativeTotal)} ({formatTokenCount(inputTokens)} in ·{" "}
+              {formatTokenCount(outputTokens)} out)
             </div>
           </div>
         </div>

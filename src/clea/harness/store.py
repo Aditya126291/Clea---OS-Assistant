@@ -39,6 +39,9 @@ _UPDATABLE_RUN_COLUMNS: frozenset[str] = frozenset(
         "title",
         "status",
         "adapter",
+        "active_model",
+        "effort",
+        "goal_mode",
         "cli_session_id",
         "attachments",
         "interaction_mode",
@@ -56,6 +59,8 @@ _UPDATABLE_RUN_COLUMNS: frozenset[str] = frozenset(
         "input_tokens",
         "output_tokens",
         "cloud_tokens",
+        "last_hop_input_tokens",
+        "last_hop_output_tokens",
         "summary",
         "error",
         "finished_at",
@@ -164,6 +169,10 @@ def _row_to_run_dict(row: sqlite3.Row) -> dict[str, Any]:
     keys = set(row.keys())
     raw_adapter = row["adapter"] if "adapter" in keys else "clea_local"
     adapter = str(raw_adapter or "clea_local").strip() or "clea_local"
+    active_model = row["active_model"] if "active_model" in keys else None
+    effort = row["effort"] if "effort" in keys else None
+    raw_goal_mode = row["goal_mode"] if "goal_mode" in keys else "auto"
+    goal_mode = str(raw_goal_mode or "auto").strip() or "auto"
     cli_session_id = row["cli_session_id"] if "cli_session_id" in keys else None
     raw_attachments_json = row["attachments_json"] if "attachments_json" in keys else "[]"
     try:
@@ -171,11 +180,18 @@ def _row_to_run_dict(row: sqlite3.Row) -> dict[str, Any]:
     except Exception:
         parsed_attachments = []
     attachments = _sanitize_attachments(parsed_attachments)
+    last_hop_in = int(row["last_hop_input_tokens"] or 0) if "last_hop_input_tokens" in keys else 0
+    last_hop_out = (
+        int(row["last_hop_output_tokens"] or 0) if "last_hop_output_tokens" in keys else 0
+    )
     return {
         "run_id": str(row["run_id"]),
         "title": str(row["title"]),
         "status": str(row["status"]),
         "adapter": adapter,
+        "active_model": str(active_model) if active_model is not None else None,
+        "effort": str(effort) if effort is not None else None,
+        "goal_mode": goal_mode,
         "cli_session_id": cli_session_id,
         "attachments": attachments,
         "interaction_mode": str(row["interaction_mode"]),
@@ -193,6 +209,8 @@ def _row_to_run_dict(row: sqlite3.Row) -> dict[str, Any]:
         "input_tokens": int(row["input_tokens"]),
         "output_tokens": int(row["output_tokens"]),
         "cloud_tokens": int(row["cloud_tokens"]),
+        "last_hop_input_tokens": last_hop_in,
+        "last_hop_output_tokens": last_hop_out,
         "latest_seq": int(row["latest_seq"]),
         "summary": str(row["summary"]),
         "error": row["error"],
@@ -317,6 +335,9 @@ class HarnessEventStore:
                         title TEXT NOT NULL,
                         status TEXT NOT NULL,
                         adapter TEXT NOT NULL DEFAULT 'clea_local',
+                        active_model TEXT,
+                        effort TEXT,
+                        goal_mode TEXT NOT NULL DEFAULT 'auto',
                         cli_session_id TEXT,
                         attachments_json TEXT NOT NULL DEFAULT '[]',
                         interaction_mode TEXT NOT NULL DEFAULT 'execute',
@@ -334,6 +355,8 @@ class HarnessEventStore:
                         input_tokens INTEGER NOT NULL DEFAULT 0,
                         output_tokens INTEGER NOT NULL DEFAULT 0,
                         cloud_tokens INTEGER NOT NULL DEFAULT 0,
+                        last_hop_input_tokens INTEGER NOT NULL DEFAULT 0,
+                        last_hop_output_tokens INTEGER NOT NULL DEFAULT 0,
                         latest_seq INTEGER NOT NULL DEFAULT 0,
                         summary TEXT NOT NULL DEFAULT '',
                         error TEXT,
@@ -406,6 +429,24 @@ class HarnessEventStore:
                         "ALTER TABLE harness_runs "
                         "ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'"
                     )
+                if "active_model" not in existing_cols:
+                    conn.execute("ALTER TABLE harness_runs ADD COLUMN active_model TEXT")
+                if "effort" not in existing_cols:
+                    conn.execute("ALTER TABLE harness_runs ADD COLUMN effort TEXT")
+                if "goal_mode" not in existing_cols:
+                    conn.execute(
+                        "ALTER TABLE harness_runs ADD COLUMN goal_mode TEXT NOT NULL DEFAULT 'auto'"
+                    )
+                if "last_hop_input_tokens" not in existing_cols:
+                    conn.execute(
+                        "ALTER TABLE harness_runs "
+                        "ADD COLUMN last_hop_input_tokens INTEGER NOT NULL DEFAULT 0"
+                    )
+                if "last_hop_output_tokens" not in existing_cols:
+                    conn.execute(
+                        "ALTER TABLE harness_runs "
+                        "ADD COLUMN last_hop_output_tokens INTEGER NOT NULL DEFAULT 0"
+                    )
             self._schema_ensured = True
 
     def _bump_global_seq_locked(self, conn: sqlite3.Connection) -> int:
@@ -434,6 +475,9 @@ class HarnessEventStore:
         title: str | None = None,
         status: str = "running",
         adapter: str = "clea_local",
+        active_model: str | None = None,
+        effort: str | None = None,
+        goal_mode: str = "auto",
         cli_session_id: str | None = None,
         attachments: list[dict[str, Any]] | None = None,
         interaction_mode: str = "execute",
@@ -451,6 +495,13 @@ class HarnessEventStore:
         safe_goal = _sanitize_audit_string(goal.strip())
         safe_title = _sanitize_audit_string((title or safe_goal[:80] or "Harness Run").strip())
         safe_adapter = str(adapter or "clea_local").strip() or "clea_local"
+        safe_active_model = (
+            _sanitize_audit_string(active_model.strip())
+            if isinstance(active_model, str) and active_model.strip()
+            else None
+        )
+        safe_effort = effort.strip().lower() if isinstance(effort, str) and effort.strip() else None
+        safe_goal_mode = str(goal_mode or "auto").strip() or "auto"
         safe_cli_session_id = (
             _sanitize_audit_string(cli_session_id.strip())
             if isinstance(cli_session_id, str) and cli_session_id.strip()
@@ -462,21 +513,26 @@ class HarnessEventStore:
             conn.execute(
                 """
                 INSERT INTO harness_runs (
-                    run_id, title, status, adapter, cli_session_id, attachments_json,
+                    run_id, title, status, adapter, active_model, effort, goal_mode,
+                    cli_session_id, attachments_json,
                     interaction_mode, permission_mode,
                     model_route, workspace_path, branch_name, provider_route,
                     source_chat_session_id, goal, steps_taken, max_steps,
                     goal_verified, verification_scope, input_tokens, output_tokens,
-                    cloud_tokens, latest_seq, summary, error,
+                    cloud_tokens, last_hop_input_tokens, last_hop_output_tokens,
+                    latest_seq, summary, error,
                     created_at, updated_at, finished_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, 'dispatch_only',
-                          0, 0, 0, 0, '', NULL, ?, ?, NULL)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL,
+                          'dispatch_only', 0, 0, 0, 0, 0, 0, '', NULL, ?, ?, NULL)
                 """,
                 (
                     rid,
                     safe_title,
                     status,
                     safe_adapter,
+                    safe_active_model,
+                    safe_effort,
+                    safe_goal_mode,
                     safe_cli_session_id,
                     safe_attachments_json,
                     interaction_mode,

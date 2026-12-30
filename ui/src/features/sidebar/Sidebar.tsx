@@ -2,39 +2,46 @@ import {
   Activity,
   AudioLines,
   BookOpen,
-  Command,
   Download,
   Edit2,
-  Layers,
-  MessageSquare,
-  MessageSquarePlus,
   Monitor,
   Moon,
-  MoreVertical,
+  MoreHorizontal,
   Pin,
   PinOff,
+  Plus,
+  Search,
   Settings,
   Sun,
   Trash2,
+  X,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import { Badge } from "@/components/ui/badge";
+import { ModeSidebarHeader } from "@/components/layout/ModeSidebarHeader";
 import { Button } from "@/components/ui/button";
 import { CleaAvatar } from "@/components/ui/clea-avatar";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { Separator } from "@/components/ui/separator";
 import { useTheme } from "@/lib/theme-context";
 import { cn } from "@/lib/utils";
+import { useHarnessStore } from "@/protocol/harnessStore";
 import { useCleaStore } from "@/protocol/store";
-import type { AppView, ConversationSummary } from "@/protocol/types";
+import type { ConversationSummary } from "@/protocol/types";
 
-const NAV_ITEMS: { id: AppView; label: string; icon: typeof MessageSquare }[] = [
-  { id: "chat", label: "Chat", icon: MessageSquare },
-  { id: "harness", label: "Harness", icon: Layers },
-  { id: "activity", label: "Activity", icon: Activity },
-  { id: "memory", label: "Memory", icon: BookOpen },
-  { id: "settings", label: "Settings", icon: Settings },
-];
+function getLocalIsoDate(offsetDays = 0): string {
+  const d = new Date();
+  d.setDate(d.getDate() + offsetDays);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function formatConversationGroupLabel(dateStr: string, todayIso: string, yesterdayIso: string) {
+  if (dateStr === todayIso) return "Today";
+  if (dateStr === yesterdayIso) return "Yesterday";
+  return dateStr;
+}
 
 export function Sidebar() {
   const connectionState = useCleaStore((s) => s.connectionState);
@@ -59,12 +66,25 @@ export function Sidebar() {
   const startVoiceCall = useCleaStore((s) => s.startVoiceCall);
   const endVoiceCall = useCleaStore((s) => s.endVoiceCall);
   const setCommandPaletteOpen = useCleaStore((s) => s.setCommandPaletteOpen);
+
+  // Surface pending Harness approvals gently on the Harness switch tab while in Chat mode.
+  const harnessAttentionCount = useHarnessStore((s) => {
+    let total = 0;
+    for (const approvals of Object.values(s.pendingApprovalsByRun)) {
+      for (const appr of approvals) {
+        if (appr.status === "pending") total += 1;
+      }
+    }
+    return total;
+  });
+
   const isVoiceActive =
     callOverlayOpen ||
     callState === "active" ||
     callState === "connecting" ||
     (voiceState !== "idle" && voiceState !== "error");
 
+  const [searchQuery, setSearchQuery] = useState("");
   const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState("");
   const [menuOpenSessionId, setMenuOpenSessionId] = useState<string | null>(null);
@@ -95,11 +115,19 @@ export function Sidebar() {
     };
   }, []);
 
+  const todayIso = getLocalIsoDate(0);
+  const yesterdayIso = getLocalIsoDate(-1);
+
   const { pinnedItems, groupedUnpinned } = useMemo(() => {
+    const query = searchQuery.trim().toLowerCase();
     const pinned: ConversationSummary[] = [];
     const unpinnedGroups = new Map<string, ConversationSummary[]>();
 
     for (const item of conversations) {
+      if (query) {
+        const hay = `${item.title} ${item.date}`.toLowerCase();
+        if (!hay.includes(query)) continue;
+      }
       if (item.pinned) {
         pinned.push(item);
       } else {
@@ -112,7 +140,7 @@ export function Sidebar() {
       pinnedItems: pinned,
       groupedUnpinned: Array.from(unpinnedGroups.entries()),
     };
-  }, [conversations]);
+  }, [conversations, searchQuery]);
 
   const handleSaveRename = async (sid: string) => {
     const trimmed = editingTitle.trim();
@@ -132,20 +160,21 @@ export function Sidebar() {
 
     const isEditing = editingSessionId === conv.session_id;
     const isMenuOpen = menuOpenSessionId === conv.session_id;
+    const metaTooltip = `${conv.title} · ${conv.turns} ${conv.turns === 1 ? "turn" : "turns"} · ${conv.last_time}`;
 
     return (
       <div
         key={`${conv.date}-${conv.session_id}`}
         className={cn(
-          "group relative flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left transition-colors",
+          "group relative flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-left transition-colors",
           isSelected
-            ? "bg-[var(--surface)] text-[var(--text)]"
-            : "text-[var(--text-muted)] hover:bg-[var(--surface)]/60 hover:text-[var(--text)]",
+            ? "bg-[var(--accent-soft)] text-[var(--text)]"
+            : "text-[var(--text-muted)] hover:bg-[var(--surface)]/75 hover:text-[var(--text)]",
         )}
       >
         {isEditing ? (
           <form
-            className="flex-1 mr-1"
+            className="mr-1 flex-1"
             onSubmit={(e) => {
               e.preventDefault();
               void handleSaveRename(conv.session_id);
@@ -163,26 +192,23 @@ export function Sidebar() {
                   setEditingSessionId(null);
                 }
               }}
-              className="w-full rounded border border-[var(--border-strong)] bg-[var(--bg)] px-1.5 py-0.5 text-xs text-[var(--text)] focus:outline-none"
+              className="w-full rounded-lg border border-[var(--accent-border)] bg-[var(--bg)] px-2 py-1 text-xs text-[var(--text)] focus:outline-none"
             />
           </form>
         ) : (
           <button
             type="button"
+            title={metaTooltip}
             onClick={() => void openConversation(conv)}
-            className="flex min-w-0 flex-1 flex-col text-left cursor-pointer"
+            className="flex min-w-0 flex-1 items-center gap-2 text-left cursor-pointer"
           >
-            <div className="flex items-center gap-1.5">
-              {conv.pinned && (
-                <Pin
-                  className="h-3 w-3 shrink-0 text-[var(--text-muted)] rotate-45"
-                  aria-hidden="true"
-                />
-              )}
-              <span className="truncate text-xs font-medium">{conv.title}</span>
-            </div>
-            <span className="text-[10px] text-[var(--text-subtle)]">
-              {conv.turns} {conv.turns === 1 ? "turn" : "turns"} · {conv.last_time}
+            {conv.pinned && (
+              <Pin className="h-3 w-3 shrink-0 rotate-45 text-[var(--accent)]" aria-hidden="true" />
+            )}
+            <span
+              className={cn("truncate text-[13px]", isSelected ? "font-medium" : "font-normal")}
+            >
+              {conv.title}
             </span>
           </button>
         )}
@@ -198,17 +224,17 @@ export function Sidebar() {
                 setMenuOpenSessionId(isMenuOpen ? null : conv.session_id);
               }}
               className={cn(
-                "rounded p-1 text-[var(--text-subtle)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text)] cursor-pointer transition-opacity",
+                "rounded-lg p-1 text-[var(--text-subtle)] hover:bg-[var(--surface-elevated)] hover:text-[var(--text)] cursor-pointer transition-opacity",
                 isMenuOpen ? "opacity-100" : "opacity-0 group-hover:opacity-100 focus:opacity-100",
               )}
             >
-              <MoreVertical className="h-3.5 w-3.5" aria-hidden="true" />
+              <MoreHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
 
             {isMenuOpen && (
               <div
                 role="menu"
-                className="absolute right-0 top-6 z-50 min-w-[140px] rounded-lg border border-[var(--border)] bg-[var(--surface)] p-1 shadow-lg"
+                className="absolute right-0 top-7 z-50 min-w-[148px] rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] p-1 shadow-xl"
               >
                 <button
                   type="button"
@@ -219,7 +245,7 @@ export function Sidebar() {
                     setEditingSessionId(conv.session_id);
                     setEditingTitle(conv.title);
                   }}
-                  className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-xs text-[var(--text)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs text-[var(--text)] hover:bg-[var(--surface-elevated)] cursor-pointer"
                 >
                   <Edit2 className="h-3.5 w-3.5 text-[var(--text-muted)]" />
                   Rename
@@ -232,7 +258,7 @@ export function Sidebar() {
                     setMenuOpenSessionId(null);
                     void pinConversation(conv.session_id, !conv.pinned);
                   }}
-                  className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-xs text-[var(--text)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs text-[var(--text)] hover:bg-[var(--surface-elevated)] cursor-pointer"
                 >
                   {conv.pinned ? (
                     <>
@@ -254,7 +280,7 @@ export function Sidebar() {
                     setMenuOpenSessionId(null);
                     void exportConversation(conv.session_id);
                   }}
-                  className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-xs text-[var(--text)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs text-[var(--text)] hover:bg-[var(--surface-elevated)] cursor-pointer"
                 >
                   <Download className="h-3.5 w-3.5 text-[var(--text-muted)]" />
                   Export
@@ -269,7 +295,7 @@ export function Sidebar() {
                     setDeleteDialogTarget(conv);
                     setDeleteEpisodeChecked(false);
                   }}
-                  className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-xs text-[var(--danger)] hover:bg-red-500/10 cursor-pointer"
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs text-[var(--danger)] hover:bg-red-500/10 cursor-pointer"
                 >
                   <Trash2 className="h-3.5 w-3.5 text-[var(--danger)]" />
                   Delete
@@ -287,81 +313,68 @@ export function Sidebar() {
       aria-label="Sidebar"
       className="flex h-full w-64 shrink-0 flex-col border-r border-[var(--border)] bg-[var(--bg-subtle)]"
     >
-      <div className="flex shrink-0 items-center justify-between px-4 py-3.5">
-        <div className="flex items-center gap-2">
+      <ModeSidebarHeader
+        mode="chat"
+        connectionState={connectionState}
+        onSelectMode={(next) => setActiveView(next)}
+        onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+        harnessAttentionCount={harnessAttentionCount}
+        avatarSlot={
           <CleaAvatar
             data-testid="sidebar-avatar"
             data-connection-state={connectionState}
             className={cn(
-              "w-5 h-5 rounded-full overflow-hidden ring-[1.5px]",
+              "h-7 w-7 rounded-full overflow-hidden ring-[1.5px] transition-shadow",
               connectionState === "connected"
-                ? "ring-emerald-500"
+                ? "ring-[var(--accent)]/85 shadow-[0_0_12px_rgba(139,124,246,0.28)]"
                 : "ring-zinc-500/60 dark:ring-zinc-600",
             )}
           />
-          <span className="text-sm font-semibold tracking-tight text-[var(--text)]">Clea</span>
-        </div>
-        <Button
-          size="sm"
-          variant="ghost"
-          onClick={() => setCommandPaletteOpen(true)}
-          aria-label="Open command palette"
-          title="Command Palette (Ctrl+K)"
-          className="h-7 gap-1 px-2 text-[11px]"
-        >
-          <Command className="h-3 w-3" aria-hidden="true" />
-          <span>K</span>
-        </Button>
-      </div>
+        }
+        navAriaLabel="Main sections"
+      />
 
-      <div className="shrink-0 px-3 pb-2">
-        <Button
-          variant="outline"
-          size="sm"
-          className="w-full justify-start bg-[var(--surface)]"
-          onClick={() => void newSession()}
-        >
-          <MessageSquarePlus className="h-3.5 w-3.5" aria-hidden="true" />
-          New chat
-        </Button>
-      </div>
-
-      <nav aria-label="Main sections" className="shrink-0 space-y-0.5 px-3 py-1">
-        {NAV_ITEMS.map((item) => {
-          const Icon = item.icon;
-          const active = activeView === item.id && !(item.id === "chat" && selectedConversation);
-          return (
+      {/* Search + New Chat */}
+      <div className="shrink-0 space-y-2 px-3 pb-3">
+        <div className="relative flex items-center">
+          <Search
+            className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-[var(--text-subtle)]"
+            aria-hidden="true"
+          />
+          <input
+            type="search"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Search conversations"
+            aria-label="Search conversations"
+            className="h-9 w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] pl-8.5 pr-7 text-xs text-[var(--text)] placeholder:text-[var(--text-subtle)] transition-colors focus:border-[var(--accent-border)] focus:outline-none"
+          />
+          {searchQuery && (
             <button
-              key={item.id}
               type="button"
-              onClick={() => setActiveView(item.id)}
-              aria-current={active ? "page" : undefined}
-              className={cn(
-                "flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-sm transition-colors cursor-pointer",
-                active
-                  ? "bg-[var(--surface)] font-medium text-[var(--text)] shadow-xs"
-                  : "text-[var(--text-muted)] hover:bg-[var(--surface)]/60 hover:text-[var(--text)]",
-              )}
+              onClick={() => setSearchQuery("")}
+              aria-label="Clear search"
+              className="absolute right-2 rounded p-0.5 text-[var(--text-subtle)] hover:text-[var(--text)] cursor-pointer"
             >
-              <span className="flex items-center gap-2.5">
-                <Icon className="h-4 w-4" aria-hidden="true" />
-                <span>{item.label}</span>
-              </span>
-              {item.id === "activity" && runningTaskCount > 0 && (
-                <Badge variant="warning">{runningTaskCount}</Badge>
-              )}
+              <X className="h-3 w-3" aria-hidden="true" />
             </button>
-          );
-        })}
-      </nav>
+          )}
+        </div>
 
-      <Separator className="my-2 shrink-0" />
+        <button
+          type="button"
+          onClick={() => void newSession()}
+          className="flex h-9 w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)]/75 text-xs font-medium text-[var(--text)] transition-all hover:border-[var(--border-strong)] hover:bg-[var(--surface-elevated)] active:scale-[0.99] cursor-pointer"
+        >
+          <Plus className="h-3.5 w-3.5 text-[var(--text-muted)]" aria-hidden="true" />
+          <span>New chat</span>
+        </button>
+      </div>
 
+      {/* Conversation History */}
       <div className="min-h-0 flex-1 overflow-y-auto px-3 py-1">
-        <div className="flex items-center justify-between px-2 pb-1.5">
-          <span className="text-[11px] font-medium uppercase tracking-wider text-[var(--text-subtle)]">
-            History
-          </span>
+        <div className="mb-1.5 flex items-center justify-between px-2">
+          <span className="text-[11px] font-medium text-[var(--text-subtle)]">History</span>
           {conversations.length > 0 && (
             <div className="relative">
               <button
@@ -372,14 +385,14 @@ export function Sidebar() {
                   e.stopPropagation();
                   setHistoryMenuOpen(!historyMenuOpen);
                 }}
-                className="rounded p-1 text-[var(--text-subtle)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text)] cursor-pointer"
+                className="rounded-lg p-1 text-[var(--text-subtle)] hover:bg-[var(--surface)] hover:text-[var(--text)] cursor-pointer"
               >
-                <MoreVertical className="h-3.5 w-3.5" aria-hidden="true" />
+                <MoreHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
               </button>
               {historyMenuOpen && (
                 <div
                   role="menu"
-                  className="absolute right-0 top-6 z-50 min-w-[170px] rounded-lg border border-[var(--border)] bg-[var(--surface)] p-1 shadow-lg"
+                  className="absolute right-0 top-7 z-50 min-w-[176px] rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] p-1 shadow-xl"
                 >
                   <button
                     type="button"
@@ -390,7 +403,7 @@ export function Sidebar() {
                       setDeleteAllConfirmation("");
                       setDeleteAllDialogOpen(true);
                     }}
-                    className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-xs text-[var(--danger)] hover:bg-red-500/10 cursor-pointer"
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs text-[var(--danger)] hover:bg-red-500/10 cursor-pointer"
                   >
                     <Trash2 className="h-3.5 w-3.5 text-[var(--danger)]" />
                     Delete all conversations
@@ -402,15 +415,15 @@ export function Sidebar() {
         </div>
 
         {pinnedItems.length === 0 && groupedUnpinned.length === 0 ? (
-          <p className="px-2 py-2 text-xs text-[var(--text-subtle)]">
-            No logged conversations yet.
+          <p className="px-2 py-3 text-xs text-[var(--text-subtle)]">
+            {searchQuery.trim() ? "No matching conversations." : "No conversations yet."}
           </p>
         ) : (
-          <div className="space-y-3">
+          <div className="space-y-4 pb-3">
             {pinnedItems.length > 0 && (
               <div className="space-y-0.5">
-                <div className="flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-[var(--text-subtle)]">
-                  <Pin className="h-3 w-3 rotate-45" aria-hidden="true" />
+                <div className="flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium text-[var(--text-subtle)]">
+                  <Pin className="h-2.5 w-2.5 rotate-45" aria-hidden="true" />
                   <span>Pinned</span>
                 </div>
                 {pinnedItems.map(renderItem)}
@@ -419,8 +432,8 @@ export function Sidebar() {
 
             {groupedUnpinned.map(([date, items]) => (
               <div key={date} className="space-y-0.5">
-                <div className="px-2 py-0.5 text-[11px] font-medium text-[var(--text-subtle)]">
-                  {date}
+                <div className="px-2.5 py-1 text-[11px] font-medium text-[var(--text-subtle)]">
+                  {formatConversationGroupLabel(date, todayIso, yesterdayIso)}
                 </div>
                 {items.map(renderItem)}
               </div>
@@ -429,11 +442,10 @@ export function Sidebar() {
         )}
       </div>
 
-      <Separator className="shrink-0" />
-
+      {/* Quiet Footer Utilities */}
       <div
         data-testid="sidebar-footer"
-        className="flex shrink-0 items-center justify-between gap-1.5 px-3 py-2.5"
+        className="flex shrink-0 items-center justify-between gap-1 border-t border-[var(--border)] px-3 py-2.5"
       >
         <Button
           size="sm"
@@ -446,23 +458,80 @@ export function Sidebar() {
             }
           }}
           aria-pressed={isVoiceActive}
-          className="h-7 shrink-0 gap-1.5 px-2.5 text-xs"
+          className={cn(
+            "h-7 shrink-0 gap-1.5 rounded-xl px-2.5 text-xs",
+            isVoiceActive && "shadow-xs",
+          )}
         >
           <AudioLines className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           <span>Voice</span>
         </Button>
 
-        <Button
-          size="sm"
-          variant="ghost"
-          onClick={cycleTheme}
-          aria-label={`Theme: ${preference}. Click to switch`}
-          title={`Theme: ${preference}`}
-          className="h-7 shrink-0 gap-1.5 px-2 text-xs capitalize"
-        >
-          <ThemeIcon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-          <span>{preference}</span>
-        </Button>
+        <div className="flex shrink-0 items-center gap-0.5">
+          <button
+            type="button"
+            onClick={() => setActiveView("activity")}
+            aria-label="Activity"
+            aria-current={activeView === "activity" ? "page" : undefined}
+            title={runningTaskCount > 0 ? `Activity (${runningTaskCount} running)` : "Activity"}
+            className={cn(
+              "relative flex h-7 w-7 items-center justify-center rounded-lg transition-colors cursor-pointer",
+              activeView === "activity"
+                ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                : "text-[var(--text-muted)] hover:bg-[var(--surface-elevated)] hover:text-[var(--text)]",
+            )}
+          >
+            <Activity className="h-3.5 w-3.5" aria-hidden="true" />
+            {runningTaskCount > 0 && (
+              <span
+                aria-hidden="true"
+                className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-[var(--warning)]"
+              />
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveView("memory")}
+            aria-label="Memory"
+            aria-current={activeView === "memory" ? "page" : undefined}
+            title="Memory"
+            className={cn(
+              "flex h-7 w-7 items-center justify-center rounded-lg transition-colors cursor-pointer",
+              activeView === "memory"
+                ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                : "text-[var(--text-muted)] hover:bg-[var(--surface-elevated)] hover:text-[var(--text)]",
+            )}
+          >
+            <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveView("settings")}
+            aria-label="Settings"
+            aria-current={activeView === "settings" ? "page" : undefined}
+            title="Settings"
+            className={cn(
+              "flex h-7 w-7 items-center justify-center rounded-lg transition-colors cursor-pointer",
+              activeView === "settings"
+                ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                : "text-[var(--text-muted)] hover:bg-[var(--surface-elevated)] hover:text-[var(--text)]",
+            )}
+          >
+            <Settings className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+
+          <button
+            type="button"
+            onClick={cycleTheme}
+            aria-label={`Theme: ${preference}. Click to switch`}
+            title={`Theme: ${preference}`}
+            className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-[var(--surface-elevated)] hover:text-[var(--text)] cursor-pointer"
+          >
+            <ThemeIcon className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        </div>
       </div>
 
       {/* Delete Single Conversation Dialog */}
@@ -476,17 +545,17 @@ export function Sidebar() {
           <DialogTitle className="text-sm font-semibold text-[var(--text)]">
             Delete conversation
           </DialogTitle>
-          <DialogDescription className="mt-2 text-xs text-[var(--text-muted)] leading-relaxed">
-            Deletes this conversation's transcript. Things Clea already remembered from it (facts,
-            episode summaries) are kept and can be removed in Memory.
+          <DialogDescription className="mt-2 text-xs leading-relaxed text-[var(--text-muted)]">
+            Deletes this conversation&apos;s transcript. Things Clea already remembered from it
+            (facts, episode summaries) are kept and can be removed in Memory.
           </DialogDescription>
           <div className="mt-4">
-            <label className="flex items-center gap-2 text-xs text-[var(--text)] cursor-pointer select-none">
+            <label className="flex cursor-pointer select-none items-center gap-2 text-xs text-[var(--text)]">
               <input
                 type="checkbox"
                 checked={deleteEpisodeChecked}
                 onChange={(e) => setDeleteEpisodeChecked(e.target.checked)}
-                className="rounded border-[var(--border)]"
+                className="rounded border-[var(--border)] accent-[var(--accent)]"
               />
               Also delete its episode summary
             </label>
@@ -502,14 +571,14 @@ export function Sidebar() {
             </Button>
             <Button
               size="sm"
-              variant="default"
+              variant="destructive"
               onClick={() => {
                 if (deleteDialogTarget) {
                   void deleteConversation(deleteDialogTarget.session_id, deleteEpisodeChecked);
                   setDeleteDialogTarget(null);
                 }
               }}
-              className="bg-[var(--danger)] text-white hover:bg-red-600 text-xs cursor-pointer"
+              className="text-xs"
             >
               Delete
             </Button>
@@ -531,7 +600,7 @@ export function Sidebar() {
           <DialogTitle className="text-sm font-semibold text-[var(--text)]">
             Delete all conversations
           </DialogTitle>
-          <DialogDescription className="mt-2 text-xs text-[var(--text-muted)] leading-relaxed">
+          <DialogDescription className="mt-2 text-xs leading-relaxed text-[var(--text-muted)]">
             This will delete transcripts for all conversations. You can undo this action for 10
             seconds. To confirm, type{" "}
             <strong className="font-semibold text-[var(--danger)]">DELETE</strong> below:
@@ -543,7 +612,7 @@ export function Sidebar() {
               placeholder="Type DELETE to confirm"
               value={deleteAllConfirmation}
               onChange={(e) => setDeleteAllConfirmation(e.target.value)}
-              className="w-full rounded-md border border-[var(--border)] bg-[var(--bg)] px-3 py-1.5 text-xs text-[var(--text)] placeholder:text-[var(--text-subtle)] focus:border-[var(--border-strong)] focus:outline-none"
+              className="w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-xs text-[var(--text)] placeholder:text-[var(--text-subtle)] focus:border-[var(--accent-border)] focus:outline-none"
             />
           </div>
           <div className="mt-5 flex justify-end gap-2">
@@ -560,7 +629,7 @@ export function Sidebar() {
             </Button>
             <Button
               size="sm"
-              variant="default"
+              variant="destructive"
               disabled={deleteAllConfirmation !== "DELETE"}
               onClick={() => {
                 if (deleteAllConfirmation === "DELETE") {
@@ -569,7 +638,7 @@ export function Sidebar() {
                   setDeleteAllConfirmation("");
                 }
               }}
-              className="bg-[var(--danger)] text-white hover:bg-red-600 text-xs cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+              className="text-xs"
             >
               Delete all
             </Button>
