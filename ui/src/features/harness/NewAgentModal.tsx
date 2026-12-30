@@ -64,9 +64,10 @@ function NewAgentModalBody({
   const initialParsedSsh = useMemo(() => parseSshWorkspaceUri(initialWs), [initialWs]);
 
   const defaultAdapter = useMemo(() => resolveDefaultHarnessAdapter(adapters), [adapters]);
-  const [adapter, setAdapter] = useState<HarnessAdapterId>(
-    initialAdapter ?? (draftAdapterExplicit ? draft.adapter : defaultAdapter),
+  const [selectedAdapter, setSelectedAdapter] = useState<HarnessAdapterId | null>(
+    initialAdapter ?? (draftAdapterExplicit ? draft.adapter : null),
   );
+  const adapter = selectedAdapter ?? defaultAdapter;
   const [workspacePath, setWorkspacePath] = useState(initialParsedSsh ? "" : initialWs);
   const [sshHost, setSshHost] = useState(() => initialParsedSsh?.host ?? sshHosts[0]?.alias ?? "");
   const [customHostMode, setCustomHostMode] = useState(() =>
@@ -172,7 +173,7 @@ function NewAgentModalBody({
                 role="radio"
                 aria-checked={selected}
                 disabled={disabled}
-                onClick={() => setAdapter(item.adapter)}
+                onClick={() => setSelectedAdapter(item.adapter)}
                 title={
                   disabled
                     ? `Install "${item.command}" on PATH to use ${item.label}`

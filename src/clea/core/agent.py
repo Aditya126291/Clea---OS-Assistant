@@ -1293,14 +1293,21 @@ class AgentLoop:
     async def prewarm(self) -> bool:
         """Warm static prompt/schema caches and the LLM provider HTTP connection pool."""
         all_tools = self.registry.list_definitions()
+        turn1_tools = (
+            self.select_tools_for_turn("hey", session=Session(id="__prewarm__"), source="chat")
+            if all_tools
+            else []
+        )
         if all_tools:
             self._estimate_tools_schema_tokens(all_tools)
+        if turn1_tools:
+            self._estimate_tools_schema_tokens(turn1_tools)
         with contextlib.suppress(Exception):
             await self._run_memory_io(lambda: self._build_system_prompt(source="chat"))
         prewarm_fn = getattr(self.provider, "prewarm", None)
         if callable(prewarm_fn):
             try:
-                res = prewarm_fn(tools=all_tools)
+                res = prewarm_fn(tools=turn1_tools or all_tools)
                 if inspect.isawaitable(res):
                     res = await res
                 return bool(res)
@@ -2159,6 +2166,18 @@ class AgentLoop:
                     approval_started_ev.clear()
                     approval_ended_ev.set()
 
+        prior_narration_streamed = False
+        last_narration_tail = ""
+
+        def _narration_separator() -> str:
+            if not prior_narration_streamed:
+                return ""
+            if last_narration_tail == "\n\n":
+                return ""
+            if last_narration_tail.endswith("\n"):
+                return "\n"
+            return "\n\n"
+
         async def _commit_turn_exit(
             reply_text: str,
             *,
@@ -2169,17 +2188,31 @@ class AgentLoop:
             already_streamed: bool = False,
             record_tool_calls: bool = True,
         ) -> str:
-            nonlocal memory_ms, status
+            nonlocal memory_ms, status, prior_narration_streamed, last_narration_tail
             if on_text_delta is not None and not already_streamed:
+                sep = _narration_separator()
                 if (
                     stream_deltas is not None
                     and raw_reply_for_stream is not None
                     and reply_text == raw_reply_for_stream
                 ):
+                    emitted_sep = False
                     for delta in stream_deltas:
-                        await on_text_delta(delta)
+                        if not delta:
+                            continue
+                        if not emitted_sep and sep:
+                            await on_text_delta(f"{sep}{delta}")
+                            emitted_sep = True
+                        else:
+                            await on_text_delta(delta)
+                    if emitted_sep:
+                        prior_narration_streamed = False
+                        last_narration_tail = ""
                 elif reply_text:
-                    await on_text_delta(reply_text)
+                    await on_text_delta(f"{sep}{reply_text}" if sep else reply_text)
+                    if sep:
+                        prior_narration_streamed = False
+                        last_narration_tail = ""
             session.messages.append(
                 Message(
                     role="assistant",
@@ -2356,8 +2389,6 @@ class AgentLoop:
             has_image=bool(image_bytes),
         )
         turn_max_output_tokens = load_max_output_tokens()
-        prior_narration_streamed = False
-        last_narration_tail = ""
 
         try:
             with scoped_model_route(self.router.routing_mode):
@@ -2689,8 +2720,6 @@ class AgentLoop:
                         _can_stream_live: bool = can_stream_live,
                         _round_streamed_parts: list[str] = round_streamed_parts,
                         _held_claim_parts: list[str] = held_claim_parts,
-                        _prior_narration_streamed: bool = prior_narration_streamed,
-                        _last_narration_tail: str = last_narration_tail,
                     ) -> None:
                         nonlocal call_usage, captured_thought_signature, call_finish_reason
                         nonlocal ttft_ms, call_ttft_ms, round_live_streamed
@@ -2735,14 +2764,7 @@ class AgentLoop:
                                             filtered_candidate = _filter_live_chunk(candidate)
                                             if filtered_candidate:
                                                 round_live_streamed = True
-                                                prefix = ""
-                                                if _prior_narration_streamed:
-                                                    if _last_narration_tail == "\n\n":
-                                                        prefix = ""
-                                                    elif _last_narration_tail.endswith("\n"):
-                                                        prefix = "\n"
-                                                    else:
-                                                        prefix = "\n\n"
+                                                prefix = _narration_separator()
                                                 to_emit = f"{prefix}{filtered_candidate}"
                                                 _round_streamed_parts.append(to_emit)
                                                 await on_text_delta(to_emit)
@@ -3059,7 +3081,14 @@ class AgentLoop:
                                     asyncio.create_task(_exec_readonly_one(cand))
                                     for _, cand in parallel_candidates
                                 ]
-                                gathered_ro = await asyncio.gather(*parallel_tasks)
+                                try:
+                                    gathered_ro = await asyncio.gather(*parallel_tasks)
+                                except BaseException:
+                                    for task in parallel_tasks:
+                                        if not task.done():
+                                            task.cancel()
+                                    await asyncio.gather(*parallel_tasks, return_exceptions=True)
+                                    raise
                                 tool_ms += (time.perf_counter() - batch_t0) * 1000.0
                                 for (orig_idx, _cand), item in zip(
                                     parallel_candidates, gathered_ro, strict=True

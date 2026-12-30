@@ -717,6 +717,21 @@ class OpenAICompatProvider(LLMProvider):
             headers["Authorization"] = f"Bearer {self.api_key}"
         return headers
 
+    @staticmethod
+    def _normalize_reasoning_effort(raw: str | None, *, is_local: bool) -> str | None:
+        if not isinstance(raw, str):
+            return None
+        cleaned = raw.strip().lower()
+        if not cleaned:
+            return None
+        if cleaned in {"minimal", "min"}:
+            return "none" if is_local else "low"
+        if cleaned == "med":
+            return "medium"
+        if cleaned in {"xhigh", "max"}:
+            return "high"
+        return cleaned
+
     def _build_payload(
         self,
         *,
@@ -732,8 +747,9 @@ class OpenAICompatProvider(LLMProvider):
             "messages": _to_openai_messages(messages, system_prompt),
             "stream": False,
         }
+        is_local = is_localhost_url(self.base_url)
         effective_effort = (
-            reasoning_effort.strip().lower()
+            self._normalize_reasoning_effort(reasoning_effort, is_local=is_local)
             if isinstance(reasoning_effort, str) and reasoning_effort.strip()
             else self.reasoning_effort
         )
@@ -772,12 +788,20 @@ class OpenAICompatProvider(LLMProvider):
                 f"Ollama health cache in COOLDOWN_OFFLINE ({rem:.0f}s remaining)."
             )
 
+        # Explicit reasoning_effort always wins; Gemini adaptive thinking_level hints
+        # must NEVER override a configured self.reasoning_effort (e.g. "none" on local
+        # Ollama qwen3.5:4b) or implicitly enable thinking on localhost endpoints.
+        resolved_effort: str | None = reasoning_effort
+        if resolved_effort is None and self.reasoning_effort is None:
+            if thinking_level is not None and not is_localhost_url(self.base_url):
+                resolved_effort = thinking_level
+
         payload = self._build_payload(
             messages=messages,
             tools=tools,
             system_prompt=system_prompt,
             response_format=response_format,
-            reasoning_effort=reasoning_effort or thinking_level,
+            reasoning_effort=resolved_effort,
             max_output_tokens=max_output_tokens,
         )
         headers = self._build_headers()

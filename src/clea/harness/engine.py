@@ -773,8 +773,13 @@ class HarnessEngine:
             }
         run = snap.run
         final_text = ""
+        is_failed_or_cancelled = run.status in {"failed", "cancelled"}
         for item in reversed(snap.items):
             if item.kind == "summary" and item.text and item.text.strip():
+                if is_failed_or_cancelled and item.status == "completed":
+                    # Do not return stale earlier-turn success text when a later turn failed
+                    # or was cancelled before persisting a new summary item.
+                    break
                 final_text = item.text.strip()
                 break
         if not final_text and run.summary:
@@ -1916,6 +1921,7 @@ class HarnessEngine:
             raise
         except Exception as exc:
             await self.delta_coalescer.flush_run(rid)
+            await self._close_warm_agy_session(rid)
             err_msg = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
             logger.exception("Voice Harness run %s failed: %s", rid, err_msg)
             now = _utc_now_iso()
@@ -2110,12 +2116,15 @@ class HarnessEngine:
                 if active.active_model and active.active_model != "agy"
                 else None
             )
+            effective_imode = (
+                "plan" if active.goal_mode == "text_only" else active.interaction_mode.value
+            )
             warm = self._warm_agy_sessions.get(rid)
             if warm is not None and (
                 not warm.is_alive
                 or not warm.matches_config(
                     permission_mode=active.permission_mode.value,
-                    interaction_mode=active.interaction_mode.value,
+                    interaction_mode=effective_imode,
                     effort=active.effort,
                     model=explicit_model,
                     json_schema=active.json_schema,
@@ -2132,7 +2141,7 @@ class HarnessEngine:
                 warm = WarmAgySession(
                     workspace_dir=active.workspace_root,
                     permission_mode=active.permission_mode.value,
-                    interaction_mode=active.interaction_mode.value,
+                    interaction_mode=effective_imode,
                     resume_session_id=active.cli_session_id,
                     effort=active.effort,
                     model=explicit_model,
@@ -2336,6 +2345,7 @@ class HarnessEngine:
             await self._finalize_cancelled(active, active.cancel_reason)
         except Exception as exc:
             await self.delta_coalescer.flush_run(rid)
+            await self._close_warm_agy_session(rid)
             err_msg = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
             logger.exception("External CLI Harness run %s failed: %s", rid, err_msg)
             now = _utc_now_iso()
@@ -2510,6 +2520,7 @@ class HarnessEngine:
             await self._finalize_cancelled(active, active.cancel_reason)
         except Exception as exc:
             await self.delta_coalescer.flush_run(rid)
+            await self._close_warm_agy_session(rid)
             err_msg = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
             logger.exception("Harness run %s failed: %s", rid, err_msg)
             now = _utc_now_iso()

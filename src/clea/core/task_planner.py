@@ -362,12 +362,38 @@ _MUTATING_MANAGE_FILE_ACTIONS: frozenset[str] = frozenset(
         "mkdir",
     }
 )
+_CONCEPTUAL_QA_PREFIX_RE = re.compile(
+    r"^\s*(?:what(?:'s|\s+is|\s+are|\s+does|\s+do|\s+was|\s+were)|"
+    r"who(?:'s|\s+is|\s+are|\s+was|\s+wrote)|"
+    r"when(?:'s|\s+was|\s+did)|"
+    r"where(?:'s|\s+is|\s+are)|"
+    r"why(?:\s+is|\s+are|\s+do|\s+does|\s+did)|"
+    r"how(?:\s+do\s+i|\s+does|\s+to|\s+can\s+i|\s+many|\s+much)|"
+    r"explain|describe|define|compare|summarize|summarise|list|compute|calculate|"
+    r"solve|translate|convert|brainstorm|outline|tell\s+me\s+about)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_DISK_OUTPUT_CLAUSE_RE = re.compile(
+    r"(?:"
+    r"\b(?:save|write|output|export|append|dump)\s+"
+    r"(?:it|this|them|that|results?|output|answer|the\s+\w+(?:\s+\w+)?)\s+"
+    r"(?:to|into|in|on)\s+"
+    r"(?:a\s+file|the\s+file|disk|desktop|documents|(?:my|the)\s+(?:desktop|documents)|"
+    r"[a-z]:\\|~/|\S+\.[a-z0-9]{1,5}\b)"
+    r"|\b(?:create|make|write|save|edit|modify|update|delete|remove|rename|move|patch)\s+"
+    r"(?:a\s+|the\s+|new\s+)?(?:file|folder|directory)\b"
+    r"|\b(?:on|to)\s+(?:my\s+|the\s+)?(?:desktop|documents)\b"
+    r")",
+    re.IGNORECASE,
+)
 _GOAL_FILE_WRITE_RE = re.compile(
     r"(?:"
-    r"\b(?:write|create|save|edit|modify|update|delete|remove|rename|move|append|patch)\b"
-    r"[^.!?\n]{0,45}\b(?:file|files|folder|directory|script|page|document|notes?|report|csv|"
+    r"(?:^|[.;]\s*|\b(?:and|then|please)\s+)"
+    r"(?:write|create|save|edit|modify|update|delete|remove|rename|move|append|patch)\b"
+    r"[^.!?\n]{0,45}(?:\b(?:file|files|folder|directory|document|notes?|report|csv|"
     r"json|html|md|txt|py|ts|tsx|js|yaml|yml|toml|desktop|documents|disk|repo|workspace)\b"
-    r"|\b(?:save|write|output|export)\s+(?:it\s+|this\s+|the\s+\w+\s+)?to\s+"
+    r"|\S+\.[a-z0-9]{1,5}\b)"
+    r"|\b(?:save|write|output|export)\s+(?:it\s+|this\s+|them\s+|the\s+\w+\s+)?to\s+"
     r"(?:a\s+file|disk|desktop|documents|[a-z]:\\|~/|\S+\.[a-z0-9]{1,5}\b)"
     r"|\b(?:on|to)\s+(?:my\s+|the\s+)?(?:desktop|documents)\b"
     r")",
@@ -375,12 +401,33 @@ _GOAL_FILE_WRITE_RE = re.compile(
 )
 _GOAL_MUTATION_OR_OS_ACTION_RE = re.compile(
     r"(?:"
-    r"\b(?:open|launch|focus|switch\s+to|close|click|tap|press|type\s+into|scroll|drag|"
+    r"(?:^|[.;]\s*|\b(?:then|and\s+then|please)\s+)"
+    r"(?:open|launch|focus|switch\s+to|close\s+(?!with\b)|click|tap|press|type\s+into|scroll|drag|"
     r"snap|maximize|minimize|restore|mute|unmute|set\s+(?:volume|brightness|timer|alarm|"
     r"reminder)|turn\s+(?:on|off|up|down)|play|pause|resume|skip|navigate\s+to|go\s+to|"
     r"visit|submit\s+the\s+form|send\s+(?:the\s+)?(?:message|email)|run\s+(?:pytest|tests?|"
-    r"build|command|shell|script|npm|pnpm|git)|commit|push|checkout|install|kill)\b"
+    r"build|command|shell|script|npm|pnpm|git)|git\s+(?:commit|push|checkout)|install|kill)\b"
     r"|https?://|www\."
+    r")",
+    re.IGNORECASE,
+)
+_CONCEPTUAL_FOLLOWUP_OS_ACTION_RE = re.compile(
+    r"(?:"
+    r"(?:[.;]\s*|\bthen\s+|\band\s+then\s+)"
+    r"(?:open|launch|focus|switch\s+to|click|run\s+(?:pytest|tests?|build|command|shell|"
+    r"script|npm|pnpm|git)|set\s+(?:volume|brightness|timer|alarm|reminder)|"
+    r"mute|unmute|play|pause|navigate\s+to|send\s+(?:the\s+)?(?:message|email))\b"
+    r"|https?://|www\."
+    r")",
+    re.IGNORECASE,
+)
+_SHELL_FILE_MUTATE_RE = re.compile(
+    r"(?:"
+    r"(?:^|[;|&]\s*)(?:out-file|set-content|add-content|new-item|remove-item|copy-item|"
+    r"move-item|rename-item|touch|tee|rm|mv|cp|mkdir|md|ni|sc)\b"
+    r"|\s(?:1|2)?>>?\s*(?:\"|'|[A-Za-z_./\\~])"
+    r"|\bopen\s*\([^)]*['\"][wax+]"
+    r"|\.write_(?:text|bytes)\s*\("
     r")",
     re.IGNORECASE,
 )
@@ -389,6 +436,10 @@ _GOAL_MUTATION_OR_OS_ACTION_RE = re.compile(
 def _goal_explicitly_requests_file_write(goal: str) -> bool:
     text = (goal or "").strip()
     if not text:
+        return False
+    if _EXPLICIT_DISK_OUTPUT_CLAUSE_RE.search(text):
+        return True
+    if _CONCEPTUAL_QA_PREFIX_RE.match(text):
         return False
     return bool(_GOAL_FILE_WRITE_RE.search(text))
 
@@ -399,6 +450,8 @@ def _goal_requires_mutation(goal: str) -> bool:
         return True
     if _goal_explicitly_requests_file_write(text):
         return True
+    if _CONCEPTUAL_QA_PREFIX_RE.match(text):
+        return bool(_CONCEPTUAL_FOLLOWUP_OS_ACTION_RE.search(text))
     return bool(_GOAL_MUTATION_OR_OS_ACTION_RE.search(text))
 
 
@@ -419,6 +472,9 @@ def _is_unsolicited_file_write_call(tool_name: str, arguments: dict[str, Any]) -
     if norm == "manage_file":
         act = str((arguments or {}).get("action") or "").strip().lower()
         return act in _MUTATING_MANAGE_FILE_ACTIONS
+    if norm == "run_shell_command":
+        cmd = str((arguments or {}).get("command") or "")
+        return bool(_SHELL_FILE_MUTATE_RE.search(cmd))
     return False
 
 

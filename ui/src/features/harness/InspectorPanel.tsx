@@ -862,7 +862,9 @@ function ContextBudgetTabContent({ runId }: { runId: string }) {
   const cumulativeTotal = inputTokens + outputTokens;
   const lastHopInput = budget?.last_hop_input_tokens ?? run?.last_hop_input_tokens ?? 0;
   const lastHopOutput = budget?.last_hop_output_tokens ?? run?.last_hop_output_tokens ?? 0;
-  const effectiveContextInput = lastHopInput > 0 ? lastHopInput : inputTokens;
+  const hasExplicitLastHop = lastHopInput > 0 || lastHopOutput > 0;
+  const effectiveContextInput = hasExplicitLastHop ? lastHopInput : inputTokens;
+  const effectiveContextOutput = hasExplicitLastHop ? lastHopOutput : outputTokens;
   const localCeiling = budget?.local_ceiling_tokens ?? DEFAULT_LOCAL_CEILING;
   const localWindow = budget?.local_context_window ?? DEFAULT_LOCAL_WINDOW;
 
@@ -953,7 +955,7 @@ function ContextBudgetTabContent({ runId }: { runId: string }) {
             <div className="mt-0.5 font-mono font-medium text-[var(--text)]">
               {runtimeInfo.isLocal16k
                 ? `${formatTokenCount(effectiveContextInput)} / ${formatTokenCount(localCeiling)}`
-                : `${formatTokenCount(lastHopInput)} in · ${formatTokenCount(lastHopOutput)} out`}
+                : `${formatTokenCount(effectiveContextInput)} in · ${formatTokenCount(effectiveContextOutput)} out`}
             </div>
           </div>
           <div

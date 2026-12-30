@@ -2928,6 +2928,26 @@ class WarmAgySession:
         if self._closed:
             return "Warm Antigravity session is already closed."
 
+        # If respawning after a prior subprocess exited unexpectedly, clean up old
+        # reader tasks, close the old Win32 Job Object handle, and reset cumulative
+        # token counters (the replacement process starts its usage counters at 0).
+        old_job = self._job_object
+        self._job_object = None
+        if old_job is not None:
+            with contextlib.suppress(Exception):
+                old_job.close()
+        old_readers = [t for t in (self._stdout_task, self._stderr_task) if t is not None]
+        for reader in old_readers:
+            if not reader.done():
+                reader.cancel()
+        if old_readers:
+            await asyncio.gather(*old_readers, return_exceptions=True)
+        self._stdout_task = None
+        self._stderr_task = None
+        self._proc = None
+        self._started = False
+        self._prev_cum_usage = CliUsage()
+
         argv = build_adapter_command(
             "antigravity",
             "",

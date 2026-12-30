@@ -1150,19 +1150,23 @@ def _has_substantive_agent_output(payload: dict[str, Any]) -> tuple[bool, int]:
             return 0
         return len(cleaned)
 
-    for key in ("final_text", "output", "text", "result_text"):
-        total_chars += _is_meaningful(payload.get(key))
+    status = str(payload.get("status") or "").strip().lower()
+    is_failed_or_cancelled = status in {"cancelled", "canceled", "queued", "failed", "error"}
+
+    if not is_failed_or_cancelled:
+        for key in ("final_text", "output", "text", "result_text"):
+            total_chars += _is_meaningful(payload.get(key))
 
     live = payload.get("live_output")
-    if isinstance(live, str):
-        total_chars += _is_meaningful(live)
-    elif isinstance(live, dict):
-        for val in live.values():
-            total_chars += _is_meaningful(val)
+    if not is_failed_or_cancelled:
+        if isinstance(live, str):
+            total_chars += _is_meaningful(live)
+        elif isinstance(live, dict):
+            for val in live.values():
+                total_chars += _is_meaningful(val)
 
     summary = payload.get("summary")
-    status = str(payload.get("status") or "").strip().lower()
-    if status not in {"cancelled", "canceled", "queued", "failed", "error"}:
+    if not is_failed_or_cancelled:
         total_chars += _is_meaningful(summary)
 
     for list_key in ("items", "latest_items", "timeline", "recent_items"):

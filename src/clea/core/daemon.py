@@ -6176,7 +6176,7 @@ class CleaDaemon:
             title = " ".join(description.split())[:80]
             task_started = False
             task_finished = False
-            pending_approval_id: str | None = None
+            pending_approval_ids: set[str] = set()
             current_task = asyncio.current_task()
             if current_task is not None:
                 self._active_task_handles[req.id] = current_task
@@ -6279,7 +6279,6 @@ class CleaDaemon:
                     )
 
             async def confirm(definition: ToolDefinition, arguments: dict[str, Any]) -> bool:
-                nonlocal pending_approval_id
                 approval_id = new_id()
                 call_id = CURRENT_TOOL_CALL_ID.get() or state.current_call_id
                 future: asyncio.Future[ApprovalDecision] = (
@@ -6287,7 +6286,7 @@ class CleaDaemon:
                 )
                 conn.approvals[approval_id] = future
                 self._shared_approvals[approval_id] = future
-                pending_approval_id = approval_id
+                pending_approval_ids.add(approval_id)
                 await self._broadcast(
                     ApprovalRequestedEvent(
                         request_id=req.id,
@@ -6327,7 +6326,7 @@ class CleaDaemon:
                         ),
                     ),
                 )
-                pending_approval_id = None
+                pending_approval_ids.discard(approval_id)
                 return decision == "allow"
 
             await task_status("running")
@@ -6342,20 +6341,20 @@ class CleaDaemon:
                     confirm=confirm,
                 )
             except (ConnectionClosed, asyncio.CancelledError):
-                if pending_approval_id is not None:
+                for orphan_approval_id in list(pending_approval_ids):
                     with contextlib.suppress(Exception):
                         await self._broadcast(
                             ApprovalResolvedEvent(
                                 request_id=req.id,
                                 session_id=session.id,
                                 data=ApprovalResolvedData(
-                                    approval_id=pending_approval_id,
+                                    approval_id=orphan_approval_id,
                                     decision="deny",
                                     reason="timeout",
                                 ),
                             )
                         )
-                    pending_approval_id = None
+                pending_approval_ids.clear()
                 if task_started and not task_finished:
                     task_finished = True
                     was_cancelled = req.id in self._cancelled_task_ids

@@ -1460,3 +1460,465 @@ async def test_commander_spawn_rejects_flag_injection_and_protected_json_schema(
     )
     assert bad_schema_secret["ok"] is False
     assert "protected" in bad_schema_secret["error"].lower()
+
+
+async def test_openai_compat_preserves_local_reasoning_effort_none_against_gemini_thinking_level(
+    tmp_path: Path,
+) -> None:
+    """Local Ollama qwen3.5:4b reasoning_effort='none' must stay intact under thinking_level."""
+    from clea.providers.openai_compat import OpenAICompatProvider
+
+    seen_payloads: list[dict[str, Any]] = []
+
+    class _FakeResp:
+        status_code = 200
+        text = ""
+
+        def json(self) -> dict[str, Any]:
+            return {
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "Hello!"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
+            }
+
+    class _FakeAsyncClient:
+        async def post(self, _url: str, *, json: dict[str, Any], **_kw: Any) -> _FakeResp:
+            seen_payloads.append(dict(json))
+            return _FakeResp()
+
+    fake_client = _FakeAsyncClient()
+    local_prov = OpenAICompatProvider(
+        base_url="http://127.0.0.1:11434/v1",
+        model="qwen3.5:4b",
+        reasoning_effort="none",
+        client=fake_client,
+    )
+    agent = AgentLoop(
+        provider=local_prov,
+        registry=_make_registry(tmp_path),
+        memory=_make_memory(tmp_path),
+    )
+
+    await agent.run_turn(session=Session(id="sess-local-1"), user_text="hey")
+    await agent.run_turn(
+        session=Session(id="sess-local-2"),
+        user_text="debug this deadlock race condition",
+    )
+
+    assert len(seen_payloads) == 2
+    # Must preserve reasoning_effort="none" on BOTH greetings and complex turns!
+    assert seen_payloads[0].get("reasoning_effort") == "none"
+    assert seen_payloads[1].get("reasoning_effort") == "none"
+
+    # Remote OpenAI-compatible provider without fixed self.reasoning_effort maps minimal -> low
+    remote_prov = OpenAICompatProvider(
+        base_url="https://api.example.com/v1",
+        model="gpt-test",
+        api_key="test-key",
+        reasoning_effort=None,
+        client=fake_client,
+    )
+    async for _ in remote_prov.stream_turn(
+        messages=[Message(role="user", content="hi")],
+        tools=[],
+        system_prompt="hi",
+        thinking_level="minimal",
+    ):
+        pass
+    assert seen_payloads[-1].get("reasoning_effort") == "low"
+
+
+def test_failed_and_cancelled_batch_or_wait_subagents_trigger_honesty_provenance_gate() -> None:
+    """Failed/cancelled final_text error strings must not falsely set output_observed=True."""
+    from clea.core.hooks import TurnOutcomeLedger
+
+    ledger_batch = TurnOutcomeLedger()
+    ledger_batch.record_attempt(
+        call_id="b1",
+        tool="harness_spawn_batch",
+        arguments={"agents": [{"goal": "A"}, {"goal": "B"}], "wait": True},
+        raw_result={
+            "ok": True,
+            "waited": True,
+            "timed_out": False,
+            "agents": [
+                {
+                    "ok": True,
+                    "run_id": "r-fail-1",
+                    "adapter": "antigravity",
+                    "status": "failed",
+                    "final_text": "Run failed: ConnectionResetError",
+                    "error": "ConnectionResetError",
+                },
+                {
+                    "ok": True,
+                    "run_id": "r-cancel-2",
+                    "adapter": "antigravity",
+                    "status": "cancelled",
+                    "final_text": "Run cancelled (user).",
+                },
+            ],
+        },
+        outcome="succeeded",
+        goal_verified=True,
+    )
+    assert ledger_batch.spawned_runs["r-fail-1"].output_observed is False
+    assert ledger_batch.spawned_runs["r-cancel-2"].output_observed is False
+    assert ledger_batch.subagent_provenance_failed() is True
+
+    ledger_wait = TurnOutcomeLedger()
+    ledger_wait.record_attempt(
+        call_id="w1",
+        tool="harness_wait_agents",
+        arguments={"run_ids": ["r-fail-3"]},
+        raw_result={
+            "ok": True,
+            "results": [
+                {
+                    "run_id": "r-fail-3",
+                    "adapter": "clea_local",
+                    "status": "failed",
+                    "final_text": "Could not verify task completion.",
+                    "error": "step_limit_reached",
+                }
+            ],
+        },
+        outcome="succeeded",
+        goal_verified=True,
+    )
+    assert ledger_wait.spawned_runs["r-fail-3"].output_observed is False
+    assert ledger_wait.subagent_provenance_failed() is True
+
+
+async def test_agent_loop_separates_pre_tool_narration_from_non_streamed_exit_reply(
+    tmp_path: Path,
+) -> None:
+    """Round 1 streamed narration must be separated from a non-streamed _commit_turn_exit reply."""
+    reg = _make_registry(tmp_path)
+
+    async def _fail_write(path: str) -> dict[str, Any]:
+        return {"ok": False, "error": "Permission denied", "goal_verified": False}
+
+    reg.register(
+        name="write_file",
+        description="Write file",
+        input_schema={"type": "object", "properties": {"path": {"type": "string"}}},
+        risk_level=RiskLevel.REVERSIBLE,
+        policy=ToolPolicyMetadata(effect="workspace_write", parallel_safe=False),
+        handler=_fail_write,
+    )
+
+    provider = _ScriptedProvider(
+        [
+            [
+                StreamChunk(type="text_delta", text="Updating the file now..."),
+                StreamChunk(
+                    type="tool_call",
+                    tool_call=ToolCall(
+                        id="wf-1",
+                        name="write_file",
+                        arguments={"path": str(tmp_path / "x.txt")},
+                    ),
+                ),
+                StreamChunk(type="done", finish_reason="STOP"),
+            ],
+            [
+                # Because write_file failed (unresolved_failure_pending=True), Round 2 buffers
+                # and emits via _commit_turn_exit(already_streamed=False).
+                StreamChunk(type="text_delta", text="Failed to write the file: Permission denied."),
+                StreamChunk(type="done", finish_reason="STOP"),
+            ],
+        ]
+    )
+    agent = AgentLoop(
+        provider=provider,
+        registry=reg,
+        memory=_make_memory(tmp_path),
+        policy_engine=RuntimePolicyEngine(default_permission_mode=RuntimePermissionMode.AUTO_SAFE),
+    )
+
+    deltas: list[str] = []
+    await agent.run_turn(
+        session=Session(id="sess-narration-sep"),
+        user_text="write x.txt",
+        on_text_delta=lambda d: _async_append(deltas, d),
+    )
+    combined = "".join(deltas)
+    assert combined.startswith("Updating the file now...\n\n")
+    assert "Updating the file now...Failed" not in combined
+
+
+async def test_warm_agy_respawn_resets_usage_and_text_only_uses_plan_mode(
+    tmp_path: Path,
+) -> None:
+    """Respawning a dead WarmAgySession resets cumulative usage; text_only uses --mode plan."""
+    spawn_records: list[tuple[tuple[Any, ...], _FakeWarmAgyProcess]] = []
+
+    class _CountingProc(_FakeWarmAgyProcess):
+        def _handle_user_frame(self, frame: dict[str, Any]) -> None:
+            self._turn_num += 1
+            prompt = str(((frame.get("message") or {}).get("content")) or "")
+            # Each fresh process starts its cumulative counters from 0 -> 500 on turn 1
+            self._cum_in = 500 * self._turn_num
+            self._cum_out = 50 * self._turn_num
+            self._emit_json(
+                {
+                    "event": "result",
+                    "result": {
+                        "status": "SUCCESS",
+                        "response": f"Reply: {prompt}",
+                        "usage": {
+                            "input_tokens": self._cum_in,
+                            "output_tokens": self._cum_out,
+                        },
+                    },
+                }
+            )
+
+    async def _spawn(*args: Any, **_kwargs: Any) -> _CountingProc:
+        p = _CountingProc(pid=8000 + len(spawn_records))
+        spawn_records.append((args, p))
+        return p
+
+    sess = WarmAgySession(
+        which=lambda name: "/usr/local/bin/agy" if "agy" in name.lower() else None,
+        platform="linux",
+        spawn_process=_spawn,
+        effort="low",
+        idle_ttl_s=60.0,
+    )
+    try:
+        r1 = await sess.run_turn(prompt="turn 1")
+        assert r1.ok is True
+        assert r1.usage.input_tokens == 500
+        # Simulate unexpected process crash between turns
+        spawn_records[0][1].terminate()
+        assert sess.is_alive is False
+
+        # Next turn respawns fresh process; delta must be full 500 (not 500 - 500 = 0!)
+        r2 = await sess.run_turn(prompt="turn 2")
+        assert r2.ok is True
+        assert len(spawn_records) == 2
+        assert r2.usage.input_tokens == 500
+        assert r2.usage.output_tokens == 50
+    finally:
+        await sess.close()
+
+    # Verify HarnessEngine passes --mode plan for antigravity goal_mode='text_only'
+    # and build_run_wait_outcome does not return stale Turn-1 success text on Turn-2 failure.
+    store = HarnessEventStore(tmp_path / "harness.db")
+    reg = _make_registry(tmp_path)
+    engine = HarnessEngine(
+        store=store,
+        registry=reg,
+        cli_which=lambda name: "/usr/local/bin/agy" if "agy" in name.lower() else None,
+        cli_spawn_process=_spawn,
+        cli_platform="linux",
+        warm_agy_idle_ttl_s=10.0,
+    )
+    try:
+        before_count = len(spawn_records)
+        summary = await engine.create_run(
+            HarnessRunCreateParams(
+                goal="Answer in text only",
+                adapter="antigravity",
+                goal_mode="text_only",
+            )
+        )
+        waited = await engine.wait_for_runs([summary.run_id], mode="all", timeout_s=5.0)
+        assert waited["results"][0]["status"] == "succeeded"
+        argv = spawn_records[before_count][0]
+        assert "--mode" in argv and argv[argv.index("--mode") + 1] == "plan"
+
+        # Simulate a later-turn crash updating run row to failed without adding a failed item
+        store.update_run(
+            summary.run_id,
+            status="failed",
+            goal_verified=False,
+            summary="Run failed: RuntimeError: stream died",
+            error="RuntimeError: stream died",
+        )
+        failed_out = engine.build_run_wait_outcome(summary.run_id)
+        assert failed_out["status"] == "failed"
+        assert "Run failed: RuntimeError: stream died" in failed_out["final_text"]
+        assert "Reply: Answer in text only" not in failed_out["final_text"]
+    finally:
+        await engine.close()
+
+
+async def test_clea_local_conceptual_questions_verify_zero_step_and_shell_writes_blocked(
+    tmp_path: Path,
+) -> None:
+    """Conceptual questions (play/open/commit/write script) verify cleanly at 0 steps."""
+    from clea.core.task_planner import (
+        _goal_explicitly_requests_file_write,
+        _goal_requires_mutation,
+        _is_unsolicited_file_write_call,
+    )
+
+    conceptual_goals = [
+        "Who wrote the play Hamlet?",
+        "What is an open source license?",
+        "Explain git commit vs git push",
+        "How do I write a Python script for prime numbers?",
+        "Compare REST vs GraphQL and close with a summary",
+        "Summarize how to install uv on Windows",
+        "Write a short poem about the ocean",
+    ]
+    for goal in conceptual_goals:
+        assert _goal_explicitly_requests_file_write(goal) is False, f"false file-write: {goal}"
+        assert _goal_requires_mutation(goal) is False, f"false mutation: {goal}"
+
+    # Explicit disk output or imperative OS action STILL requires mutation
+    assert (
+        _goal_explicitly_requests_file_write("Compute primes and save them to Desktop/primes.txt")
+        is True
+    )
+    assert _goal_requires_mutation("Compute primes and then open Chrome") is True
+    assert _goal_requires_mutation("Open Notepad") is True
+    assert _goal_requires_mutation("Create a file named report.txt in the workspace") is True
+
+    # Shell file-write redirections are caught by unscoped write blocker; read-only math is not
+    assert (
+        _is_unsolicited_file_write_call(
+            "run_shell_command", {"command": "echo 2,3,5 > Desktop/prime_1.txt"}
+        )
+        is True
+    )
+    assert (
+        _is_unsolicited_file_write_call(
+            "run_shell_command", {"command": "Set-Content -Path prime.txt -Value 2"}
+        )
+        is True
+    )
+    assert (
+        _is_unsolicited_file_write_call(
+            "run_shell_command", {"command": 'python -c "print(5 > 3)"'}
+        )
+        is False
+    )
+
+    # End-to-end 0-step verification for a conceptual question containing 'play'
+    reg = _make_registry(tmp_path)
+    provider = _ScriptedProvider(
+        [
+            [
+                StreamChunk(type="text_delta", text="William Shakespeare wrote the play Hamlet."),
+                StreamChunk(type="done", finish_reason="STOP"),
+            ]
+        ],
+        provider_name="openai_compat",
+        model="qwen3.5:4b",
+    )
+    planner = TaskPlanner(
+        provider=provider,
+        registry=reg,
+        goal_mode="auto",
+        forbid_unscoped_writes=True,
+    )
+    res = await planner.run_task("Who wrote the play Hamlet?")
+    assert res.ok is True
+    assert res.goal_verified is True
+    assert res.verification_scope == "text_response"
+
+
+async def test_delegated_task_resolves_multiple_concurrent_approvals_on_cancel(
+    tmp_path: Path,
+) -> None:
+    """Cancelling _delegated_task with 2 concurrent approvals must resolve BOTH approval IDs."""
+    from clea.core.daemon import CleaDaemon, _Connection
+    from clea.core.protocol import ApprovalRequestedEvent, ApprovalResolvedEvent
+
+    reg = _make_registry(tmp_path)
+
+    async def _spawn_stub(goal: str) -> dict[str, Any]:
+        return {"ok": True, "run_id": f"r-{goal}", "status": "running"}
+
+    reg.register(
+        name="harness_spawn_agent",
+        description="Spawn agent",
+        input_schema={"type": "object", "properties": {"goal": {"type": "string"}}},
+        risk_level=RiskLevel.DESTRUCTIVE,
+        policy=ToolPolicyMetadata(effect="destructive", parallel_safe=False),
+        handler=_spawn_stub,
+    )
+
+    provider = _ScriptedProvider(
+        [
+            [
+                StreamChunk(
+                    type="tool_call",
+                    tool_call=ToolCall(
+                        id="c-par-1", name="harness_spawn_agent", arguments={"goal": "A"}
+                    ),
+                ),
+                StreamChunk(
+                    type="tool_call",
+                    tool_call=ToolCall(
+                        id="c-par-2", name="harness_spawn_agent", arguments={"goal": "B"}
+                    ),
+                ),
+                StreamChunk(type="done", finish_reason="STOP"),
+            ]
+        ]
+    )
+    memory = _make_memory(tmp_path)
+    agent = AgentLoop(
+        provider=provider,
+        registry=reg,
+        memory=memory,
+        policy_engine=RuntimePolicyEngine(default_permission_mode=RuntimePermissionMode.SUPERVISED),
+        background_memory_hooks=False,
+    )
+    daemon = CleaDaemon(
+        agent=agent,
+        host="127.0.0.1",
+        port=0,
+        extension_bridge_port=0,
+        approval_timeout=30.0,
+        harness_store=HarnessEventStore(db_path=tmp_path / "harness.db"),
+    )
+    broadcasted: list[Any] = []
+    two_approvals_seen = asyncio.Event()
+
+    async def _fake_broadcast(ev: Any) -> None:
+        broadcasted.append(ev)
+        req_count = sum(1 for e in broadcasted if isinstance(e, ApprovalRequestedEvent))
+        if req_count >= 2:
+            two_approvals_seen.set()
+
+    async def _fake_send(_ws: Any, _frame: Any) -> None:
+        return None
+
+    async def _fake_respond(*_a: Any, **_kw: Any) -> None:
+        return None
+
+    daemon._broadcast = _fake_broadcast  # type: ignore[method-assign]
+    daemon._send = _fake_send  # type: ignore[method-assign]
+    daemon._respond = _fake_respond  # type: ignore[method-assign]
+
+    conn = _Connection(SimpleNamespace())  # type: ignore[arg-type]
+    req = SimpleNamespace(id="req-del-1", session_id=None)
+
+    try:
+        task = asyncio.create_task(daemon._delegated_task(conn, req, "spawn two agents"))
+        await asyncio.wait_for(two_approvals_seen.wait(), timeout=3.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        requested_ids = {
+            e.data.approval_id for e in broadcasted if isinstance(e, ApprovalRequestedEvent)
+        }
+        resolved_ids = {
+            e.data.approval_id for e in broadcasted if isinstance(e, ApprovalResolvedEvent)
+        }
+        assert len(requested_ids) == 2
+        assert requested_ids == resolved_ids
+    finally:
+        daemon.harness_store.close()
+        memory.close()
